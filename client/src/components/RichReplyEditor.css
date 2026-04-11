@@ -1,0 +1,1337 @@
+/* Rich Reply Editor Overlay - No Blur, Allow Interaction */
+.reply-editor-overlay {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(0, 0, 0, 0.3);
+    /* backdrop-filter: blur(8px); - Removed for better visibility */
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 9999;
+    animation: overlayFadeIn 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    pointer-events: none;
+    /* Allow clicking through overlay */
+}
+
+/* When minimized, overlay should be invisible but still positioned */
+.reply-editor-overlay.minimized {
+    background: transparent;
+    pointer-events: none;
+}
+
+/* Modal Content */
+.reply-editor-modal {
+    width: 900px;
+    max-width: 95vw;
+    height: 85vh;
+    max-height: 800px;
+    background: var(--bg-core);
+    /* Deep dark background */
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    box-shadow:
+        0 20px 50px rgba(0, 0, 0, 0.5),
+        0 0 0 1px rgba(255, 255, 255, 0.05);
+    /* Subtle inner border */
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    position: relative;
+    animation: modalScaleIn 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+    pointer-events: auto;
+    /* Modal is clickable */
+    user-select: none;
+
+    /* Smooth transition for minimize */
+    transition: transform 0.35s cubic-bezier(0.4, 0, 0.2, 1),
+        opacity 0.35s cubic-bezier(0.4, 0, 0.2, 1),
+        visibility 0.35s;
+}
+
+/* Modal minimized state - shrink and move to bottom right */
+.reply-editor-modal.modal-minimized {
+    opacity: 0;
+    transform: translate(calc(50vw - 150px), calc(50vh - 50px)) scale(0.1) !important;
+    pointer-events: none;
+    visibility: hidden;
+}
+
+.reply-editor-modal.dragging {
+    cursor: grabbing !important;
+    opacity: 0.95;
+    box-shadow:
+        0 30px 60px rgba(0, 0, 0, 0.6),
+        0 0 0 2px rgba(197, 160, 89, 0.3);
+    /* Disable transition during drag for instant response */
+    transition: none !important;
+}
+
+/* Minimized State - Bottom Right Card */
+.reply-editor-minimized {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    cursor: pointer;
+    pointer-events: none;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+
+    /* Hidden by default */
+    opacity: 0;
+    transform: translateY(20px) scale(0.9);
+    transition: all 0.35s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* Visible state for minimized card */
+.reply-editor-minimized.visible {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    pointer-events: auto;
+}
+
+.reply-editor-minimized:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent-gold);
+    transform: translateY(-2px);
+}
+
+.minimized-icon {
+    font-size: 24px;
+}
+
+.minimized-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.minimized-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.minimized-subject {
+    font-size: 11px;
+    color: var(--text-muted);
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.btn-restore {
+    background: rgba(197, 160, 89, 0.15);
+    border: none;
+    color: var(--accent-gold);
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.btn-restore:hover {
+    background: rgba(197, 160, 89, 0.3);
+}
+
+@keyframes slideInFromBottom {
+    from {
+        opacity: 0;
+        transform: translateY(20px);
+    }
+
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+/* Animations */
+@keyframes overlayFadeIn {
+    from {
+        opacity: 0;
+    }
+
+    to {
+        opacity: 1;
+    }
+}
+
+@keyframes modalScaleIn {
+    from {
+        opacity: 0;
+        transform: scale(0.95) translateY(10px);
+    }
+
+    to {
+        opacity: 1;
+        transform: scale(1) translateY(0);
+    }
+}
+
+/* Header */
+.reply-editor-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 24px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.reply-editor-header h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.reply-editor-header h3::before {
+    content: '';
+    display: block;
+    width: 4px;
+    height: 16px;
+    background: var(--accent-gold);
+    border-radius: 2px;
+}
+
+.header-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.btn-minimize {
+    background: transparent;
+    border: none;
+    color: var(--text-tertiary);
+    cursor: pointer;
+    padding: 6px;
+    border-radius: 6px;
+    transition: all 0.2s;
+}
+
+.btn-minimize:hover {
+    background: rgba(197, 160, 89, 0.15);
+    color: var(--accent-gold);
+}
+
+.btn-close {
+    background: transparent;
+    border: none;
+    color: var(--text-tertiary);
+    cursor: pointer;
+    padding: 6px;
+    border-radius: 6px;
+    transition: all 0.2s;
+}
+
+.btn-close:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--text-primary);
+}
+
+/* Info Section (To/Subject) */
+.reply-editor-info {
+    padding: 12px 24px;
+    background: var(--bg-core);
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.info-row {
+    display: flex;
+    align-items: baseline;
+    padding: 4px 0;
+    gap: 12px;
+}
+
+.info-label {
+    width: 50px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-tertiary);
+    text-align: right;
+}
+
+.info-value {
+    flex: 1;
+    font-size: 13px;
+    color: var(--text-primary);
+    font-family: monospace;
+    /* Monospaced for clearer email addresses */
+}
+
+/* Toolbar */
+.editor-toolbar {
+    padding: 10px 24px;
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.editor-toolbar button,
+.toolbar-btn {
+    width: 32px;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: all 0.2s;
+    padding: 0;
+}
+
+.editor-toolbar button:hover,
+.toolbar-btn:hover {
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-primary);
+}
+
+.editor-toolbar button.active {
+    background: rgba(212, 175, 55, 0.1);
+    /* Gold tint */
+    color: var(--accent-gold);
+    border-color: rgba(212, 175, 55, 0.2);
+}
+
+.toolbar-divider {
+    width: 1px;
+    height: 20px;
+    background: var(--border-subtle);
+    margin: 0 6px;
+}
+
+.uploading-indicator {
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--accent-gold);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+/* Editor Body - Tiptap specific */
+.reply-editor-body {
+    flex: 1;
+    overflow-y: auto;
+    background: var(--bg-core);
+    cursor: text;
+    padding: 24px;
+}
+
+/* Tiptap Content Styles */
+.rich-editor-content {
+    min-height: 100%;
+    outline: none;
+    color: var(--text-primary);
+    font-size: 15px;
+    /* Slightly larger for creating content */
+    line-height: 1.7;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+
+.rich-editor-content p.is-editor-empty:first-child::before {
+    content: attr(data-placeholder);
+    float: left;
+    color: var(--text-tertiary);
+    pointer-events: none;
+    height: 0;
+}
+
+/* Image styles within editor */
+.rich-editor-content img {
+    max-width: 100%;
+    border-radius: 6px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+    margin: 12px 0;
+    border: 1px solid var(--border-subtle);
+}
+
+/* Attachments Area */
+.attachments-list {
+    padding: 12px 24px;
+    background: var(--bg-panel);
+    border-top: 1px solid var(--border-subtle);
+    max-height: 120px;
+    overflow-y: auto;
+}
+
+.attachment-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    background: var(--bg-core);
+    border: 1px solid var(--border-subtle);
+    border-radius: 20px;
+    /* Pill shape */
+    margin-right: 8px;
+    margin-bottom: 8px;
+    font-size: 12px;
+}
+
+.attachment-name {
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-primary);
+}
+
+.btn-remove-attachment {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: var(--text-tertiary);
+    cursor: pointer;
+}
+
+.btn-remove-attachment:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #ef4444;
+}
+
+/* Footer / Actions */
+.reply-editor-actions {
+    padding: 16px 24px;
+    background: var(--bg-panel);
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    justify-content: space-between;
+    /* Changed from flex-end to space-between */
+    align-items: center;
+}
+
+.reply-hint {
+    font-size: 12px;
+    color: var(--text-tertiary);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.action-buttons {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+}
+
+.btn-cancel,
+.btn-send {
+    height: 36px;
+    min-width: 90px;
+    padding: 0 20px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: all 0.2s;
+    white-space: nowrap;
+    box-sizing: border-box;
+    line-height: 1;
+}
+
+.btn-cancel {
+    background: transparent;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+}
+
+.btn-cancel:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+}
+
+.btn-send {
+    background: linear-gradient(135deg, var(--accent-gold) 0%, #D4AF37 100%);
+    border: 1px solid transparent;
+    color: #000;
+    box-shadow: 0 2px 8px rgba(212, 175, 55, 0.25);
+    font-weight: 600;
+}
+
+
+.btn-send:hover:not(:disabled) {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 12px rgba(212, 175, 55, 0.4);
+}
+
+.btn-send:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+    transform: none;
+}
+
+/* BCC Controls */
+.btn-add-cc {
+    background: transparent;
+    border: none;
+    color: var(--text-tertiary);
+    font-size: 12px;
+    cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 8px;
+    transition: all 0.2s;
+}
+
+.btn-add-cc:hover {
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-secondary);
+}
+
+.input-bcc {
+    flex: 1;
+    background: transparent;
+    border: none;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-family: monospace;
+    outline: none;
+    padding: 4px 0;
+}
+
+.input-bcc::placeholder {
+    color: var(--text-tertiary);
+    opacity: 0.5;
+}
+
+.input-subject {
+    flex: 1;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    color: var(--text-primary);
+    font-size: 13px;
+    outline: none;
+    padding: 6px 10px;
+    transition: all 0.2s;
+}
+
+.input-subject:focus {
+    border-color: var(--accent-gold);
+    background: rgba(255, 255, 255, 0.05);
+}
+
+.input-subject::placeholder {
+    color: var(--text-tertiary);
+    opacity: 0.5;
+}
+
+.reply-error {
+    position: absolute;
+    bottom: 70px;
+    left: 24px;
+    right: 24px;
+    padding: 10px 16px;
+    background: rgba(239, 68, 68, 0.15);
+    border: 1px solid rgba(239, 68, 68, 0.3);
+    color: #ff6b6b;
+    border-radius: 6px;
+    font-size: 13px;
+    animation: slideUpFade 0.3s ease;
+}
+
+/* AI Polish Features */
+.btn-ai-polish {
+    color: var(--accent-gold) !important;
+    position: relative;
+    overflow: hidden;
+}
+
+.btn-ai-polish:hover {
+    background: rgba(212, 175, 55, 0.15) !important;
+}
+
+/* Polish Dropdown */
+.polish-dropdown {
+    position: absolute;
+    top: 45px;
+    /* Toolbar height + offset */
+    left: 24px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+    z-index: 100;
+    min-width: 120px;
+    display: flex;
+    flex-direction: column;
+    padding: 4px;
+    animation: fadeIn 0.15s ease;
+}
+
+.polish-option {
+    padding: 8px 12px;
+    text-align: left;
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    border-radius: 4px;
+    font-size: 13px;
+    transition: all 0.2s;
+}
+
+.polish-option:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+}
+
+/* Comparison View */
+.polish-comparison {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    padding: 24px;
+    gap: 16px;
+    min-height: 0;
+    /* Critical for flex child scrolling */
+    overflow: hidden;
+    background: var(--bg-core);
+}
+
+.comparison-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: var(--text-primary);
+    font-size: 14px;
+    font-weight: 600;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
+.comparison-container {
+    display: flex;
+    gap: 16px;
+    flex: 1;
+    min-height: 200px;
+}
+
+.comparison-box {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.box-label {
+    font-size: 12px;
+    color: var(--text-tertiary);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+.box-content {
+    flex: 1;
+    padding: 16px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 14px;
+    line-height: 1.6;
+    overflow-y: auto;
+    white-space: pre-wrap;
+}
+
+.box-content.polished {
+    border-color: var(--accent-gold);
+    background: rgba(212, 175, 55, 0.05);
+    color: var(--text-primary);
+}
+
+.comparison-actions {
+    display: flex;
+    gap: 12px;
+    justify-content: flex-end;
+    flex-shrink: 0;
+    align-items: center;
+}
+
+.polish-comparison .comparison-actions button {
+    height: 36px;
+    padding: 0 16px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    box-sizing: border-box;
+    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.polish-comparison .comparison-actions button svg {
+    flex: 0 0 auto;
+}
+
+.polish-comparison .comparison-actions button:hover:not(:disabled) {
+    transform: translateY(-1px);
+}
+
+.polish-comparison .comparison-actions button:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+    transform: none;
+}
+
+.polish-comparison .comparison-actions .btn-repolish {
+    background: rgba(197, 160, 89, 0.10);
+    border: 1px solid rgba(197, 160, 89, 0.35);
+    color: var(--accent-gold);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+}
+
+.polish-comparison .comparison-actions .btn-repolish:hover:not(:disabled) {
+    background: rgba(197, 160, 89, 0.16);
+    border-color: rgba(197, 160, 89, 0.55);
+    box-shadow: 0 6px 16px rgba(197, 160, 89, 0.18);
+}
+
+.polish-comparison .comparison-actions .btn-cancel {
+    background: transparent;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    box-shadow: none;
+}
+
+.polish-comparison .comparison-actions .btn-cancel:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+}
+
+.polish-comparison .comparison-actions .btn-apply {
+    background: linear-gradient(135deg, var(--accent-gold) 0%, #B8860B 100%);
+    border: 1px solid transparent;
+    color: #000;
+    box-shadow: 0 4px 14px rgba(212, 175, 55, 0.22);
+}
+
+.polish-comparison .comparison-actions .btn-apply:hover:not(:disabled) {
+    box-shadow: 0 8px 22px rgba(212, 175, 55, 0.30);
+    filter: brightness(1.05);
+}
+
+.btn-apply {
+    background: linear-gradient(135deg, var(--accent-gold) 0%, #B8860B 100%);
+    color: #000;
+    border: none;
+    padding: 0 20px;
+    border-radius: 6px;
+    font-weight: 600;
+    cursor: pointer;
+    font-size: 13px;
+    white-space: nowrap;
+    min-width: 90px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 36px;
+    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.2);
+}
+
+.btn-apply:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 6px 15px rgba(212, 175, 55, 0.4);
+    filter: brightness(1.1);
+}
+
+/* ============================================
+ * Polish 3-Column Layout (Draft | Polished | Chinese)
+ * ============================================ */
+.polish-layout {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    gap: 16px;
+}
+
+.polish-panel {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--bg-panel);
+}
+
+.polish-panel-header {
+    padding: 10px 16px;
+    font-size: 12px;
+    font-weight: 600;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-primary);
+}
+
+.polish-panel-polished .polish-panel-header {
+    color: var(--accent-gold);
+    background: rgba(197, 160, 89, 0.06);
+}
+
+.polish-panel-review .polish-panel-header {
+    color: #4ade80;
+    background: rgba(74, 222, 128, 0.06);
+}
+
+.polish-panel-draft {
+    flex: 0 0 34%;
+}
+
+.polish-panel-polished {
+    flex: 1 1 33%;
+    background: linear-gradient(180deg, rgba(197, 160, 89, 0.05), transparent);
+}
+
+.polish-panel-review {
+    flex: 1 1 33%;
+    background: linear-gradient(180deg, rgba(74, 222, 128, 0.05), transparent);
+}
+
+.polish-panel-body {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--bg-core);
+    display: flex;
+    flex-direction: column;
+    user-select: text;
+    /* Allow text selection */
+}
+
+.polish-scroll {
+    overflow-y: auto;
+}
+
+.polish-paragraph {
+    padding: 12px 16px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    user-select: text;
+    /* Allow text selection */
+}
+
+.polish-paragraph:last-child {
+    border-bottom: none;
+}
+
+.polish-paragraph pre {
+    margin: 0;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    user-select: text;
+    /* Allow text selection */
+}
+
+.polish-empty {
+    padding: 16px;
+    color: var(--text-tertiary);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+/* Make modal wider when polish layout is active */
+.reply-editor-modal:has(.polish-layout) {
+    width: 1300px;
+    max-width: 98vw;
+}
+
+/* Scrollbar Customization */
+.reply-editor-body::-webkit-scrollbar,
+.attachments-list::-webkit-scrollbar,
+.box-content::-webkit-scrollbar,
+.polish-scroll::-webkit-scrollbar {
+    width: 6px;
+}
+
+.reply-editor-body::-webkit-scrollbar-thumb,
+.attachments-list::-webkit-scrollbar-thumb,
+.box-content::-webkit-scrollbar-thumb,
+.polish-scroll::-webkit-scrollbar-thumb {
+    background: var(--border-subtle);
+    border-radius: 3px;
+}
+
+.reply-editor-body::-webkit-scrollbar-thumb:hover,
+.attachments-list::-webkit-scrollbar-thumb:hover,
+.box-content::-webkit-scrollbar-thumb:hover,
+.polish-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--border-strong);
+}
+
+/* Confirm Send Dialog */
+.confirm-dialog-overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(0, 0, 0, 0.8);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+    animation: fadeIn 0.2s ease;
+}
+
+.confirm-dialog {
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+    width: 400px;
+    max-width: 90%;
+    animation: scaleIn 0.2s ease;
+}
+
+.confirm-dialog-header {
+    padding: 16px 20px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.confirm-dialog-body {
+    padding: 20px;
+}
+
+.confirm-dialog-body p {
+    margin: 0 0 16px 0;
+    color: var(--text-primary);
+    font-size: 14px;
+}
+
+.confirm-dialog-info {
+    background: var(--bg-core);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 12px;
+    font-size: 13px;
+    color: var(--text-secondary);
+}
+
+.confirm-dialog-info div {
+    padding: 4px 0;
+}
+
+.confirm-dialog-info strong {
+    color: var(--text-tertiary);
+    margin-right: 8px;
+}
+
+.confirm-dialog-actions {
+    padding: 16px 20px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    justify-content: flex-end;
+    gap: 12px;
+}
+
+.btn-confirm-send {
+    background: linear-gradient(135deg, #22c55e 0%, #16a34a 100%);
+    border: none;
+    color: white;
+    padding: 10px 20px;
+    border-radius: 6px;
+    font-weight: 600;
+    font-size: 14px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    transition: all 0.2s;
+    white-space: nowrap;
+}
+
+.btn-confirm-send:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 12px rgba(34, 197, 94, 0.4);
+}
+
+@keyframes fadeIn {
+    from {
+        opacity: 0;
+    }
+
+    to {
+        opacity: 1;
+    }
+}
+
+@keyframes scaleIn {
+    from {
+        opacity: 0;
+        transform: scale(0.95);
+    }
+
+    to {
+        opacity: 1;
+        transform: scale(1);
+    }
+}
+
+/* Delete Button */
+.btn-delete {
+    background: linear-gradient(135deg, #ef4444 0%, #dc2626 100%);
+    border: none;
+    color: white;
+    padding: 10px 20px;
+    border-radius: 6px;
+    font-weight: 600;
+    font-size: 14px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    transition: all 0.2s;
+    white-space: nowrap;
+}
+
+.btn-delete:hover:not(:disabled) {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 12px rgba(239, 68, 68, 0.4);
+}
+
+.btn-delete:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* Polish Comparison Row-Aligned View */
+.polish-comparison-view {
+    flex: 1;
+    width: 100%;
+    max-width: 100%;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    /* Critical for flex child scrolling */
+}
+
+.polish-comparison-content {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    /* Critical for flex scrolling */
+    overflow-y: auto;
+}
+
+.polish-comparison-content::-webkit-scrollbar {
+    width: 6px;
+}
+
+.polish-comparison-content::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.polish-comparison-content::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.1);
+    border-radius: 3px;
+}
+
+.polish-comparison-content::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.2);
+}
+
+.polish-comparison-row {
+    display: flex;
+    width: 100%;
+    overflow: hidden;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+    transition: background-color 0.2s ease;
+}
+
+.polish-comparison-row:last-child {
+    border-bottom: none;
+}
+
+.polish-comparison-row:hover:not(.header-row) {
+    background-color: rgba(255, 255, 255, 0.02);
+}
+
+.polish-comparison-row.header-row {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    background: var(--bg-core);
+    border-bottom: 2px solid var(--border-subtle);
+}
+
+.polish-cell {
+    flex: 1;
+    padding: 12px 20px;
+    min-width: 0;
+    overflow: hidden;
+    user-select: text;
+    /* Allow text selection in polish comparison */
+}
+
+.polish-cell pre {
+    font-family: var(--font-sans);
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+    max-width: 100%;
+    overflow-x: hidden;
+    font-size: 14px;
+    line-height: 1.6;
+    margin: 0;
+    color: var(--text-primary);
+    user-select: text;
+    /* Allow text selection */
+}
+
+.original-header,
+.polished-header {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    padding: 8px 20px;
+}
+
+.original-header {
+    color: var(--text-tertiary);
+    border-right: 1px solid var(--border-subtle);
+    background-color: rgba(0, 0, 0, 0.1);
+}
+
+.polished-header {
+    color: var(--accent-gold);
+    background: linear-gradient(90deg, rgba(197, 160, 89, 0.05), transparent);
+}
+
+.original-cell {
+    border-right: 1px solid var(--border-subtle);
+    background-color: rgba(0, 0, 0, 0.1);
+}
+
+.original-cell pre {
+    color: #a0a0a0;
+}
+
+.polished-cell {
+    background: linear-gradient(90deg, rgba(197, 160, 89, 0.02), transparent);
+}
+
+.polished-cell pre {
+    color: #e0e0e0;
+}
+
+.polish-padding {
+    height: 48px;
+    width: 100%;
+}
+
+/* Three-column layout for polish comparison with Chinese review */
+.polish-comparison-row.three-cols {
+    display: flex;
+}
+
+.polish-comparison-row.three-cols .polish-cell {
+    flex: 1;
+    min-width: 0;
+}
+
+.review-header {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    padding: 8px 20px;
+    color: #4ade80;
+    /* Green for review column */
+    background: linear-gradient(90deg, rgba(74, 222, 128, 0.05), transparent);
+}
+
+.review-cell {
+    background: linear-gradient(90deg, rgba(74, 222, 128, 0.02), transparent);
+}
+
+.review-cell pre {
+    color: #86efac;
+    /* Light green for review text */
+}
+
+/* Wider modal when showing three-column comparison */
+.polish-comparison-view:has(.three-cols) {
+    min-width: 0;
+}
+
+/* Make modal wider when polish comparison with three cols is active */
+.reply-editor-modal:has(.three-cols) {
+    width: 1200px;
+    max-width: 98vw;
+}
+
+.draft-editor {
+    flex: 1;
+    width: 100%;
+    padding: 16px;
+    background: var(--bg-core);
+    border: none;
+    color: var(--text-primary);
+    font-size: 14px;
+    line-height: 1.6;
+    resize: none;
+    outline: none;
+    font-family: inherit;
+}
+
+.draft-editor::placeholder {
+    color: var(--text-tertiary);
+}
+
+/* Re-polish button - Premium Gold Outline */
+.btn-repolish {
+    background: transparent;
+    border: 1px solid var(--accent-gold);
+    color: var(--accent-gold);
+    padding: 8px 16px;
+    border-radius: 6px;
+    font-weight: 500;
+    cursor: pointer;
+    font-size: 13px;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+    height: 36px;
+    /* Fixed height for alignment */
+}
+
+.btn-repolish:hover:not(:disabled) {
+    background: rgba(197, 160, 89, 0.1);
+    box-shadow: 0 0 12px rgba(197, 160, 89, 0.2);
+    transform: translateY(-1px);
+}
+
+.btn-repolish:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+/* Two-column layout for result panel */
+.polish-comparison-row.two-cols .polish-cell {
+    flex: 1;
+}
+
+/* Spinning animation for refresh icon */
+@keyframes spin {
+    from {
+        transform: rotate(0deg);
+    }
+
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.spinning {
+    animation: spin 1s linear infinite;
+}
+
+/* Utility Icons - Added by Step 798 */
+.text-gold {
+    color: var(--accent-gold);
+}
+
+.icon-gold {
+    color: var(--accent-gold);
+}
+
+.icon-green {
+    color: #4ade80;
+}
+
+/* Flex alignment for headers with icons */
+.comparison-header span.flex,
+.polish-panel-header,
+.polished-header,
+.review-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+/* Streaming cursor animation */
+.streaming-cursor {
+    display: inline-block;
+    color: var(--accent-gold);
+    font-weight: bold;
+    animation: blink 0.8s step-end infinite;
+    margin-left: 2px;
+}
+
+@keyframes blink {
+
+    0%,
+    100% {
+        opacity: 1;
+    }
+
+    50% {
+        opacity: 0;
+    }
+}
+
+.streaming-placeholder {
+    opacity: 0.7;
+}

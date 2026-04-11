@@ -1,0 +1,229 @@
+.date-range-picker-container {
+    position: relative;
+}
+
+.date-range-display {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    /* 保持左对齐 */
+    gap: 12px;
+    padding: 0 16px;
+    height: 42px;
+    /* 与其他输入框高度一致 */
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    width: 100%;
+    /* 占满容器 */
+    box-sizing: border-box;
+}
+
+.date-range-display:hover {
+    border-color: var(--text-muted);
+}
+
+.date-range-display .date-text {
+    font-size: 0.95rem;
+    color: var(--text-primary);
+    font-weight: 500;
+}
+
+.date-range-display .date-separator {
+    color: var(--text-muted);
+    font-size: 0.9rem;
+}
+
+.date-range-display .calendar-icon {
+    color: var(--text-disabled);
+    margin-left: auto;
+    /* 推到最右侧 */
+}
+
+/* Clear button styles */
+.date-range-display .btn-clear {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    border-radius: 4px;
+    cursor: pointer;
+    margin-left: auto;
+    /* Push to right */
+    transition: all 0.2s;
+}
+
+.date-range-display .btn-clear:hover {
+    background: rgba(220, 38, 38, 0.1);
+    color: #dc2626;
+}
+
+
+
+.date-range-dropdown {
+    position: absolute;
+    top: 100%;
+    margin-top: 8px;
+    background: #1a1a2e;
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+    z-index: 1000;
+    padding: 16px;
+}
+
+.date-range-dropdown.align-center {
+    left: 50%;
+    transform: translateX(-50%);
+}
+
+.date-range-dropdown.align-left {
+    left: 0;
+    transform: none;
+}
+
+.date-range-dropdown.align-right {
+    left: auto;
+    right: 0;
+    transform: none;
+}
+
+/* Light theme override */
+:root[data-theme="light"] .date-range-dropdown,
+[data-theme="light"] .date-range-dropdown {
+    background: #ffffff;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.15);
+}
+
+.calendars-container {
+    display: flex;
+    gap: 24px;
+}
+
+.calendar {
+    width: 240px;
+}
+
+.calendar-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+}
+
+.calendar-header .month-year {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.calendar-header .nav-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    border-radius: 4px;
+    transition: all 0.15s ease;
+}
+
+.calendar-header .nav-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+}
+
+.weekdays {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    margin-bottom: 8px;
+}
+
+.weekday {
+    text-align: center;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    padding: 4px 0;
+    font-weight: 500;
+}
+
+.days-grid {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 2px;
+}
+
+.calendar-day {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 32px;
+    font-size: 0.85rem;
+    color: var(--text-primary);
+    cursor: pointer;
+    border-radius: 4px;
+    transition: all 0.15s ease;
+}
+
+.calendar-day:hover:not(.empty):not(.disabled) {
+    background: var(--bg-hover);
+}
+
+.calendar-day.empty {
+    cursor: default;
+}
+
+.calendar-day.disabled {
+    color: var(--text-muted);
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
+.calendar-day.in-range {
+    background: rgba(79, 172, 254, 0.15);
+    border-radius: 0;
+}
+
+.calendar-day.start {
+    background: rgb(79, 172, 254);
+    color: white;
+    border-radius: 4px 0 0 4px;
+}
+
+.calendar-day.end {
+    background: rgb(79, 172, 254);
+    color: white;
+    border-radius: 0 4px 4px 0;
+}
+
+.calendar-day.start.end {
+    border-radius: 4px;
+}
+
+/* Responsive */
+@media (max-width: 600px) {
+    .calendars-container {
+        flex-direction: column;
+        gap: 16px;
+    }
+
+    .date-range-dropdown {
+        left: 0;
+        transform: none;
+        right: 0;
+        width: calc(100vw - 32px);
+        max-width: 280px;
+    }
+
+    .calendar {
+        width: 100%;
+    }
+}

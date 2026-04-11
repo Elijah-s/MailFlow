@@ -1,0 +1,64 @@
+# ============================================
+# Docker Build Context Exclusions
+# ============================================
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+dev.log
+
+# Database dumps
+*.sql
+*.sql.gz
+
+# ============================================
+# Node modules (reinstalled in container)
+# ============================================
+node_modules
+client/node_modules
+server/node_modules
+
+# ============================================
+# Build outputs (rebuilt in container)
+# ============================================
+client/dist
+
+# ============================================
+# Runtime data (not part of image)
+# ============================================
+server/uploads
+server/sync-state.json
+server/data
+
+# ============================================
+# Sensitive configuration
+# ============================================
+server/.env
+# Note: ai-config.json is mounted as volume, not baked into image
+
+# ============================================
+# Development / IDE
+# ============================================
+.git
+.gitignore
+.vscode
+.idea
+*.swp
+*.swo
+
+# ============================================
+# Documentation (not needed in container)
+# ============================================
+*.md
+!README.md
+PROJECT_DOCUMENTATION.md
+
+# ============================================
+# CI/CD
+# ============================================
+.github
+.gitlab-ci.yml
+Jenkinsfile

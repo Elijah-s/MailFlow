@@ -1,0 +1,38 @@
+.DS_Store
+*.log
+*.sql
+*.sql.gz
+
+node_modules/
+client/node_modules/
+server/node_modules/
+
+client/dist/
+
+server/uploads/
+server/sync-state.json
+server/server-runtime.log
+client/client-runtime.log
+
+# Local DB artifacts (Postgres is the default)
+server/database.sqlite
+
+# Local secrets (keep examples instead)
+server/.env
+server/ai-config.json
+
+# AI Agent
+.ace-tool/
+.agent/
+.claude/
+
+# Temporary/Local Data
+server/data/
+server/scripts/check-local-users.js
+# New Production Configs
+server/.env.production.new
+
+# SSL Certificates
+certs/*.pem
+certs/*.key
+certs/*.crt

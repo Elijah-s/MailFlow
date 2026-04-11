@@ -1,0 +1,159 @@
+/* Login.css - Obsidian Theme Login Page */
+
+.login-container {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    background-color: var(--bg-core);
+    padding: var(--space-2xl);
+}
+
+.login-box {
+    width: 100%;
+    max-width: 400px;
+    background-color: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: var(--space-2xl) 32px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+}
+
+.login-box h1 {
+    font-size: var(--font-3xl);
+    font-weight: 600;
+    color: var(--text-primary);
+    text-align: center;
+    margin-bottom: var(--space-2xl);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-md);
+}
+
+/* 品牌 Logo - 与 Shell 一致 */
+.login-box h1::before {
+    content: 'M';
+    width: 40px;
+    height: 40px;
+    background: linear-gradient(135deg, var(--accent-gold), var(--accent-gold-dim));
+    border-radius: 8px;
+    color: #000;
+    font-weight: bold;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: var(--font-xl);
+}
+
+.login-box form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-lg);
+}
+
+.login-box input {
+    width: 100%;
+    padding: var(--space-md) var(--space-lg);
+    background-color: var(--bg-hover);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: var(--font-sm);
+    transition: all 0.2s ease;
+}
+
+.login-box input::placeholder {
+    color: var(--text-muted);
+}
+
+.login-box input:focus {
+    outline: none;
+    border-color: var(--accent-gold-dim);
+    box-shadow: 0 0 8px var(--accent-gold-glow);
+}
+
+.login-error {
+    padding: var(--space-sm) var(--space-md);
+    background-color: rgba(205, 92, 92, 0.15);
+    border: 1px solid var(--status-error);
+    border-radius: 6px;
+    color: var(--status-error);
+    font-size: var(--font-sm);
+    text-align: center;
+}
+
+.login-box button {
+    width: 100%;
+    padding: var(--space-md) var(--space-lg);
+    background: linear-gradient(135deg, var(--accent-gold), var(--accent-gold-dim));
+    border: none;
+    border-radius: 6px;
+    color: #000;
+    font-family: var(--font-sans);
+    font-size: var(--font-md);
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-sm);
+}
+
+.login-box button:hover:not(:disabled) {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 12px var(--accent-gold-glow);
+}
+
+.login-box button:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+    transform: none;
+}
+
+.login-box button .spinning {
+    animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+    from {
+        transform: rotate(0deg);
+    }
+
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.login-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-lg);
+}
+
+.login-form .form-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-sm);
+}
+
+.login-form label {
+    font-size: var(--font-sm);
+    color: var(--text-secondary);
+}
+
+.login-button {
+    margin-top: var(--space-md);
+}
+
+.error-message {
+    padding: var(--space-sm) var(--space-md);
+    background-color: rgba(205, 92, 92, 0.15);
+    border: 1px solid var(--status-error);
+    border-radius: 6px;
+    color: var(--status-error);
+    font-size: var(--font-sm);
+    text-align: center;
+}

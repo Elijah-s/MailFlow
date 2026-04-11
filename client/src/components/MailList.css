@@ -1,0 +1,288 @@
+/* MailList.css - Obsidian Email List Styles */
+
+.mail-list {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    border-right: 1px solid var(--border-subtle);
+    background-color: var(--bg-sidebar);
+    width: 380px;
+    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+    overflow: hidden;
+}
+
+.mail-list.collapsed {
+    width: 0;
+    min-width: 0;
+    border-right: none;
+    opacity: 0;
+}
+
+.mail-list-header {
+    height: 60px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 20px;
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.mail-list-header h3 {
+    font-size: var(--font-md);
+    font-weight: 500;
+    color: var(--text-primary);
+}
+
+.mail-count {
+    font-size: var(--font-sm);
+    color: var(--text-muted);
+}
+
+.mail-list-body {
+    flex: 1;
+    overflow-y: auto;
+}
+
+/* Mail Item - NO CARDS */
+.mail-item {
+    position: relative;
+    width: 100%;
+    display: flex;
+    gap: var(--space-md);
+    padding: var(--space-md) var(--space-xl);
+    border: none;
+    border-bottom: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-primary);
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 0.15s ease;
+}
+
+.mail-item:hover {
+    background-color: var(--bg-hover);
+}
+
+.mail-item.selected {
+    background-color: var(--bg-active);
+    border-left: 2px solid var(--accent-gold);
+}
+
+.mail-item.unread {
+    background-color: rgba(197, 160, 89, 0.03);
+}
+
+.mail-item.unread .mail-from,
+.mail-item.unread .mail-subject {
+    font-weight: 600;
+}
+
+/* Unread Dot */
+.unread-dot {
+    position: absolute;
+    left: 8px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background-color: var(--accent-gold);
+    z-index: 10;
+    box-shadow: 0 0 4px rgba(0, 0, 0, 0.3);
+}
+
+/* Avatar */
+.mail-avatar {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background-color: var(--bg-hover);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    flex-shrink: 0;
+}
+
+/* Content */
+.mail-content {
+    flex: 1;
+    min-width: 0;
+    /* Allow text truncation */
+}
+
+.mail-header-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 4px;
+}
+
+.mail-from {
+    font-size: var(--font-sm);
+    color: var(--text-primary);
+}
+
+.mail-time {
+    font-size: var(--font-xs);
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    gap: var(--space-xs);
+}
+
+.mail-subject {
+    font-size: var(--font-sm);
+    color: var(--text-primary);
+    margin-bottom: var(--space-xs);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.mail-preview {
+    font-size: var(--font-xs);
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    margin-bottom: 6px;
+}
+
+/* Tags */
+.mail-tags {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.tag {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-xs);
+    padding: 2px var(--space-sm);
+    font-size: 10px;
+    border-radius: 4px;
+    background-color: var(--bg-hover);
+    color: var(--text-muted);
+}
+
+.tag-assigned {
+    background-color: rgba(197, 160, 89, 0.15);
+    color: var(--accent-gold);
+}
+
+.tag-attachment {
+    background-color: rgba(70, 130, 180, 0.15);
+    color: var(--status-info);
+}
+
+.tag-folder {
+    background-color: rgba(46, 139, 87, 0.15);
+    color: var(--status-success);
+}
+
+.tag-replied {
+    background-color: rgba(74, 222, 128, 0.15);
+    color: #4ade80;
+}
+
+.empty-list {
+    padding: 48px 20px;
+    text-align: center;
+    color: var(--text-muted);
+}
+
+/* Light Theme Badge Overrides for Contrast */
+[data-theme='light'] .tag {
+    color: var(--text-secondary);
+    background-color: rgba(0, 0, 0, 0.06);
+}
+
+[data-theme='light'] .tag-assigned {
+    background-color: rgba(212, 175, 55, 0.15);
+    color: #9A7D0A;
+    /* Darker Gold for readability on white */
+}
+
+[data-theme='light'] .tag-attachment {
+    background-color: rgba(70, 130, 180, 0.15);
+    color: #004d80;
+    /* Darker Blue */
+}
+
+[data-theme='light'] .tag-folder {
+    background-color: rgba(46, 139, 87, 0.15);
+    color: #14532d;
+    /* Dark Green */
+}
+
+[data-theme='light'] .tag-replied {
+    background-color: rgba(22, 163, 74, 0.15);
+    color: #15803d;
+    /* Darker Green (green-700) instead of neon #4ade80 */
+}
+
+.tag-notes {
+    background-color: rgba(147, 112, 219, 0.15);
+    color: #a78bfa;
+}
+
+[data-theme='light'] .tag-notes {
+    background-color: rgba(147, 112, 219, 0.15);
+    color: #6d28d9;
+}
+
+.tag-forwarded {
+    background-color: rgba(59, 130, 246, 0.15);
+    color: #60a5fa;
+}
+
+[data-theme='light'] .tag-forwarded {
+    background-color: rgba(59, 130, 246, 0.15);
+    color: #2563eb;
+}
+
+.tag-closed {
+    background-color: rgba(156, 163, 175, 0.15);
+    color: #9ca3af;
+}
+
+[data-theme='light'] .tag-closed {
+    background-color: rgba(107, 114, 128, 0.15);
+    color: #4b5563;
+}
+
+/* 等待核实 - 蓝色 */
+.tag-pending {
+    background-color: rgba(59, 130, 246, 0.15);
+    color: #60a5fa;
+}
+
+[data-theme='light'] .tag-pending {
+    background-color: rgba(59, 130, 246, 0.15);
+    color: #2563eb;
+}
+
+/* 搁置 - 橙色 */
+.tag-onhold {
+    background-color: rgba(251, 146, 60, 0.15);
+    color: #fb923c;
+}
+
+[data-theme='light'] .tag-onhold {
+    background-color: rgba(251, 146, 60, 0.15);
+    color: #c2410c;
+}
+
+/* 争议退款用户 - 红色醒目 */
+.tag-dispute {
+    background-color: rgba(239, 68, 68, 0.15);
+    color: #ef4444;
+    font-weight: 600;
+}
+
+[data-theme='light'] .tag-dispute {
+    background-color: rgba(220, 38, 38, 0.15);
+    color: #dc2626;
+}

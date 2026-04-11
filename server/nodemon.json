@@ -1,0 +1,7 @@
+{
+  "ignore": [
+    "sync-state.json",
+    "ai-config.json",
+    "uploads/**"
+  ]
+}
