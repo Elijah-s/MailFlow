@@ -66,13 +66,15 @@
 
 ### 界面预览
 
+以下截图使用公开示例数据，不包含真实邮箱、域名或私有业务信息。
+
+#### 邮件工作台
+
+![邮件工作台](docs/screenshots/mail-detail.png)
+
 #### AI 配置中心
 
 ![AI 配置中心](docs/screenshots/ai-config.png)
-
-#### 邮件详情与正文对照
-
-![邮件详情与正文对照](docs/screenshots/mail-detail.png)
 
 #### 智能润色
 

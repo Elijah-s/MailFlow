@@ -62,13 +62,15 @@
 
 ## Screenshots
 
+Screenshots use public demo data only. They do not contain real mailboxes, domains, or private business data.
+
+### Mail Workspace
+
+![Mail Workspace](docs/screenshots/mail-detail.png)
+
 ### AI Control Center
 
 ![AI Control Center](docs/screenshots/ai-config.png)
-
-### Mail Detail and Translation View
-
-![Mail Detail and Translation View](docs/screenshots/mail-detail.png)
 
 ### Smart Polish
 
