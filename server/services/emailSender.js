@@ -11,6 +11,22 @@ const ALLOW_SELF_SIGNED_CERTS = process.env.ALLOW_SELF_SIGNED_CERTS !== 'false';
 // Keyed by "host:username" to share connections per account
 const transporterPool = new Map();
 
+function normalizeReferenceHeader(value) {
+    if (!value) return [];
+    const raw = Array.isArray(value) ? value.join(' ') : String(value);
+    return raw
+        .split(/[\s,]+/)
+        .map(item => item.trim())
+        .filter(Boolean);
+}
+
+function buildReplyReferences(originalEmail) {
+    return Array.from(new Set([
+        ...normalizeReferenceHeader(originalEmail?.rfcReferences),
+        ...normalizeReferenceHeader(originalEmail?.messageId),
+    ]));
+}
+
 /**
  * Get or create a pooled SMTP transporter for an account
  * @param {Object} account - Mail account with SMTP settings
@@ -33,7 +49,7 @@ function getPooledTransporter(account) {
         maxConnections: 10,          // Max 10 concurrent connections (for 10-15 agents)
         maxMessages: 100,            // Rebuild connection after 100 messages
         rateDelta: 1000,             // Rate limit window: 1 second
-        rateLimit: 2,                // Rate limit: 2 emails per second
+        rateLimit: 2,                // Lark limit: 2 emails per second
         connectionTimeout: 30000,    // Connection timeout: 30s
         greetingTimeout: 30000,      // Greeting timeout: 30s
         socketTimeout: 60000,        // Socket timeout: 60s
@@ -97,6 +113,7 @@ class EmailSenderService {
             const fullContent = isHtml
                 ? `${finalHtml}<br><br>${quotedOriginal}`
                 : `${content}\n\n${quotedOriginal}`;
+            const references = buildReplyReferences(originalEmail);
 
             // Prepare regular attachments for nodemailer
             const mailAttachments = attachments.map(att => ({
@@ -119,7 +136,7 @@ class EmailSenderService {
                 text: isHtml ? undefined : fullContent,
                 html: isHtml ? fullContent : undefined,
                 inReplyTo: originalEmail.messageId,
-                references: originalEmail.messageId,
+                references: references.length > 0 ? references : originalEmail.messageId,
                 attachments: allAttachments.length > 0 ? allAttachments : undefined,
             };
 

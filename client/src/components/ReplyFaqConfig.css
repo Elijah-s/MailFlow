@@ -1,0 +1,501 @@
+.reply-faq-config-page {
+    height: 100%;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 24px;
+    background: var(--bg-core);
+    box-sizing: border-box;
+}
+
+.reply-faq-config-header,
+.reply-faq-config-toolbar,
+.reply-faq-config-layout,
+.reply-faq-config-list,
+.reply-faq-config-editor {
+    min-width: 0;
+}
+
+.reply-faq-config-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+}
+
+.reply-faq-config-header h2 {
+    margin: 0 0 4px;
+    font-size: 18px;
+    color: var(--text-primary);
+}
+
+.reply-faq-config-header p {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.reply-faq-config-toolbar {
+    display: grid;
+    grid-template-columns: minmax(160px, 220px) minmax(300px, 1fr) minmax(170px, 220px) minmax(130px, 160px);
+    gap: 12px;
+}
+
+.reply-faq-config-toolbar label,
+.reply-faq-config-form label {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+.reply-faq-config-toolbar label > span,
+.reply-faq-config-form label > span {
+    font-size: 11px;
+    line-height: 1;
+    color: var(--text-secondary);
+}
+
+.reply-faq-config-toolbar select,
+.reply-faq-config-toolbar input,
+.reply-faq-config-form input,
+.reply-faq-config-form textarea {
+    width: 100%;
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    padding: 10px 12px;
+    font-size: 13px;
+    box-sizing: border-box;
+}
+
+.reply-faq-config-toolbar select {
+    appearance: none;
+    cursor: pointer;
+    padding-right: 34px;
+    background:
+        linear-gradient(45deg, transparent 50%, var(--text-secondary) 50%) right 16px center / 6px 6px no-repeat,
+        linear-gradient(135deg, var(--text-secondary) 50%, transparent 50%) right 11px center / 6px 6px no-repeat,
+        linear-gradient(to right, transparent, transparent) var(--bg-panel);
+}
+
+.reply-faq-config-toolbar select:hover {
+    border-color: rgba(197, 160, 89, 0.55);
+    background:
+        linear-gradient(45deg, transparent 50%, var(--text-primary) 50%) right 16px center / 6px 6px no-repeat,
+        linear-gradient(135deg, var(--text-primary) 50%, transparent 50%) right 11px center / 6px 6px no-repeat,
+        linear-gradient(to right, var(--bg-hover), var(--bg-hover));
+}
+
+.reply-faq-config-toolbar select:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+}
+
+.reply-faq-config-toolbar select option {
+    background: var(--bg-panel);
+    color: var(--text-primary);
+}
+
+.reply-faq-config-toolbar select:focus,
+.reply-faq-config-toolbar input:focus,
+.reply-faq-config-form input:focus,
+.reply-faq-config-form textarea:focus,
+.reply-faq-config-tabs button:focus,
+.reply-faq-config-primary:focus,
+.reply-faq-config-secondary:focus,
+.reply-faq-config-danger:focus,
+.reply-faq-config-status-switch:focus-within {
+    outline: 2px solid var(--accent-gold);
+    outline-offset: 2px;
+}
+
+.reply-faq-config-search > div {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    background: var(--bg-panel);
+    color: var(--text-secondary);
+    padding: 0 10px;
+}
+
+.reply-faq-config-search input {
+    border: none;
+    background: transparent;
+    padding: 10px 0;
+}
+
+.reply-faq-config-layout {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(300px, 380px) minmax(0, 1fr);
+    gap: 16px;
+    width: 100%;
+}
+
+.reply-faq-config-list,
+.reply-faq-config-editor {
+    border: 1px solid var(--border-subtle);
+    border-radius: 14px;
+    background: var(--bg-panel);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.reply-faq-config-list-header,
+.reply-faq-config-panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.reply-faq-config-list-header > div,
+.reply-faq-config-panel-header > div:first-child {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.reply-faq-config-list-header strong,
+.reply-faq-config-panel-header strong {
+    color: var(--text-primary);
+    font-size: 13px;
+}
+
+.reply-faq-config-list-body,
+.reply-faq-config-history-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+}
+
+.reply-faq-config-list-item {
+    width: 100%;
+    text-align: left;
+    border: none;
+    border-bottom: 1px solid var(--border-subtle);
+    background: transparent;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    cursor: pointer;
+}
+
+.reply-faq-config-list-item:hover,
+.reply-faq-config-list-item.active {
+    background: var(--bg-hover);
+}
+
+.reply-faq-config-list-item.active {
+    box-shadow: inset 3px 0 0 var(--accent-gold);
+}
+
+.reply-faq-config-list-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.reply-faq-config-list-item-top strong {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.reply-faq-config-list-item-top .enabled,
+.reply-faq-config-list-item-top .disabled {
+    flex: 0 0 auto;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+}
+
+.reply-faq-config-list-item-top .enabled {
+    background: rgba(50, 174, 110, 0.12);
+    color: #2ca46d;
+}
+
+.reply-faq-config-list-item-top .disabled {
+    background: rgba(216, 79, 104, 0.12);
+    color: #d84f68;
+}
+
+.reply-faq-config-list-item-meta,
+.reply-faq-config-list-item p,
+.reply-faq-config-history-meta,
+.reply-faq-config-history-summary,
+.reply-faq-config-empty,
+.reply-faq-config-error,
+.reply-faq-config-success {
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.reply-faq-config-list-item p {
+    margin: 0;
+    line-height: 1.45;
+}
+
+.reply-faq-config-tabs {
+    display: inline-flex;
+    gap: 6px;
+    padding: 4px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    background: var(--bg-core);
+}
+
+.reply-faq-config-tabs button {
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 6px 10px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+}
+
+.reply-faq-config-tabs button.active {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+}
+
+.reply-faq-config-tabs button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.reply-faq-config-panel-tools {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    flex: 0 0 auto;
+}
+
+.reply-faq-config-status-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 36px;
+    padding: 4px 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    background: var(--bg-core);
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+}
+
+.reply-faq-config-status-switch input {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.reply-faq-config-status-switch > span {
+    position: relative;
+    width: 34px;
+    height: 18px;
+    border-radius: 999px;
+    background: rgba(216, 79, 104, 0.24);
+    transition: background 0.18s ease;
+}
+
+.reply-faq-config-status-switch > span::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+    transition: transform 0.18s ease;
+}
+
+.reply-faq-config-status-switch strong {
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.reply-faq-config-status-switch.enabled {
+    border-color: rgba(50, 174, 110, 0.28);
+    background: rgba(50, 174, 110, 0.08);
+    color: #2ca46d;
+}
+
+.reply-faq-config-status-switch.enabled > span {
+    background: #2ca46d;
+}
+
+.reply-faq-config-status-switch.enabled > span::after {
+    transform: translateX(16px);
+}
+
+.reply-faq-config-status-switch.disabled {
+    border-color: rgba(216, 79, 104, 0.28);
+    color: #d84f68;
+}
+
+.reply-faq-config-form {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 18px;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-content: start;
+    gap: 12px;
+}
+
+.reply-faq-config-body-field,
+.reply-faq-config-summary-field {
+    grid-column: 1 / -1;
+}
+
+.reply-faq-config-form textarea {
+    resize: vertical;
+    min-height: 280px;
+}
+
+.reply-faq-config-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    padding: 14px 16px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.reply-faq-config-primary,
+.reply-faq-config-secondary,
+.reply-faq-config-danger {
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 9px 14px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 13px;
+}
+
+.reply-faq-config-primary {
+    background: var(--accent-gold);
+    border-color: var(--accent-gold);
+    color: var(--accent-contrast);
+}
+
+.reply-faq-config-secondary {
+    background: transparent;
+    color: var(--text-secondary);
+}
+
+.reply-faq-config-danger {
+    margin-right: auto;
+    border-color: rgba(216, 79, 104, 0.35);
+    background: rgba(216, 79, 104, 0.08);
+    color: #d84f68;
+}
+
+.reply-faq-config-danger:hover:not(:disabled) {
+    border-color: rgba(216, 79, 104, 0.58);
+    background: rgba(216, 79, 104, 0.14);
+}
+
+.reply-faq-config-primary:disabled,
+.reply-faq-config-secondary:disabled,
+.reply-faq-config-danger:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+}
+
+.reply-faq-config-secondary.history {
+    margin-top: 10px;
+}
+
+.reply-faq-config-history-item {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.reply-faq-config-history-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 4px;
+}
+
+.reply-faq-config-history-top strong {
+    font-size: 13px;
+    color: var(--text-primary);
+}
+
+.reply-faq-config-empty,
+.reply-faq-config-error,
+.reply-faq-config-success {
+    padding: 14px 16px;
+}
+
+.reply-faq-config-error,
+.reply-faq-config-success {
+    border-radius: 12px;
+}
+
+.reply-faq-config-error {
+    border: 1px solid rgba(216, 79, 104, 0.28);
+    background: rgba(216, 79, 104, 0.08);
+    color: #d84f68;
+}
+
+.reply-faq-config-success {
+    border: 1px solid rgba(50, 174, 110, 0.28);
+    background: rgba(50, 174, 110, 0.08);
+    color: #2ca46d;
+}
+
+@media (max-width: 1240px) {
+    .reply-faq-config-layout {
+        grid-template-columns: 1fr;
+    }
+
+    .reply-faq-config-toolbar {
+        grid-template-columns: 1fr 1fr;
+    }
+}
+
+@media (max-width: 720px) {
+    .reply-faq-config-toolbar {
+        grid-template-columns: 1fr;
+    }
+
+    .reply-faq-config-header,
+    .reply-faq-config-panel-header {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .reply-faq-config-panel-tools {
+        justify-content: space-between;
+    }
+}

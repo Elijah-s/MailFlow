@@ -1,20 +1,78 @@
 const express = require('express');
 const router = express.Router();
-const fs = require('fs');
-const path = require('path');
 const crypto = require('crypto');
 const { Op } = require('sequelize');
 
 const { authMiddleware } = require('../middleware/auth');
 const { requirePermission, PERMISSIONS, hasPermission } = require('../middleware/permissions');
-const { assertSafeHttpUrl } = require('../utils/ssrfGuard');
+const { assertSafeHttpUrl, getSafeAllowLoopback } = require('../utils/ssrfGuard');
 const { TranslationCache, Email } = require('../models');
 const { getEmailTextForTranslation, getLegacyEmailTextForTranslation } = require('../utils/translationText');
 const translationJobs = require('../services/translationJobs');
 const { logTokenUsage, estimateTokens } = require('../services/tokenUsageService');
+const translationService = require('../services/translationService');
+const workloadScheduler = require('../services/workloadScheduler');
+const { configureTranslationProvider } = translationService;
+const {
+    CONFIG_FILES,
+    readJsonConfig,
+    writeJsonConfig,
+} = require('../services/runtimeConfigRepository');
 
 const DEFAULT_AI_TIMEOUT_MS = 90_000;
 const DEFAULT_TRANSLATION_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const DEFAULT_KB_MAX_CHARS = 60_000;
+
+const DEFAULT_FEATURE_ASSIGNMENT = {
+    translation: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
+    polish: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
+    analysis: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '', enabled: false },
+    spamFilter: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
+    autoReplyV3: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
+    draftReply: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
+    threadSummary: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
+};
+
+function buildDefaultConfig() {
+    return {
+        providers: [],
+        targetLanguage: 'zh-CN',
+        kbVaultPath: '',
+        kbAutoTrigger: false,
+        kbMaxChars: DEFAULT_KB_MAX_CHARS,
+        featureAssignment: { ...DEFAULT_FEATURE_ASSIGNMENT },
+    };
+}
+
+function normalizeConfig(config) {
+    const defaults = buildDefaultConfig();
+    const incoming = config && typeof config === 'object' ? config : {};
+    const incomingFeatureAssignment = incoming.featureAssignment || {};
+    const autoReplyV3Incoming = incomingFeatureAssignment.autoReplyV3 || {};
+    const draftReplyIncoming = incomingFeatureAssignment.draftReply || {};
+    const autoReplyV3Fallback = (!autoReplyV3Incoming.providerId && !autoReplyV3Incoming.model)
+        ? draftReplyIncoming
+        : {};
+    return {
+        ...defaults,
+        ...incoming,
+        providers: Array.isArray(incoming.providers) ? incoming.providers : defaults.providers,
+        kbVaultPath: typeof incoming.kbVaultPath === 'string' ? incoming.kbVaultPath : defaults.kbVaultPath,
+        kbAutoTrigger: incoming.kbAutoTrigger === true,
+        kbMaxChars: Number.isFinite(Number(incoming.kbMaxChars))
+            ? Math.min(Math.max(Number(incoming.kbMaxChars), 1000), 200000)
+            : defaults.kbMaxChars,
+        featureAssignment: {
+            translation: { ...defaults.featureAssignment.translation, ...(incomingFeatureAssignment.translation || {}) },
+            polish: { ...defaults.featureAssignment.polish, ...(incomingFeatureAssignment.polish || {}) },
+            analysis: { ...defaults.featureAssignment.analysis, ...(incomingFeatureAssignment.analysis || {}) },
+            spamFilter: { ...defaults.featureAssignment.spamFilter, ...(incomingFeatureAssignment.spamFilter || {}) },
+            autoReplyV3: { ...defaults.featureAssignment.autoReplyV3, ...autoReplyV3Fallback, ...autoReplyV3Incoming },
+            draftReply: { ...defaults.featureAssignment.draftReply, ...draftReplyIncoming },
+            threadSummary: { ...defaults.featureAssignment.threadSummary, ...(incomingFeatureAssignment.threadSummary || {}) },
+        },
+    };
+}
 
 function getTranslationInput(email) {
     return getEmailTextForTranslation(email, {
@@ -78,6 +136,14 @@ function buildChatCompletionsEndpoint(baseUrl) {
         if (normalized.endsWith('/v1')) return `${normalized}/chat/completions`;
         return `${normalized}/v1/chat/completions`;
     }
+}
+
+function sendBusyJson(res, err) {
+    return res.status(503).json({
+        error: err?.message || 'AI provider is busy',
+        code: 'AI_PROVIDER_BUSY',
+        retryable: true,
+    });
 }
 
 /**
@@ -161,7 +227,7 @@ function extractTextFromResponse(data) {
     if (data.choices?.[0]?.message?.content) {
         return data.choices[0].message.content;
     }
-    // Try Gemini native response format
+    // Try Gemini native format (via Antigravity proxy)
     if (data.response?.candidates?.[0]?.content?.parts?.[0]?.text) {
         return data.response.candidates[0].content.parts[0].text;
     }
@@ -172,8 +238,9 @@ function extractTextFromResponse(data) {
     return null;
 }
 
-// Helper: Generate team name from account email domain
-// e.g., "support@example.com" -> "The Example Team"
+// Helper: Generate team name from account email
+// e.g., "contact@example.com" -> "The ExampleProduct Team"
+// e.g., "support@example-product.test" -> "The Example Product Team"
 function getTeamNameFromEmail(email) {
     if (!email) return 'The Support Team';
 
@@ -186,7 +253,9 @@ function getTeamNameFromEmail(email) {
         const domainParts = domain.split('.');
         const mainPart = domainParts[0];
 
-        // Convert the domain prefix into a readable team name
+        // Convert to title case and format as team name
+        // e.g., "example-product" -> "ExampleProduct"
+        // e.g., "example-product" -> "Example Product"
         const teamName = mainPart
             .replace(/([a-z])([A-Z])/g, '$1 $2') // Add space before capitals
             .split(/[_-]/) // Split on underscores/hyphens
@@ -199,38 +268,18 @@ function getTeamNameFromEmail(email) {
     }
 }
 
-// Config file path
-const CONFIG_FILE = path.join(__dirname, '../ai-config.json');
+const CONFIG_FILE = CONFIG_FILES.ai;
 
-// Load config from file or use default
 function loadConfig() {
-    try {
-        if (fs.existsSync(CONFIG_FILE)) {
-            const data = fs.readFileSync(CONFIG_FILE, 'utf8');
-            return JSON.parse(data);
-        }
-    } catch (error) {
-        console.error('[AI Config] Error loading config:', error);
-    }
-
-    // Return default config if file doesn't exist or error occurred
-    return {
-        providers: [],
-        targetLanguage: 'zh-CN',
-        // Feature assignment: which provider/model to use for each function
-        featureAssignment: {
-            translation: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
-            polish: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
-            analysis: { providerId: '', model: '', enabled: false },
-            spamFilter: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' }
-        }
-    };
+    return readJsonConfig(CONFIG_FILE, {
+        defaultValue: buildDefaultConfig(),
+        normalize: normalizeConfig,
+    }).value;
 }
 
-// Save config to file
 function saveConfig(config) {
     try {
-        fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2), 'utf8');
+        writeJsonConfig(CONFIG_FILE, config, { normalize: normalizeConfig });
         console.log('[AI Config] Configuration saved to file');
         return true;
     } catch (error) {
@@ -246,7 +295,7 @@ let aiConfig = loadConfig();
 router.get('/ai/models', authMiddleware, (req, res) => {
     // Return only necessary info: provider id, name, and models list
     const availableModels = aiConfig.providers
-        .filter(p => p.isActive)
+        .filter(p => p.isActive && p.apiKey)
         .map(p => ({
             id: p.id,
             name: p.name,
@@ -263,6 +312,7 @@ router.get('/ai-config', authMiddleware, requirePermission(PERMISSIONS.AI_CONFIG
     // Mask API keys and BaseURLs for view-only users
     const maskedConfig = {
         ...aiConfig,
+        kbVaultPath: canManage ? aiConfig.kbVaultPath : '',
         providers: aiConfig.providers.map(p => ({
             ...p,
             apiKey: canManage
@@ -277,7 +327,7 @@ router.get('/ai-config', authMiddleware, requirePermission(PERMISSIONS.AI_CONFIG
 // Save AI configuration (超级管理员 + 支持组)
 router.post('/ai-config', authMiddleware, requirePermission(PERMISSIONS.AI_CONFIG_MANAGE), (req, res) => {
     try {
-        const { providers, targetLanguage, featureAssignment } = req.body;
+        const { providers, targetLanguage, featureAssignment, kbVaultPath, kbAutoTrigger, kbMaxChars } = req.body;
 
         // Update providers, preserving real API keys if masked version is sent
         if (providers && Array.isArray(providers)) {
@@ -298,13 +348,29 @@ router.post('/ai-config', authMiddleware, requirePermission(PERMISSIONS.AI_CONFI
             aiConfig.targetLanguage = targetLanguage;
         }
 
+        if (typeof kbVaultPath === 'string') {
+            aiConfig.kbVaultPath = kbVaultPath.trim();
+        }
+
+        if (kbAutoTrigger !== undefined) {
+            aiConfig.kbAutoTrigger = kbAutoTrigger === true;
+        }
+
+        if (kbMaxChars !== undefined) {
+            const normalizedKbMaxChars = Math.min(Math.max(Number(kbMaxChars) || DEFAULT_KB_MAX_CHARS, 1000), 200000);
+            aiConfig.kbMaxChars = normalizedKbMaxChars;
+        }
+
         // Update feature assignment
         if (featureAssignment) {
             aiConfig.featureAssignment = {
+                ...DEFAULT_FEATURE_ASSIGNMENT,
                 ...aiConfig.featureAssignment,
                 ...featureAssignment
             };
         }
+
+        aiConfig = normalizeConfig(aiConfig);
 
         // Persist to file
         if (!saveConfig(aiConfig)) {
@@ -327,7 +393,7 @@ router.post('/ai-config', authMiddleware, requirePermission(PERMISSIONS.AI_CONFI
 router.post('/test-provider', authMiddleware, requirePermission(PERMISSIONS.AI_CONFIG_MANAGE), async (req, res) => {
     try {
         const isProduction = process.env.NODE_ENV === 'production';
-        const allowLoopback = process.env.SSRF_ALLOW_LOOPBACK === 'true';
+        const allowLoopback = getSafeAllowLoopback();
         const { providerId, baseUrl, apiKey, model } = req.body;
 
         // Get provider info - prioritize using stored config if providerId is provided
@@ -509,7 +575,7 @@ router.post('/test-provider', authMiddleware, requirePermission(PERMISSIONS.AI_C
 async function handleProviderModelsRequest(req, res) {
     try {
         const isProduction = process.env.NODE_ENV === 'production';
-        const allowLoopback = process.env.SSRF_ALLOW_LOOPBACK === 'true';
+        const allowLoopback = getSafeAllowLoopback();
         const { providerId, baseUrl, apiKey } = req.body;
 
         let resolvedBaseUrl = baseUrl;
@@ -613,191 +679,39 @@ router.post('/ai/provider-models', authMiddleware, requirePermission(PERMISSIONS
 // Translate text
 router.post('/translate', authMiddleware, async (req, res) => {
     try {
-        let { text, emailId, force, simple } = req.body;
-
-        // 如果没有提供 text 但提供了 emailId，从数据库获取邮件内容
-        // 这确保文本处理逻辑统一在后端，避免前端和预翻译的不一致
-        if (!text && emailId) {
-            const email = await Email.findByPk(emailId);
-            if (!email) {
-                return res.status(404).json({ error: '邮件不存在' });
-            }
-            text = getTranslationInput(email);
-            if (!text) {
-                return res.status(400).json({ error: '邮件没有可翻译的内容' });
-            }
-        }
-
-        if (!text) {
-            return res.status(400).json({ error: '请提供翻译内容或邮件ID' });
-        }
-
-        // Get provider based on feature assignment or fallback to active provider
-        let provider, model;
-        const translationAssignment = aiConfig.featureAssignment?.translation;
-
-        if (translationAssignment?.providerId) {
-            // Use assigned provider for translation
-            provider = aiConfig.providers.find(p => p.id === translationAssignment.providerId);
-            model = translationAssignment.model;
-        }
-
-        // Fallback to active provider (backwards compatibility)
-        if (!provider) {
-            provider = aiConfig.providers.find(p => p.isActive);
-            model = provider?.models?.[0];
-        }
-
-        if (!provider) {
-            return res.status(400).json({ error: '未配置翻译服务商' });
-        }
-
-        if (!provider.apiKey) {
-            return res.status(400).json({ error: 'API Key 未配置' });
-        }
-
-        if (!model) {
-            model = provider.models?.[0];
-        }
-
-        if (!model) {
-            return res.status(400).json({ error: '未配置模型' });
-        }
-
-        // Get maxTokens from provider config or use default
-        const maxTokens = provider.maxTokens || 8192;
-        const timeoutMs = Number.isFinite(provider.timeoutMs) ? provider.timeoutMs : DEFAULT_AI_TIMEOUT_MS;
-        const targetLanguage = aiConfig.targetLanguage || 'zh-CN';
-
-        const sourceHash = crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
-        const cacheKey = buildTranslationCacheKey({
-            targetLanguage,
-            sourceHash,
+        const { text, emailId, force, simple } = req.body || {};
+        const result = await translationService.translateEmail({
+            emailId,
+            text,
+            force: force === true,
+            simple: simple === true,
+            type: simple ? 'subject' : 'body',
+            workloadFeature: force === true ? 'translation_retranslation' : 'translation_manual',
         });
 
-        // Shared cache hit (cross-device) - skip if force=true
-        if (!force) {
-            try {
-                const cached = await TranslationCache.findOne({ where: { cacheKey } });
-                if (cached) {
-                    const expired = cached.expiresAt && new Date(cached.expiresAt).getTime() <= Date.now();
-                    if (!expired) {
-                        const payload = parseCachedTranslation(cached.translation);
-                        if (hasTranslationErrorSegments(payload)) {
-                            console.warn(`[Translation] Cache contains error segments, skipping cache: ${cacheKey}`);
-                        } else {
-                            console.log(`[Translation] Cache hit: ${cacheKey}`);
-                            return res.json({
-                                translation: payload,
-                                isStructured: Boolean(cached.isStructured),
-                                cached: true,
-                            });
-                        }
-                    }
-                }
-            } catch (cacheErr) {
-                console.warn('[Translation] Cache read failed:', cacheErr.message);
-            }
-        } else {
-            console.log(`[Translation] Force re-translate, skipping cache for: ${cacheKey}`);
-        }
-
-        console.log(`[Translation] Using provider: ${provider.name}, model: ${model}, maxTokens: ${maxTokens}, timeoutMs: ${timeoutMs}${simple ? ' (simple mode)' : ''}`);
-
-        // Simple mode: direct text translation (for short text like email subjects)
-        if (simple) {
-            try {
-                const translatedText = await translateWithOpenAICompatible(
-                    text,
-                    resolveBaseUrl(provider.baseUrl),
-                    provider.apiKey,
-                    model,
-                    targetLanguage,
-                    maxTokens,
-                    timeoutMs,
-                    provider.sendMaxTokens !== false
-                );
-
-                saveTranslationCache({
-                    cacheKey,
-                    emailId,
-                    providerId: provider.id || provider.name || null,
-                    model,
-                    targetLanguage,
-                    sourceHash,
-                    isStructured: false,
-                    translation: translatedText,
-                }).catch(err => console.warn('[Translation] Cache write failed:', err.message));
-
-                return res.json({ translation: translatedText, isStructured: false });
-            } catch (simpleError) {
-                console.error('[Translation] Simple translation error:', simpleError);
-                return res.status(500).json({ error: simpleError.message || 'Translation failed' });
-            }
-        }
-
-        // Call translation service
-        // Try structured translation first for better UI alignment
-        try {
-            const translationSegments = await translateStructureWithOpenAICompatible(
-                text,
-                resolveBaseUrl(provider.baseUrl),
-                provider.apiKey,
-                model,
-                targetLanguage,
-                maxTokens,
-                timeoutMs,
-                provider.sendMaxTokens !== false  // Pass sendMaxTokens flag
-            );
-
-            if (!hasTranslationErrorSegments(translationSegments)) {
-                saveTranslationCache({
-                    cacheKey,
-                    emailId,
-                    providerId: provider.id || provider.name || null,
-                    model,
-                    targetLanguage,
-                    sourceHash,
-                    isStructured: true,
-                    translation: translationSegments,
-                }).catch(err => console.warn('[Translation] Cache write failed:', err.message));
-            } else {
-                console.warn('[Translation] Skipping cache write for error segments (structured)');
-            }
-
-            res.json({ translation: translationSegments, isStructured: true, ...(emailId ? { sourceText: text } : {}) });
-        } catch (structureError) {
-            console.warn('[Translation] Structured translation failed, falling back to text:', structureError.message);
-            // Prefer paragraph-aligned fallback to keep UI row alignment
-            const translationSegments = await translateByParagraphsWithOpenAICompatible(
-                text,
-                resolveBaseUrl(provider.baseUrl),
-                provider.apiKey,
-                model,
-                targetLanguage,
-                maxTokens,
-                timeoutMs,
-                provider.sendMaxTokens !== false  // Pass sendMaxTokens flag
-            );
-
-            if (!hasTranslationErrorSegments(translationSegments)) {
-                saveTranslationCache({
-                    cacheKey,
-                    emailId,
-                    providerId: provider.id || provider.name || null,
-                    model,
-                    targetLanguage,
-                    sourceHash,
-                    isStructured: true,
-                    translation: translationSegments,
-                }).catch(err => console.warn('[Translation] Cache write failed:', err.message));
-            } else {
-                console.warn('[Translation] Skipping cache write for error segments (fallback=paragraphs)');
-            }
-
-            res.json({ translation: translationSegments, isStructured: true, fallback: 'paragraphs', ...(emailId ? { sourceText: text } : {}) });
-        }
+        return res.json({
+            translation: result.translation,
+            isStructured: Boolean(result.isStructured),
+            cached: Boolean(result.cached),
+            ...(result.fallback ? { fallback: result.fallback } : {}),
+            ...(emailId ? { sourceText: result.sourceText } : {}),
+            ...(result.usedFallback ? { usedFallback: true } : {}),
+        });
     } catch (error) {
+        if (workloadScheduler.isBusyError(error)) {
+            return sendBusyJson(res, error);
+        }
+        if (error?.message === '邮件不存在') {
+            return res.status(404).json({ error: error.message });
+        }
+        if (
+            error?.message === '邮件没有可翻译的内容' ||
+            error?.message === '请提供翻译内容或邮件ID' ||
+            error?.message === '未配置翻译服务商' ||
+            error?.message === 'API Key 未配置'
+        ) {
+            return res.status(400).json({ error: error.message });
+        }
         console.error('[Translation] Error:', error);
         res.status(500).json({ error: error.message || 'Translation failed' });
     }
@@ -960,7 +874,54 @@ router.get('/translate/cache/:emailId', authMiddleware, async (req, res) => {
         const text = getTranslationInput(email);
         const legacyText = !text ? '' : getLegacyTranslationInput(email);
 
-        if (!text) return res.json({ cached: false });
+        // 辅助：查找标题翻译缓存（正文为空时仍可用）
+        const noErrorTranslation = { [Op.notILike]: '%[Translation Error:%' };
+        const now = new Date();
+
+        async function findSubjectCache() {
+            const subjectText = (email.subject || '').trim();
+            if (!subjectText) return null;
+            const subjectHash = crypto.createHash('sha256').update(subjectText, 'utf8').digest('hex');
+            const subjectCacheKey = buildTranslationCacheKey({ targetLanguage, sourceHash: subjectHash });
+            let sc = await TranslationCache.findOne({ where: { cacheKey: subjectCacheKey, translation: noErrorTranslation } });
+            if (!sc) {
+                sc = await TranslationCache.findOne({
+                    where: {
+                        emailId,
+                        targetLanguage,
+                        sourceHash: subjectHash,
+                        isStructured: false,
+                        translation: noErrorTranslation,
+                        [Op.or]: [
+                            { expiresAt: null },
+                            { expiresAt: { [Op.gt]: now } },
+                        ],
+                    },
+                    order: [['updatedAt', 'DESC'], ['id', 'DESC']],
+                });
+            }
+            if (sc && (!sc.expiresAt || new Date(sc.expiresAt).getTime() > Date.now())) {
+                const parsed = parseCachedTranslation(sc.translation);
+                if (!hasTranslationErrorSegments(parsed)) return parsed;
+            }
+            return null;
+        }
+
+        // 正文为空时：仅尝试返回已缓存的标题翻译
+        if (!text) {
+            const subjectOnly = await findSubjectCache();
+            if (subjectOnly) {
+                console.log(`[Translation] Subject-only cache hit for email #${emailId}`);
+                return res.json({
+                    cached: true,
+                    translation: null,
+                    subjectTranslation: subjectOnly,
+                    isStructured: false,
+                    sourceText: '',
+                });
+            }
+            return res.json({ cached: false });
+        }
 
         const sourceHash = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
         const cacheKey = buildTranslationCacheKey({
@@ -979,11 +940,9 @@ router.get('/translate/cache/:emailId', authMiddleware, async (req, res) => {
             : null;
 
         // 查找缓存：
-        // 1) 优先用“当前 provider/model”的 cacheKey（命中最快）
-        // 2) 若用户切换过服务商/模型，则回退到“同 emailId + 同 sourceHash + 同语言”的任意缓存
-        //    这样预翻译的结果仍可自动显示（避免因切换服务商导致 UI 看起来像“没有预翻译”）
-        const now = new Date();
-        const noErrorTranslation = { [Op.notILike]: '%[Translation Error:%' };
+        // 1) 优先用”当前 provider/model”的 cacheKey（命中最快）
+        // 2) 若用户切换过服务商/模型，则回退到”同 emailId + 同 sourceHash + 同语言”的任意缓存
+        //    这样预翻译的结果仍可自动显示（避免因切换服务商导致 UI 看起来像”没有预翻译”）
 
         let cached = await TranslationCache.findOne({ where: { cacheKey, translation: noErrorTranslation } });
         if (!cached && legacyCacheKey) {
@@ -1054,38 +1013,7 @@ router.get('/translate/cache/:emailId', authMiddleware, async (req, res) => {
         }
 
         // 同时获取主题翻译（如果有）
-        let subjectTranslation = null;
-        const subjectText = (email.subject || '').trim();
-        if (subjectText) {
-            const subjectHash = crypto.createHash('sha256').update(subjectText, 'utf8').digest('hex');
-            const subjectCacheKey = buildTranslationCacheKey({
-                targetLanguage,
-                sourceHash: subjectHash,
-            });
-            let subjectCached = await TranslationCache.findOne({ where: { cacheKey: subjectCacheKey, translation: noErrorTranslation } });
-            if (!subjectCached) {
-                subjectCached = await TranslationCache.findOne({
-                    where: {
-                        emailId,
-                        targetLanguage,
-                        sourceHash: subjectHash,
-                        isStructured: false,
-                        translation: noErrorTranslation,
-                        [Op.or]: [
-                            { expiresAt: null },
-                            { expiresAt: { [Op.gt]: now } },
-                        ],
-                    },
-                    order: [['updatedAt', 'DESC'], ['id', 'DESC']],
-                });
-            }
-            if (subjectCached && (!subjectCached.expiresAt || new Date(subjectCached.expiresAt).getTime() > Date.now())) {
-                const parsedSubject = parseCachedTranslation(subjectCached.translation);
-                if (!hasTranslationErrorSegments(parsedSubject)) {
-                    subjectTranslation = parsedSubject;
-                }
-            }
-        }
+        const subjectTranslation = await findSubjectCache();
 
         console.log(`[Translation] Cache hit for email #${emailId}`);
         res.json({
@@ -1102,7 +1030,8 @@ router.get('/translate/cache/:emailId', authMiddleware, async (req, res) => {
     }
 });
 
-function fetchWithTimeout(url, options, timeoutMs = DEFAULT_AI_TIMEOUT_MS) {
+async function fetchWithTimeout(url, options, timeoutMs = DEFAULT_AI_TIMEOUT_MS) {
+    await assertSafeHttpUrl(url, { allowLoopback: getSafeAllowLoopback() });
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -1227,6 +1156,98 @@ function extractJsonCandidate(content) {
     }
 
     return raw;
+}
+
+function tryRepairTranslationJson(jsonStr) {
+    if (!jsonStr) return null;
+
+    // Strategy 1: Locate each {"original":...,"translated":...} object by finding
+    // key anchors and extracting the value between them using brace-depth tracking.
+    const segments = [];
+    const braceStarts = [];
+    for (let i = 0; i < jsonStr.length; i++) {
+        if (jsonStr[i] === '{') braceStarts.push(i);
+    }
+
+    for (const start of braceStarts) {
+        let depth = 0;
+        let end = -1;
+        for (let i = start; i < jsonStr.length; i++) {
+            if (jsonStr[i] === '{') depth++;
+            else if (jsonStr[i] === '}') {
+                depth--;
+                if (depth === 0) { end = i; break; }
+            }
+        }
+        if (end === -1) continue;
+
+        const objStr = jsonStr.slice(start, end + 1);
+        if (!objStr.includes('"original"') || !objStr.includes('"translated"')) continue;
+
+        try {
+            const obj = JSON.parse(objStr);
+            if (typeof obj.original === 'string' && typeof obj.translated === 'string') {
+                segments.push({ original: obj.original, translated: obj.translated });
+            }
+        } catch (_) {
+            // JSON.parse failed on this object — extract values between key anchors
+            const extracted = extractFieldsBetweenKeys(objStr);
+            if (extracted) segments.push(extracted);
+        }
+    }
+
+    if (segments.length > 0) return segments;
+
+    // Strategy 2: Try fixing unescaped control characters and re-parse
+    let repaired = jsonStr.replace(/[\x00-\x1f]/g, (ch) => {
+        if (ch === '\n') return '\\n';
+        if (ch === '\r') return '\\r';
+        if (ch === '\t') return '\\t';
+        return '';
+    });
+
+    try {
+        const parsed = JSON.parse(repaired);
+        if (Array.isArray(parsed)) return parsed;
+    } catch (_) {}
+
+    return null;
+}
+
+function extractFieldsBetweenKeys(objStr) {
+    // Find "original" : "..." and "translated" : "..." by locating the key,
+    // then scanning forward for the value string (handling the case where the
+    // value itself contains unescaped quotes that broke JSON.parse).
+    const origValue = extractValueAfterKey(objStr, 'original');
+    const transValue = extractValueAfterKey(objStr, 'translated');
+    if (origValue !== null && transValue !== null) {
+        return { original: origValue, translated: transValue };
+    }
+    return null;
+}
+
+function extractValueAfterKey(objStr, key) {
+    const keyPattern = new RegExp(`"${key}"\\s*:\\s*"`);
+    const keyMatch = keyPattern.exec(objStr);
+    if (!keyMatch) return null;
+
+    const valueStart = keyMatch.index + keyMatch[0].length;
+    // Scan forward to find the closing quote — respect escape sequences
+    let i = valueStart;
+    while (i < objStr.length) {
+        if (objStr[i] === '\\') { i += 2; continue; }
+        if (objStr[i] === '"') break;
+        i++;
+    }
+    if (i >= objStr.length) return null;
+
+    const raw = objStr.slice(valueStart, i);
+    // Unescape standard JSON escape sequences
+    try {
+        return JSON.parse(`"${raw}"`);
+    } catch (_) {
+        return raw.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    }
 }
 
 function hasTranslationErrorSegments(payload) {
@@ -1459,110 +1480,99 @@ Rules:
 
     const jsonStr = extractJsonCandidate(content);
 
-
+    let parsed;
     try {
-        const parsed = JSON.parse(jsonStr);
-        if (!Array.isArray(parsed)) {
-            throw new Error('Response is not an array');
-        }
-
-        // Log the structure for debugging
-        console.log(`[Translation] Parsed ${parsed.length} segments from model response`);
-
-        // Validate that each segment has both original and translated
-        const validatedSegments = parsed.map((segment, index) => {
-            if (!segment.original || segment.original.trim() === '') {
-                console.warn(`[Translation] Segment ${index} missing original text, has translation: "${segment.translated?.substring(0, 50)}..."`);
-                // Keep the segment but mark it as potentially problematic
-                return {
-                    original: segment.original || '',
-                    translated: segment.translated || ''
-                };
-            }
-            return {
-                original: segment.original,
-                translated: segment.translated || ''
-            };
-        });
-
-        // If we have segments with missing originals, try to reconstruct from source text
-        const hasEmptyOriginals = validatedSegments.some(s => !s.original || s.original.trim() === '');
-        if (hasEmptyOriginals) {
-            console.warn('[Translation] Some segments have empty original text. Attempting intelligent reconstruction...');
-
-            // Strategy 1: Split by double newlines (paragraphs)
-            let sourceParagraphs = text.split(/\n\n+/).map(p => p.trim()).filter(Boolean);
-
-            // Strategy 2: If not enough paragraphs, try single newlines
-            if (sourceParagraphs.length < validatedSegments.length) {
-                const altSplit = text.split(/\n+/).map(p => p.trim()).filter(Boolean);
-                sourceParagraphs = altSplit;
-            }
-
-            // Strategy 3: If counts are very different, try sentence-based split
-            if (Math.abs(sourceParagraphs.length - validatedSegments.length) > validatedSegments.length * 0.3) {
-                // Split by common sentence terminators (works for most languages)
-                const sentenceSplit = text.split(/[.!?。！？]+\s+/).map(p => p.trim()).filter(Boolean);
-                if (Math.abs(sentenceSplit.length - validatedSegments.length) < Math.abs(sourceParagraphs.length - validatedSegments.length)) {
-                    sourceParagraphs = sentenceSplit;
-                }
-            }
-
-            console.log(`[Translation] Source has ${sourceParagraphs.length} segments, AI returned ${validatedSegments.length} segments`);
-
-            // Intelligent matching algorithm
-            const reconstructed = [];
-            let sourceIdx = 0;
-
-            for (let i = 0; i < validatedSegments.length; i++) {
-                const segment = validatedSegments[i];
-
-                // If segment already has original text, use it
-                if (segment.original && segment.original.trim()) {
-                    reconstructed.push(segment);
-                    // Try to advance source index to skip this paragraph
-                    const matchIdx = sourceParagraphs.findIndex((p, idx) =>
-                        idx >= sourceIdx && p === segment.original
-                    );
-                    if (matchIdx >= 0) {
-                        sourceIdx = matchIdx + 1;
-                    }
-                    continue;
-                }
-
-                // Segment is missing original - try to fill it
-                if (sourceIdx < sourceParagraphs.length) {
-                    // Use next available source paragraph
-                    reconstructed.push({
-                        original: sourceParagraphs[sourceIdx],
-                        translated: segment.translated
-                    });
-                    sourceIdx++;
-                    console.log(`[Translation] Filled segment ${i} with source paragraph ${sourceIdx - 1}`);
-                } else {
-                    // No more source paragraphs - merge remaining translations
-                    console.warn(`[Translation] Ran out of source paragraphs at segment ${i}, keeping translation only`);
-                    reconstructed.push({
-                        original: '', // Empty original
-                        translated: segment.translated
-                    });
-                }
-            }
-
-            // If there are leftover source paragraphs, it means AI merged some
-            // This is acceptable, we've done our best to match
-            if (sourceIdx < sourceParagraphs.length) {
-                console.log(`[Translation] ${sourceParagraphs.length - sourceIdx} source paragraphs were merged by AI`);
-            }
-
-            return reconstructed;
-        }
-
-        return validatedSegments;
+        parsed = JSON.parse(jsonStr);
     } catch (e) {
-        console.error('Failed to parse structured translation JSON:', jsonStr);
+        parsed = tryRepairTranslationJson(jsonStr);
+        if (!parsed) {
+            console.error('Failed to parse structured translation JSON:', jsonStr.slice(0, 500));
+            throw new Error('Invalid JSON response');
+        }
+        console.log(`[Translation] JSON repaired successfully, ${parsed.length} segments recovered`);
+    }
+
+    if (!Array.isArray(parsed)) {
         throw new Error('Invalid JSON response');
     }
+
+    console.log(`[Translation] Parsed ${parsed.length} segments from model response`);
+
+    const validatedSegments = parsed.map((segment, index) => {
+        if (!segment.original || segment.original.trim() === '') {
+            console.warn(`[Translation] Segment ${index} missing original text, has translation: "${segment.translated?.substring(0, 50)}..."`);
+            return {
+                original: segment.original || '',
+                translated: segment.translated || ''
+            };
+        }
+        return {
+            original: segment.original,
+            translated: segment.translated || ''
+        };
+    });
+
+    const hasEmptyOriginals = validatedSegments.some(s => !s.original || s.original.trim() === '');
+    if (hasEmptyOriginals) {
+        console.warn('[Translation] Some segments have empty original text. Attempting intelligent reconstruction...');
+
+        let sourceParagraphs = text.split(/\n\n+/).map(p => p.trim()).filter(Boolean);
+
+        if (sourceParagraphs.length < validatedSegments.length) {
+            const altSplit = text.split(/\n+/).map(p => p.trim()).filter(Boolean);
+            sourceParagraphs = altSplit;
+        }
+
+        if (Math.abs(sourceParagraphs.length - validatedSegments.length) > validatedSegments.length * 0.3) {
+            const sentenceSplit = text.split(/[.!?。！？]+\s+/).map(p => p.trim()).filter(Boolean);
+            if (Math.abs(sentenceSplit.length - validatedSegments.length) < Math.abs(sourceParagraphs.length - validatedSegments.length)) {
+                sourceParagraphs = sentenceSplit;
+            }
+        }
+
+        console.log(`[Translation] Source has ${sourceParagraphs.length} segments, AI returned ${validatedSegments.length} segments`);
+
+        const reconstructed = [];
+        let sourceIdx = 0;
+
+        for (let i = 0; i < validatedSegments.length; i++) {
+            const segment = validatedSegments[i];
+
+            if (segment.original && segment.original.trim()) {
+                reconstructed.push(segment);
+                const matchIdx = sourceParagraphs.findIndex((p, idx) =>
+                    idx >= sourceIdx && p === segment.original
+                );
+                if (matchIdx >= 0) {
+                    sourceIdx = matchIdx + 1;
+                }
+                continue;
+            }
+
+            if (sourceIdx < sourceParagraphs.length) {
+                reconstructed.push({
+                    original: sourceParagraphs[sourceIdx],
+                    translated: segment.translated
+                });
+                sourceIdx++;
+                console.log(`[Translation] Filled segment ${i} with source paragraph ${sourceIdx - 1}`);
+            } else {
+                console.warn(`[Translation] Ran out of source paragraphs at segment ${i}, keeping translation only`);
+                reconstructed.push({
+                    original: '',
+                    translated: segment.translated
+                });
+            }
+        }
+
+        if (sourceIdx < sourceParagraphs.length) {
+            console.log(`[Translation] ${sourceParagraphs.length - sourceIdx} source paragraphs were merged by AI`);
+        }
+
+        return reconstructed;
+    }
+
+    return validatedSegments;
 }
 
 async function translateByParagraphsWithOpenAICompatible(text, baseUrl, apiKey, model, targetLanguage, maxTokens = 8192, timeoutMs = DEFAULT_AI_TIMEOUT_MS, sendMaxTokens = true) {
@@ -1586,27 +1596,6 @@ async function translateByParagraphsWithOpenAICompatible(text, baseUrl, apiKey, 
 
 // Polish text
 // Helper: Check if error is retryable/failover-worthy
-function isFailoverError(err) {
-    if (!err) return false;
-    const msg = String(err.message || err || '');
-    return (
-        msg.includes('terminated') ||
-        msg.includes('中断') ||
-        msg.includes('超时') ||
-        msg.includes('AbortError') ||
-        msg.includes('ETIMEDOUT') ||
-        msg.includes('ECONNRESET') ||
-        msg.includes('ECONN') ||
-        msg.includes('socket') ||
-        msg.includes('503') ||
-        msg.includes('502') ||
-        msg.includes('504') ||
-        msg.includes('429') ||
-        msg.includes('rate') ||
-        msg.includes('timeout')
-    );
-}
-
 // Encapsulated polish logic
 async function tryPolishWithProvider(text, provider, model, style) {
     if (!provider || !provider.apiKey || !model) {
@@ -1627,91 +1616,38 @@ async function tryPolishWithProvider(text, provider, model, style) {
 router.post('/polish', authMiddleware, async (req, res) => {
     try {
         const { text, style = 'professional' } = req.body;
-
-        // Get config
-        const polishAssignment = aiConfig.featureAssignment?.polish;
-
-        // 1. Determine Primary Provider
-        let primaryProvider = null;
-        let primaryModel = null;
-
-        if (polishAssignment?.providerId) {
-            primaryProvider = aiConfig.providers.find(p => p.id === polishAssignment.providerId);
-            primaryModel = polishAssignment.model;
-        }
-
-        // Fallback to active provider if no specific assignment
-        if (!primaryProvider) {
-            primaryProvider = aiConfig.providers.find(p => p.isActive);
-            primaryModel = primaryProvider?.models?.[0];
-        }
-
-        if (!primaryProvider) {
+        const candidates = workloadScheduler.resolveConfiguredFeatureCandidates(aiConfig, 'polish');
+        if (!candidates.length) {
             return res.status(400).json({ error: '未配置 AI 服务商' });
         }
 
-        // Ensure model is set
-        if (!primaryModel) primaryModel = primaryProvider.models?.[0];
-
-        // 2. Determine Fallback Provider
-        let fallbackProvider = null;
-        let fallbackModel = null;
-
-        if (polishAssignment?.fallbackProviderId) {
-            fallbackProvider = aiConfig.providers.find(p => p.id === polishAssignment.fallbackProviderId);
-            fallbackModel = polishAssignment.fallbackModel;
-            if (fallbackProvider && !fallbackModel) fallbackModel = fallbackProvider.models?.[0];
-        }
-
-        // 3. Try Polish (Primary)
-        try {
-            const polished = await tryPolishWithProvider(text, primaryProvider, primaryModel, style);
-            // 记录 token 消耗
-            const polishedText = polished?.polished || (typeof polished === 'string' ? polished : '');
-            const promptEst = estimateTokens(text);
-            const completionEst = estimateTokens(polishedText);
-            logTokenUsage({
-                feature: 'polish',
-                providerId: primaryProvider.id || primaryProvider.name,
-                model: primaryModel,
-                promptTokens: promptEst,
-                completionTokens: completionEst,
-                totalTokens: promptEst + completionEst,
-            });
-            return res.json({ polished });
-        } catch (primaryErr) {
-            // 4. Check Failover
-            const canFailover = fallbackProvider && isFailoverError(primaryErr);
-
-            if (!canFailover) {
-                console.error(`[Polish] Primary provider failed: ${primaryErr.message}`);
-                throw primaryErr;
-            }
-
-            console.warn(`[Polish] Primary provider failed (${primaryErr.message}), switching to fallback: ${fallbackProvider.name}`);
-
-            // 5. Try Polish (Fallback)
-            try {
-                const polished = await tryPolishWithProvider(text, fallbackProvider, fallbackModel, style);
-                // 记录 token 消耗（fallback）
+        const result = await workloadScheduler.runFeature('polish', {
+            candidates,
+            run: async ({ provider, model }) => {
+                const polished = await tryPolishWithProvider(text, provider, model, style);
                 const polishedText = polished?.polished || (typeof polished === 'string' ? polished : '');
                 const promptEst = estimateTokens(text);
                 const completionEst = estimateTokens(polishedText);
                 logTokenUsage({
                     feature: 'polish',
-                    providerId: fallbackProvider.id || fallbackProvider.name,
-                    model: fallbackModel,
+                    providerId: provider.id || provider.name,
+                    model,
                     promptTokens: promptEst,
                     completionTokens: completionEst,
                     totalTokens: promptEst + completionEst,
                 });
-                return res.json({ polished, usedFallback: true });
-            } catch (fallbackErr) {
-                console.error(`[Polish] Fallback provider also failed: ${fallbackErr.message}`);
-                throw fallbackErr;
-            }
-        }
+                return { polished };
+            },
+        });
+
+        return res.json({
+            polished: result.polished,
+            ...(result.usedFallback ? { usedFallback: true } : {}),
+        });
     } catch (error) {
+        if (workloadScheduler.isBusyError(error)) {
+            return sendBusyJson(res, error);
+        }
         console.error('[Polish] Error:', error);
         res.status(500).json({ error: error.message || 'Polish failed' });
     }
@@ -1771,70 +1707,26 @@ async function trySmartPolishWithProvider(text, originalEmail, provider, model, 
 router.post('/ai/smart-polish', authMiddleware, async (req, res) => {
     try {
         const { text, originalEmail, accountEmail } = req.body;
-        const polishAssignment = aiConfig.featureAssignment?.polish;
-
-        // 1. 确定主服务商
-        let primaryProvider = null;
-        let primaryModel = null;
-
-        if (polishAssignment?.providerId) {
-            primaryProvider = aiConfig.providers.find(p => p.id === polishAssignment.providerId);
-            primaryModel = polishAssignment.model;
-        }
-
-        if (!primaryProvider) {
-            primaryProvider = aiConfig.providers.find(p => p.isActive);
-            primaryModel = primaryProvider?.models?.[0];
-        }
-
-        if (!primaryProvider) {
+        const candidates = workloadScheduler.resolveConfiguredFeatureCandidates(aiConfig, 'polish');
+        if (!candidates.length) {
             return res.status(400).json({ error: '未配置 AI 服务商' });
-        }
-        if (!primaryProvider.apiKey) {
-            return res.status(400).json({ error: 'API Key 未配置' });
-        }
-        if (!primaryModel) primaryModel = primaryProvider.models?.[0];
-        if (!primaryModel) {
-            return res.status(400).json({ error: '未配置模型' });
-        }
-
-        // 2. 确定备用服务商
-        let fallbackProvider = null;
-        let fallbackModel = null;
-
-        if (polishAssignment?.fallbackProviderId) {
-            fallbackProvider = aiConfig.providers.find(p => p.id === polishAssignment.fallbackProviderId);
-            fallbackModel = polishAssignment.fallbackModel;
-            if (fallbackProvider && !fallbackModel) fallbackModel = fallbackProvider.models?.[0];
         }
 
         const teamName = getTeamNameFromEmail(accountEmail);
 
-        // 3. 尝试主服务商
-        try {
-            const result = await trySmartPolishWithProvider(text, originalEmail, primaryProvider, primaryModel, teamName);
-            return res.json(result);
-        } catch (primaryErr) {
-            // 4. 判断是否需要故障转移
-            const canFailover = fallbackProvider && isFailoverError(primaryErr);
+        const result = await workloadScheduler.runFeature('smart_polish', {
+            candidates,
+            run: async ({ provider, model }) => trySmartPolishWithProvider(text, originalEmail, provider, model, teamName),
+        });
 
-            if (!canFailover) {
-                console.error(`[Smart Polish] Primary provider failed: ${primaryErr.message}`);
-                throw primaryErr;
-            }
-
-            console.warn(`[Smart Polish] Primary provider failed (${primaryErr.message}), switching to fallback: ${fallbackProvider.name}`);
-
-            // 5. 尝试备用服务商
-            try {
-                const result = await trySmartPolishWithProvider(text, originalEmail, fallbackProvider, fallbackModel, teamName);
-                return res.json({ ...result, usedFallback: true });
-            } catch (fallbackErr) {
-                console.error(`[Smart Polish] Fallback provider also failed: ${fallbackErr.message}`);
-                throw fallbackErr;
-            }
-        }
+        return res.json({
+            ...result,
+            ...(result.usedFallback ? { usedFallback: true } : {}),
+        });
     } catch (error) {
+        if (workloadScheduler.isBusyError(error)) {
+            return sendBusyJson(res, error);
+        }
         console.error('[Smart Polish] Error:', error);
         res.status(500).json({ error: error.message || 'Smart polish failed' });
     }
@@ -1990,6 +1882,9 @@ router.post('/ai/smart-polish-stream', authMiddleware, async (req, res) => {
     const sendEvent = (data) => {
         res.write(`data: ${JSON.stringify(data)}\n\n`);
     };
+    const sendErrorEvent = (data) => {
+        res.write(`event: error\ndata: ${JSON.stringify(data)}\n\n`);
+    };
 
     try {
         const { text, originalEmail, accountEmail } = req.body;
@@ -2009,101 +1904,48 @@ router.post('/ai/smart-polish-stream', authMiddleware, async (req, res) => {
 
         console.log(`[Smart Polish Stream] Request from ${req.ip}: text length=${text.length}, accountEmail=${accountEmail}`);
 
-        const polishAssignment = aiConfig.featureAssignment?.polish;
-
-        // 1. 确定主服务商
-        let primaryProvider = null;
-        let primaryModel = null;
-
-        if (polishAssignment?.providerId) {
-            primaryProvider = aiConfig.providers.find(p => p.id === polishAssignment.providerId);
-            primaryModel = polishAssignment.model;
-        }
-
-        if (!primaryProvider) {
-            primaryProvider = aiConfig.providers.find(p => p.isActive);
-            primaryModel = primaryProvider?.models?.[0];
-        }
-
-        if (!primaryProvider || !primaryProvider.apiKey) {
+        const candidates = workloadScheduler.resolveConfiguredFeatureCandidates(aiConfig, 'polish');
+        if (!candidates.length) {
             sendEvent({ error: '未配置 AI 服务商' });
             return res.end();
         }
 
-        if (!primaryModel) primaryModel = primaryProvider.models?.[0];
-
-        // 2. 确定备用服务商
-        let fallbackProvider = null;
-        let fallbackModel = null;
-
-        if (polishAssignment?.fallbackProviderId) {
-            fallbackProvider = aiConfig.providers.find(p => p.id === polishAssignment.fallbackProviderId);
-            fallbackModel = polishAssignment.fallbackModel;
-            if (fallbackProvider && !fallbackModel) fallbackModel = fallbackProvider.models?.[0];
-        }
-
         const teamName = getTeamNameFromEmail(accountEmail);
-
-        // 3. 尝试主服务商
-        try {
-            const fullText = await executeSmartPolishStream(primaryProvider, primaryModel, text, originalEmail, teamName, sendEvent);
-            const result = parseSmartPolishStreamResult(fullText, text);
-            sendEvent({ done: true, ...result });
-            // 记录 Token 消耗（stream 模式用字符估算）
-            try {
-                const { logTokenUsage } = require('../services/tokenUsageService');
-                const estPrompt = Math.ceil((text.length + 500) / 3.5);
-                const estCompletion = Math.ceil(fullText.length / 3.5);
-                logTokenUsage({
-                    feature: 'polish',
-                    providerId: primaryProvider.id,
-                    model: primaryModel,
-                    promptTokens: estPrompt,
-                    completionTokens: estCompletion,
-                    totalTokens: estPrompt + estCompletion,
-                });
-            } catch (_e) { /* 埋点失败不影响主流程 */ }
-            res.end();
-        } catch (primaryErr) {
-            // 4. 判断是否需要故障转移
-            const canFailover = fallbackProvider && isFailoverError(primaryErr);
-
-            if (!canFailover) {
-                console.error(`[Smart Polish Stream] Primary provider failed: ${primaryErr.message}`);
-                sendEvent({ error: primaryErr.message || 'Streaming failed' });
-                return res.end();
-            }
-
-            console.warn(`[Smart Polish Stream] Primary provider failed (${primaryErr.message}), switching to fallback: ${fallbackProvider.name}`);
-            sendEvent({ info: '主服务商请求失败，正在切换到备用服务商...' });
-
-            // 5. 尝试备用服务商
-            try {
-                const fullText = await executeSmartPolishStream(fallbackProvider, fallbackModel, text, originalEmail, teamName, sendEvent);
+        const streamResult = await workloadScheduler.runFeature('smart_polish_stream', {
+            candidates,
+            run: async ({ provider, model }) => {
+                const fullText = await executeSmartPolishStream(provider, model, text, originalEmail, teamName, sendEvent);
                 const result = parseSmartPolishStreamResult(fullText, text);
-                sendEvent({ done: true, ...result, usedFallback: true });
-                // 记录备用服务商 Token 消耗
                 try {
                     const { logTokenUsage } = require('../services/tokenUsageService');
                     const estPrompt = Math.ceil((text.length + 500) / 3.5);
                     const estCompletion = Math.ceil(fullText.length / 3.5);
                     logTokenUsage({
                         feature: 'polish',
-                        providerId: fallbackProvider.id,
-                        model: fallbackModel,
+                        providerId: provider.id,
+                        model,
                         promptTokens: estPrompt,
                         completionTokens: estCompletion,
                         totalTokens: estPrompt + estCompletion,
                     });
-                } catch (_e) { /* 埋点失败不影响主流程 */ }
-                res.end();
-            } catch (fallbackErr) {
-                console.error(`[Smart Polish Stream] Fallback provider also failed: ${fallbackErr.message}`);
-                sendEvent({ error: fallbackErr.message || 'Streaming failed' });
-                res.end();
-            }
-        }
+                } catch (_e) {
+                    // Metrics should not break stream response
+                }
+                return result;
+            },
+        });
+
+        sendEvent({
+            done: true,
+            ...streamResult,
+            ...(streamResult.usedFallback ? { usedFallback: true } : {}),
+        });
+        res.end();
     } catch (error) {
+        if (workloadScheduler.isBusyError(error)) {
+            sendErrorEvent({ error: error.message || 'Streaming failed', code: 'AI_PROVIDER_BUSY', retryable: true });
+            return res.end();
+        }
         console.error('[Smart Polish Stream] Error:', error);
         sendEvent({ error: error.message || 'Streaming failed' });
         res.end();
@@ -2179,6 +2021,7 @@ async function translateWithOpenAICompatible(text, baseUrl, apiKey, model, targe
 async function polishWithOpenAICompatible(text, baseUrl, apiKey, model, style) {
     try {
         const endpoint = buildChatCompletionsEndpoint(baseUrl);
+        await assertSafeHttpUrl(endpoint, { allowLoopback: getSafeAllowLoopback() });
 
         let systemPrompt = 'You are an expert email editor. ';
         switch (style) {
@@ -2376,110 +2219,96 @@ router.post('/chat', authMiddleware, async (req, res) => {
             return res.status(400).json({ error: '消息不能为空' });
         }
 
-        // 获取 provider 配置
-        let provider;
-        if (providerId) {
-            provider = aiConfig.providers.find(p => p.id === providerId);
-        }
-        if (!provider) {
-            provider = aiConfig.providers.find(p => p.isActive) || aiConfig.providers[0];
-        }
-
-        if (!provider) {
+        const candidates = workloadScheduler.resolveChatCandidates(aiConfig, { providerId, model });
+        if (!candidates.length) {
             return res.status(400).json({ error: '未配置 AI 服务商' });
         }
+        const result = await workloadScheduler.runFeature('chat', {
+            candidates,
+            run: async ({ provider, model: selectedModel }) => {
+                const baseUrl = resolveBaseUrl(provider.baseUrl);
+                const timeoutMs = Number.isFinite(provider.timeoutMs) ? provider.timeoutMs : DEFAULT_AI_TIMEOUT_MS;
 
-        if (!provider.apiKey) {
-            return res.status(400).json({ error: 'API Key 未配置' });
-        }
+                const isGeminiNative = selectedModel.toLowerCase().includes('gemini') &&
+                    baseUrl.includes('generativelanguage.googleapis.com');
+                const isGeminiProxy = selectedModel.toLowerCase().includes('gemini') &&
+                    !isGeminiNative && enableTools;
 
-        const selectedModel = model || provider.models?.[0] || 'gemini-2.0-flash';
-        const baseUrl = resolveBaseUrl(provider.baseUrl);
-        const timeoutMs = Number.isFinite(provider.timeoutMs) ? provider.timeoutMs : DEFAULT_AI_TIMEOUT_MS;
+                console.log(`[Chat] Provider: ${provider.name}, Model: ${selectedModel}, Gemini Native: ${isGeminiNative}, Gemini Proxy: ${isGeminiProxy}, Tools: ${enableTools}`);
 
-        // 判断是否使用 Gemini 原生 API
-        // 只有 Google 官方 API (generativelanguage.googleapis.com) 才使用原生格式
-        const isGeminiNative = selectedModel.toLowerCase().includes('gemini') &&
-            baseUrl.includes('generativelanguage.googleapis.com');
+                let responseText = '';
+                let toolCalls = [];
 
-        // 判断是否是 Gemini 模型通过反代（需要使用提示词模拟 Function Calling）
-        const isGeminiProxy = selectedModel.toLowerCase().includes('gemini') &&
-            !isGeminiNative && enableTools;
+                if (isGeminiNative) {
+                    const geminiResult = await handleGeminiChat({
+                        messages,
+                        model: selectedModel,
+                        baseUrl,
+                        apiKey: provider.apiKey,
+                        enableTools,
+                        timeoutMs
+                    });
+                    responseText = geminiResult.responseText;
+                    toolCalls = geminiResult.toolCalls;
+                } else if (isGeminiProxy) {
+                    const proxyResult = await handlePromptBasedFunctionCalling({
+                        messages,
+                        model: selectedModel,
+                        baseUrl,
+                        apiKey: provider.apiKey,
+                        timeoutMs,
+                        sendMaxTokens: provider.sendMaxTokens !== false,
+                        maxTokens: provider.maxTokens || 4096
+                    });
+                    responseText = proxyResult.responseText;
+                    toolCalls = proxyResult.toolCalls;
+                } else {
+                    const openAiResult = await handleOpenAICompatibleChat({
+                        messages,
+                        model: selectedModel,
+                        baseUrl,
+                        apiKey: provider.apiKey,
+                        enableTools,
+                        timeoutMs,
+                        sendMaxTokens: provider.sendMaxTokens !== false,
+                        maxTokens: provider.maxTokens || 4096
+                    });
+                    responseText = openAiResult.responseText;
+                    toolCalls = openAiResult.toolCalls;
+                }
 
-        console.log(`[Chat] Provider: ${provider.name}, Model: ${selectedModel}, Gemini Native: ${isGeminiNative}, Gemini Proxy: ${isGeminiProxy}, Tools: ${enableTools}`);
+                console.log(`[Chat] Response generated, tool calls: ${toolCalls.length}, text length: ${responseText.length}`);
 
-        let responseText = '';
-        let toolCalls = [];
+                const allMsgText = messages.map(m => String(m.content || '')).join(' ');
+                const promptEst = estimateTokens(allMsgText);
+                const completionEst = estimateTokens(responseText);
+                logTokenUsage({
+                    feature: 'chat',
+                    providerId: provider.id || provider.name,
+                    model: selectedModel,
+                    promptTokens: promptEst,
+                    completionTokens: completionEst,
+                    totalTokens: promptEst + completionEst,
+                });
 
-        if (isGeminiNative) {
-            // ==========================================
-            // Gemini 原生 API 格式
-            // ==========================================
-            const result = await handleGeminiChat({
-                messages,
-                model: selectedModel,
-                baseUrl,
-                apiKey: provider.apiKey,
-                enableTools,
-                timeoutMs
-            });
-            responseText = result.responseText;
-            toolCalls = result.toolCalls;
-        } else if (isGeminiProxy) {
-            // ==========================================
-            // Gemini 反代 - 使用提示词模拟 Function Calling
-            // ==========================================
-            const result = await handlePromptBasedFunctionCalling({
-                messages,
-                model: selectedModel,
-                baseUrl,
-                apiKey: provider.apiKey,
-                timeoutMs,
-                sendMaxTokens: provider.sendMaxTokens !== false,
-                maxTokens: provider.maxTokens || 4096
-            });
-            responseText = result.responseText;
-            toolCalls = result.toolCalls;
-        } else {
-            // ==========================================
-            // OpenAI 兼容格式（支持原生 Function Calling）
-            // ==========================================
-            const result = await handleOpenAICompatibleChat({
-                messages,
-                model: selectedModel,
-                baseUrl,
-                apiKey: provider.apiKey,
-                enableTools,
-                timeoutMs,
-                sendMaxTokens: provider.sendMaxTokens !== false,
-                maxTokens: provider.maxTokens || 4096
-            });
-            responseText = result.responseText;
-            toolCalls = result.toolCalls;
-        }
-
-        console.log(`[Chat] Response generated, tool calls: ${toolCalls.length}, text length: ${responseText.length}`);
-
-        // 记录 token 消耗
-        const allMsgText = messages.map(m => String(m.content || '')).join(' ');
-        const promptEst = estimateTokens(allMsgText);
-        const completionEst = estimateTokens(responseText);
-        logTokenUsage({
-            feature: 'chat',
-            providerId: provider.id || provider.name,
-            model: selectedModel,
-            promptTokens: promptEst,
-            completionTokens: completionEst,
-            totalTokens: promptEst + completionEst,
+                return {
+                    response: responseText,
+                    model: selectedModel,
+                    toolCalls,
+                };
+            },
         });
 
         res.json({
-            response: responseText,
-            model: selectedModel,
-            toolCalls: toolCalls.length > 0 ? toolCalls : undefined
+            response: result.response,
+            model: result.model,
+            toolCalls: result.toolCalls?.length ? result.toolCalls : undefined
         });
 
     } catch (error) {
+        if (workloadScheduler.isBusyError(error)) {
+            return sendBusyJson(res, error);
+        }
         console.error('[Chat] Error:', error);
         res.status(500).json({
             error: error.message || 'Chat 请求失败',
@@ -2893,24 +2722,10 @@ router.post('/chat/stream', authMiddleware, async (req, res) => {
             return res.status(400).json({ error: '消息不能为空' });
         }
 
-        // 获取 provider 配置
-        let provider;
-        if (providerId) {
-            provider = aiConfig.providers.find(p => p.id === providerId);
-        }
-        if (!provider) {
-            provider = aiConfig.providers.find(p => p.isActive) || aiConfig.providers[0];
-        }
-
-        if (!provider) {
+        const candidates = workloadScheduler.resolveChatCandidates(aiConfig, { providerId, model });
+        if (!candidates.length) {
             return res.status(400).json({ error: '未配置 AI 服务商' });
         }
-
-        const selectedModel = model || provider.models?.[0] || 'gpt-3.5-turbo';
-        const baseUrl = resolveBaseUrl(provider.baseUrl);
-        const isGeminiProxy = selectedModel.toLowerCase().includes('gemini');
-
-        console.log(`[Chat Stream] Provider: ${provider.name}, Model: ${selectedModel}, Tools: ${enableTools}`);
 
         // 设置 SSE 响应头
         res.setHeader('Content-Type', 'text/event-stream');
@@ -2922,213 +2737,216 @@ router.post('/chat/stream', authMiddleware, async (req, res) => {
         const sendEvent = (event, data) => {
             res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         };
+        const result = await workloadScheduler.runFeature('chat_stream', {
+            candidates,
+            run: async ({ provider, model: selectedModel }) => {
+                const baseUrl = resolveBaseUrl(provider.baseUrl);
+                const isGeminiProxy = selectedModel.toLowerCase().includes('gemini');
 
-        // 构建请求体
-        const endpoint = buildChatCompletionsEndpoint(baseUrl);
+                console.log(`[Chat Stream] Provider: ${provider.name}, Model: ${selectedModel}, Tools: ${enableTools}`);
 
-        const systemPrompt = isGeminiProxy && enableTools
-            ? buildPromptBasedFCSystemPrompt()
-            : buildNormalSystemPrompt();
+                const endpoint = buildChatCompletionsEndpoint(baseUrl);
+                const systemPrompt = isGeminiProxy && enableTools
+                    ? buildPromptBasedFCSystemPrompt()
+                    : buildNormalSystemPrompt();
 
-        const formattedMessages = messages.map(m => ({
-            role: m.role === 'assistant' ? 'assistant' : 'user',
-            content: m.content
-        }));
-
-        let allMessages = [systemPrompt, ...formattedMessages];
-        let toolCalls = [];
-        let fullContent = '';
-        let maxIterations = 10; // Allow more tool call rounds
-        let iteration = 0;
-
-        while (iteration < maxIterations) {
-            iteration++;
-
-            const requestBody = {
-                model: selectedModel,
-                messages: allMessages,
-                temperature: 0.7,
-                stream: true
-            };
-
-            // 非 Gemini 反代且启用工具时，添加原生 tools
-            if (!isGeminiProxy && enableTools && TOOL_DECLARATIONS.length > 0) {
-                requestBody.tools = TOOL_DECLARATIONS.map(tool => ({
-                    type: 'function',
-                    function: {
-                        name: tool.name,
-                        description: tool.description,
-                        parameters: tool.parameters
-                    }
+                const formattedMessages = messages.map(m => ({
+                    role: m.role === 'assistant' ? 'assistant' : 'user',
+                    content: m.content
                 }));
-                requestBody.tool_choice = 'auto';
-            }
 
-            if (provider.sendMaxTokens !== false) {
-                requestBody.max_tokens = provider.maxTokens || 4096;
-            }
+                let allMessages = [systemPrompt, ...formattedMessages];
+                let toolCalls = [];
+                let fullContent = '';
+                let maxIterations = 10;
+                let iteration = 0;
 
-            console.log(`[Chat Stream] Iteration ${iteration}, streaming request...`);
+                while (iteration < maxIterations) {
+                    iteration++;
 
-            const response = await fetch(endpoint, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${provider.apiKey}`
-                },
-                body: JSON.stringify(requestBody)
-            });
+                    const requestBody = {
+                        model: selectedModel,
+                        messages: allMessages,
+                        temperature: 0.7,
+                        stream: true
+                    };
 
-            if (!response.ok) {
-                const errorText = await response.text();
-                console.error(`[Chat Stream] API error: ${response.status}`, errorText);
-                sendEvent('error', { error: `API 请求失败: ${response.status}` });
-                res.end();
-                return;
-            }
-
-            // 处理流式响应
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let buffer = '';
-            let currentContent = '';
-            let currentToolCalls = [];
-
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split('\n');
-                buffer = lines.pop() || '';
-
-                for (const line of lines) {
-                    if (line.startsWith('data: ')) {
-                        const data = line.slice(6);
-                        if (data === '[DONE]') continue;
-
-                        try {
-                            const parsed = JSON.parse(data);
-                            const delta = parsed.choices?.[0]?.delta;
-
-                            if (delta?.content) {
-                                currentContent += delta.content;
-                                fullContent += delta.content;
-                                sendEvent('content', { content: delta.content });
+                    if (!isGeminiProxy && enableTools && TOOL_DECLARATIONS.length > 0) {
+                        requestBody.tools = TOOL_DECLARATIONS.map(tool => ({
+                            type: 'function',
+                            function: {
+                                name: tool.name,
+                                description: tool.description,
+                                parameters: tool.parameters
                             }
+                        }));
+                        requestBody.tool_choice = 'auto';
+                    }
 
-                            // 处理工具调用 (OpenAI 格式)
-                            if (delta?.tool_calls) {
-                                for (const tc of delta.tool_calls) {
-                                    const idx = tc.index || 0;
-                                    if (!currentToolCalls[idx]) {
-                                        currentToolCalls[idx] = { id: tc.id, function: { name: '', arguments: '' } };
+                    if (provider.sendMaxTokens !== false) {
+                        requestBody.max_tokens = provider.maxTokens || 4096;
+                    }
+
+                    console.log(`[Chat Stream] Iteration ${iteration}, streaming request...`);
+
+                    await assertSafeHttpUrl(endpoint, { allowLoopback: getSafeAllowLoopback() });
+                    const response = await fetch(endpoint, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'Authorization': `Bearer ${provider.apiKey}`
+                        },
+                        body: JSON.stringify(requestBody)
+                    });
+
+                    if (!response.ok) {
+                        const errorText = await response.text();
+                        console.error(`[Chat Stream] API error: ${response.status}`, errorText);
+                        throw new Error(`API 请求失败: ${response.status}`);
+                    }
+
+                    const reader = response.body.getReader();
+                    const decoder = new TextDecoder();
+                    let buffer = '';
+                    let currentContent = '';
+                    let currentToolCalls = [];
+
+                    while (true) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+
+                        buffer += decoder.decode(value, { stream: true });
+                        const lines = buffer.split('\n');
+                        buffer = lines.pop() || '';
+
+                        for (const line of lines) {
+                            if (line.startsWith('data: ')) {
+                                const data = line.slice(6);
+                                if (data === '[DONE]') continue;
+
+                                try {
+                                    const parsed = JSON.parse(data);
+                                    const delta = parsed.choices?.[0]?.delta;
+
+                                    if (delta?.content) {
+                                        currentContent += delta.content;
+                                        fullContent += delta.content;
+                                        sendEvent('content', { content: delta.content });
                                     }
-                                    if (tc.function?.name) {
-                                        currentToolCalls[idx].function.name += tc.function.name;
+
+                                    if (delta?.tool_calls) {
+                                        for (const tc of delta.tool_calls) {
+                                            const idx = tc.index || 0;
+                                            if (!currentToolCalls[idx]) {
+                                                currentToolCalls[idx] = { id: tc.id, function: { name: '', arguments: '' } };
+                                            }
+                                            if (tc.function?.name) {
+                                                currentToolCalls[idx].function.name += tc.function.name;
+                                            }
+                                            if (tc.function?.arguments) {
+                                                currentToolCalls[idx].function.arguments += tc.function.arguments;
+                                            }
+                                        }
                                     }
-                                    if (tc.function?.arguments) {
-                                        currentToolCalls[idx].function.arguments += tc.function.arguments;
-                                    }
+                                } catch (_e) {
+                                    // Ignore malformed chunks
                                 }
                             }
-                        } catch (e) {
-                            // 忽略解析错误
                         }
                     }
-                }
-            }
 
-            // 检查是否有工具调用
-            if (currentToolCalls.length > 0) {
-                // 原生 Function Calling
-                console.log(`[Chat Stream] Native FC: ${currentToolCalls.length} tool calls detected`);
-                sendEvent('tool_start', { count: currentToolCalls.length });
+                    if (currentToolCalls.length > 0) {
+                        console.log(`[Chat Stream] Native FC: ${currentToolCalls.length} tool calls detected`);
+                        sendEvent('tool_start', { count: currentToolCalls.length });
 
-                const toolResults = [];
-                for (const tc of currentToolCalls) {
-                    let args = {};
-                    try { args = JSON.parse(tc.function.arguments || '{}'); } catch (e) { }
+                        const toolResults = [];
+                        for (const tc of currentToolCalls) {
+                            let args = {};
+                            try { args = JSON.parse(tc.function.arguments || '{}'); } catch (_e) {}
 
-                    const result = await executeTool(tc.function.name, args);
-                    toolCalls.push({ name: tc.function.name, arguments: args, result });
-                    sendEvent('tool_result', { name: tc.function.name, result });
+                            const toolResult = await executeTool(tc.function.name, args);
+                            toolCalls.push({ name: tc.function.name, arguments: args, result: toolResult });
+                            sendEvent('tool_result', { name: tc.function.name, result: toolResult });
 
-                    toolResults.push({
-                        tool_call_id: tc.id,
-                        role: 'tool',
-                        content: JSON.stringify(result)
-                    });
-                }
+                            toolResults.push({
+                                tool_call_id: tc.id,
+                                role: 'tool',
+                                content: JSON.stringify(toolResult)
+                            });
+                        }
 
-                // 更新消息继续对话 - 格式化 tool_calls 为 OpenAI 标准格式
-                const formattedToolCalls = currentToolCalls.map(tc => ({
-                    id: tc.id,
-                    type: 'function',
-                    function: {
-                        name: tc.function.name,
-                        arguments: tc.function.arguments
-                    }
-                }));
+                        const formattedToolCalls = currentToolCalls.map(tc => ({
+                            id: tc.id,
+                            type: 'function',
+                            function: {
+                                name: tc.function.name,
+                                arguments: tc.function.arguments
+                            }
+                        }));
 
-                allMessages.push({
-                    role: 'assistant',
-                    content: currentContent || null,
-                    tool_calls: formattedToolCalls
-                });
-                allMessages.push(...toolResults);
-
-                // 告知前端清空累积内容，准备接收新的 AI 回复
-                console.log(`[Chat Stream] Sending clear_content event, continuing to iteration ${iteration + 1}`);
-                sendEvent('clear_content', { type: 'clear_content', iteration: iteration + 1 });
-                fullContent = '';
-                continue;
-            }
-
-            // 检查提示词模拟的工具调用
-            if (isGeminiProxy && enableTools) {
-                const toolCallMatch = currentContent.match(/```json\s*\n?\s*(\{"tool_call"[\s\S]*?\})\s*\n?\s*```/);
-                if (toolCallMatch) {
-                    try {
-                        const toolCallJson = JSON.parse(toolCallMatch[1]);
-                        const toolName = toolCallJson.tool_call?.name;
-                        const toolArgs = toolCallJson.tool_call?.arguments || {};
-
-                        sendEvent('tool_start', { count: 1 });
-
-                        const result = await executeTool(toolName, toolArgs);
-                        toolCalls.push({ name: toolName, arguments: toolArgs, result });
-                        sendEvent('tool_result', { name: toolName, result });
-
-                        allMessages.push({ role: 'assistant', content: currentContent });
                         allMessages.push({
-                            role: 'user',
-                            content: `工具 ${toolName} 的执行结果：\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\`\n\n请根据以上数据回答用户的问题。`
+                            role: 'assistant',
+                            content: currentContent || null,
+                            tool_calls: formattedToolCalls
                         });
+                        allMessages.push(...toolResults);
 
-                        // 告知前端清空累积内容，准备接收新的 AI 回复
                         sendEvent('clear_content', { type: 'clear_content', iteration: iteration + 1 });
                         fullContent = '';
                         continue;
-                    } catch (e) {
-                        // 解析失败，当作普通响应
                     }
+
+                    if (isGeminiProxy && enableTools) {
+                        const toolCallMatch = currentContent.match(/```json\s*\n?\s*(\{"tool_call"[\s\S]*?\})\s*\n?\s*```/);
+                        if (toolCallMatch) {
+                            try {
+                                const toolCallJson = JSON.parse(toolCallMatch[1]);
+                                const toolName = toolCallJson.tool_call?.name;
+                                const toolArgs = toolCallJson.tool_call?.arguments || {};
+
+                                sendEvent('tool_start', { count: 1 });
+                                const toolResult = await executeTool(toolName, toolArgs);
+                                toolCalls.push({ name: toolName, arguments: toolArgs, result: toolResult });
+                                sendEvent('tool_result', { name: toolName, result: toolResult });
+
+                                allMessages.push({ role: 'assistant', content: currentContent });
+                                allMessages.push({
+                                    role: 'user',
+                                    content: `工具 ${toolName} 的执行结果：\n\`\`\`json\n${JSON.stringify(toolResult, null, 2)}\n\`\`\`\n\n请根据以上数据回答用户的问题。`
+                                });
+
+                                sendEvent('clear_content', { type: 'clear_content', iteration: iteration + 1 });
+                                fullContent = '';
+                                continue;
+                            } catch (_e) {
+                                // Ignore malformed tool call envelopes
+                            }
+                        }
+                    }
+
+                    console.log(`[Chat Stream] Iteration ${iteration} complete, no more tool calls. Final content length: ${fullContent.length}`);
+                    break;
                 }
-            }
 
-            // 没有工具调用，结束循环
-            console.log(`[Chat Stream] Iteration ${iteration} complete, no more tool calls. Final content length: ${fullContent.length}`);
-            break;
-        }
+                return {
+                    model: selectedModel,
+                    toolCalls,
+                };
+            },
+        });
 
-        // 发送完成事件
         sendEvent('done', {
-            model: selectedModel,
-            toolCalls: toolCalls.length > 0 ? toolCalls : undefined
+            model: result.model,
+            toolCalls: result.toolCalls?.length ? result.toolCalls : undefined
         });
         res.end();
 
     } catch (error) {
+        if (workloadScheduler.isBusyError(error)) {
+            res.write(`event: error\ndata: ${JSON.stringify({ error: error.message, code: 'AI_PROVIDER_BUSY', retryable: true })}\n\n`);
+            res.end();
+            return;
+        }
         console.error('[Chat Stream] Error:', error);
         try {
             res.write(`event: error\ndata: ${JSON.stringify({ error: error.message })}\n\n`);
@@ -3396,14 +3214,51 @@ router.get('/ai/run-spam-filter-stream', authMiddleware, requirePermission(PERMI
     }
 });
 
-// Export router and translation-related functions for use by translationService module
+// Thread conversation Chinese summary — backend-owned, cache-first lazy generation
+router.post('/thread-summaries', authMiddleware, async (req, res) => {
+    try {
+        const { emailId, force } = req.body || {};
+        if (Object.prototype.hasOwnProperty.call(req.body || {}, 'sourceTexts')) {
+            return res.status(400).json({ error: 'sourceTexts 已废弃，摘要内容必须由后端从邮件线程读取' });
+        }
+        if (!Number.isFinite(Number(emailId))) {
+            return res.status(400).json({ error: 'emailId 必填' });
+        }
+
+        const { getThreadSummary } = require('../services/threadSummary');
+        const result = await getThreadSummary(Number(emailId), { force: force === true });
+        if (!result) {
+            return res.status(404).json({ error: 'Email not found' });
+        }
+
+        res.json(result);
+    } catch (error) {
+        if (workloadScheduler.isBusyError(error)) {
+            return sendBusyJson(res, error);
+        }
+        console.error('[AI] Thread summaries error:', error);
+        res.status(500).json({ error: '生成摘要失败' });
+    }
+});
+
+configureTranslationProvider({
+    getAiConfig: () => aiConfig,
+    translateWithOpenAICompatible,
+    translateStructureWithOpenAICompatible,
+    translateByParagraphsWithOpenAICompatible,
+    resolveBaseUrl,
+});
+
 module.exports = router;
 
-// Expose functions for translationService to use
+// Expose selected internals for tests and legacy callers.
 module.exports.getAiConfig = () => aiConfig;
 module.exports.translateWithOpenAICompatible = translateWithOpenAICompatible;
 module.exports.translateStructureWithOpenAICompatible = translateStructureWithOpenAICompatible;
 module.exports.translateByParagraphsWithOpenAICompatible = translateByParagraphsWithOpenAICompatible;
 module.exports.resolveBaseUrl = resolveBaseUrl;
 module.exports.buildChatCompletionsEndpoint = buildChatCompletionsEndpoint;
-module.exports._internal = { buildTranslationCacheKey, hasTranslationErrorSegments };
+module.exports.extractTextFromResponse = extractTextFromResponse;
+module.exports.fetchWithTimeout = fetchWithTimeout;
+module.exports.getTeamNameFromEmail = getTeamNameFromEmail;
+module.exports._internal = { buildTranslationCacheKey, hasTranslationErrorSegments, normalizeConfig };

@@ -172,6 +172,21 @@ interface SaveReportResponse {
     shareUrl: string;
 }
 
+interface AiModelProvider {
+    id: string;
+    name: string;
+    models: string[];
+}
+
+function getDefaultAnalyticsModelKey(providers: AiModelProvider[]): string {
+    const vrace = providers.find(provider => provider.name.trim().toLowerCase() === 'vrace');
+    if (vrace?.models.includes('gemini-3.1-pro')) return `${vrace.id}:gemini-3.1-pro`;
+    if (vrace?.models.length) return `${vrace.id}:${vrace.models[0]}`;
+
+    const firstProviderWithModel = providers.find(provider => provider.models.length > 0);
+    return firstProviderWithModel ? `${firstProviderWithModel.id}:${firstProviderWithModel.models[0]}` : '';
+}
+
 // Helper: get week start from date
 function getWeekStart(date: Date = new Date()): Date {
     const d = new Date(date);
@@ -326,7 +341,7 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
     const [historyEditedContent, setHistoryEditedContent] = useState('');
 
     // Model selection state
-    const [availableModels, setAvailableModels] = useState<{ id: string; name: string; models: string[] }[]>([]);
+    const [availableModels, setAvailableModels] = useState<AiModelProvider[]>([]);
     const [selectedModelKey, setSelectedModelKey] = useState<string>(''); // format: providerId:modelName
 
     // Dropdown UI state
@@ -340,15 +355,16 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
     const [promptSaving, setPromptSaving] = useState(false);
     const [isCustomPrompt, setIsCustomPrompt] = useState(false);
 
-    const trendData = data?.dailyTrend || [];
     const peakTrendPoint = useMemo(() => {
+        const trendData = data?.dailyTrend || [];
         if (!trendData.length) return null;
         return [...trendData].sort((a, b) => b.count - a.count)[0];
-    }, [trendData]);
+    }, [data?.dailyTrend]);
+    const currentTotal = data?.summary?.current?.total || 0;
     const averageDailyEmails = useMemo(() => {
-        if (!data?.summary.current.total) return 0;
-        return Math.round(data.summary.current.total / 7);
-    }, [data?.summary.current.total]);
+        if (!currentTotal) return 0;
+        return Math.round(currentTotal / 7);
+    }, [currentTotal]);
     const shouldShowDedupeStats = (dedupeStats?: WeeklyReportData['categoryStats'][number]['dedupeStats']) =>
         !!dedupeStats && ((dedupeStats.currentRepeatSenderCount || 0) > 0 || (dedupeStats.currentExtraRepeatEmails || 0) > 0);
 
@@ -381,22 +397,7 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
                     const providers = await res.json();
                     setAvailableModels(providers);
 
-                    // Set default preferred model when available
-                    let defaultKey = '';
-                    const preferredModel = 'gemini-3-pro-high';
-
-                    for (const p of providers) {
-                        if (p.models && p.models.includes(preferredModel)) {
-                            defaultKey = `${p.id}:${preferredModel}`;
-                            break;
-                        }
-                    }
-
-                    // Fallback to first available model
-                    if (!defaultKey && providers.length > 0 && providers[0].models?.length > 0) {
-                        defaultKey = `${providers[0].id}:${providers[0].models[0]}`;
-                    }
-
+                    const defaultKey = getDefaultAnalyticsModelKey(providers);
                     if (defaultKey) setSelectedModelKey(defaultKey);
                 }
             } catch (error) {
@@ -554,7 +555,14 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
                 })
             });
             if (!res.ok) {
-                throw new Error('Failed to generate analysis');
+                let message = '生成分析失败，请重试。';
+                try {
+                    const errorBody = await res.json() as { error?: string };
+                    if (errorBody.error) message = errorBody.error;
+                } catch {
+                    // Keep the generic message when the backend does not return JSON.
+                }
+                throw new Error(message);
             }
             const json = await res.json();
             setAnalysis(json);
@@ -1460,7 +1468,7 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
                         </div>
                     )}
                     {analysis && !analysisLoading && (
-                        <div className="analysis-result">
+                        <div className={`analysis-result ${isEditing ? 'editing' : ''}`}>
                             {analysis.error && (
                                 <div className="analysis-error-banner">
                                     {analysis.error}
@@ -1470,7 +1478,7 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
                             {/* 内容展示/编辑区域 */}
                             {isEditing ? (
                                 <textarea
-                                    className="analysis-editor"
+                                    className="analysis-editor analysis-editor-main"
                                     value={editedContent}
                                     onChange={(e) => setEditedContent(e.target.value)}
                                     placeholder="请输入Markdown格式的分析内容..."
@@ -1561,7 +1569,7 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
                                                 {editingHistoryId === report.id ? (
                                                     <div className="analysis-editor-wrapper">
                                                         <textarea
-                                                            className="analysis-editor"
+                                                            className="analysis-editor analysis-editor-history"
                                                             value={historyEditedContent}
                                                             onChange={(e) => setHistoryEditedContent(e.target.value)}
                                                         />

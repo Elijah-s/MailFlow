@@ -24,13 +24,17 @@
 - Unified inbox across multiple mailboxes via IMAP/SMTP
 - Real-time email push with IMAP IDLE (no polling delay)
 - Automatic ticket creation, assignment, categorization, and status flow
-- Rich-text reply editor, attachment handling, and avatar uploads
+- Rich-text replies with forwarding, attachments, avatar uploads, and sender notes
+- Same-sender history, thread timeline, and summary views
 - Full-text email search across all accounts
 
 **AI Assistance**
 - Async translation with per-email caching (30-day TTL)
 - Basic polish and smart AI polish with streaming output
 - AI-powered spam filter with heuristic fallback
+- Auto-reply drafts, approval workflow, published materials, and human review gates
+- Reply FAQ management with editor-side reference assistance
+- Thread summary preloading and caching
 - AI chat assistant with built-in tools (ticket lookup, stats queries)
 - Per-feature model assignment with fallback provider support
 - Token usage tracking across all AI features
@@ -39,17 +43,20 @@
 - Weekly reports with custom prompts and AI-generated analysis
 - Shareable report links and historical snapshot comparison
 - CSV/Excel export
+- Reply audit, quality review queue, and handling-quality checks
 
 **Access Control & Security**
-- Role-based permissions: `superadmin`, `support`, `agent`
+- Role-based permissions: `superadmin`, `support`, `agent`, with department-aware access
 - Audit log for all security-relevant actions
 - Encrypted mail account credentials at rest
 - SSRF protection for outbound requests
+- Fail-closed checks for production-critical configuration
 
 **Integrations**
 - External API with API key management and query logs
 - Optional dispute/refund lookup via a configurable third-party endpoint
 - Announcement system with schedule and popup rules
+- Dynamic account `externalCode` values, avoiding hardcoded private business-line enums
 
 ---
 
@@ -266,12 +273,6 @@ By default only the `postgres_data` volume and `server/uploads/` are persisted. 
 ## License
 
 [MIT](./LICENSE)
-
----
-
-## Links
-
-- [Linux Do](https://linux.do/) - 学Ai，上L站
 
 ---
 

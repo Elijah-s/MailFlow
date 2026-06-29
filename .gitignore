@@ -24,11 +24,32 @@ server/ai-config.json
 # AI Agent
 .ace-tool/
 .agent/
+.agents/
+.codex/
+.trellis/
 .claude/
+AGENTS.md
+CODE_WIKI.md
+docs/CURRENT_DEVELOPMENT_GUIDE.md
 
 # Temporary/Local Data
 server/data/
+server/runtime-config/
 server/scripts/check-local-users.js
+server/scripts/backfill-hidden-spam-tickets.js
+server/scripts/backfill-outgoing-recipients.js
+server/scripts/backfill-processing-events.js
+server/scripts/backfill-reply-process-state.js
+server/scripts/backfill-sender-notes.js
+server/scripts/migrate-auto-reply-schema.js
+server/scripts/migrate-auto-reply-v2-fields.js
+server/scripts/migrate-external-api-business-lines.js
+server/scripts/migrate-roles.js
+server/scripts/move-spam-marked-inbox-emails.js
+server/scripts/reconcile-auto-reply-production-schema.js
+server/scripts/restore-legit-spam-emails.js
+server/scripts/restore-self-dedup-emails.js
+server/tests/manual/
 # New Production Configs
 server/.env.production.new
 

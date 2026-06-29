@@ -10,7 +10,6 @@ const crypto = require('crypto');
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 16; // GCM recommended IV length
 const TAG_LENGTH = 16; // GCM auth tag length
-let devFallbackKey = null;
 
 /**
  * Get encryption key from environment variable
@@ -20,21 +19,24 @@ let devFallbackKey = null;
 function getEncryptionKey() {
     const key = process.env.MAIL_ENCRYPTION_KEY;
     if (!key) {
+        // In development, use a default key (insecure, but allows local testing)
         if (process.env.NODE_ENV !== 'production') {
-            if (!devFallbackKey) {
-                devFallbackKey = crypto.randomBytes(32);
-                console.warn('[Crypto] ⚠️ MAIL_ENCRYPTION_KEY not set, using an ephemeral in-memory key (dev only)');
-            }
-            return devFallbackKey;
+            console.warn('[Crypto] ⚠️ MAIL_ENCRYPTION_KEY not set, using insecure default key (dev only)');
+            return crypto.scryptSync('dev-only-default-key', 'salt', 32);
         }
         throw new Error('MAIL_ENCRYPTION_KEY environment variable is required in production');
     }
 
-    if (key.length !== 64 || !/^[a-fA-F0-9]+$/.test(key)) {
-        throw new Error('MAIL_ENCRYPTION_KEY must be a 64-character hex string');
+    if (key.length === 64 && /^[a-fA-F0-9]+$/.test(key)) {
+        return Buffer.from(key, 'hex');
     }
 
-    return Buffer.from(key, 'hex');
+    if (process.env.NODE_ENV === 'production') {
+        throw new Error('MAIL_ENCRYPTION_KEY must be a 64-character hex string in production');
+    }
+
+    // In development, allow passphrases for local testing convenience.
+    return crypto.scryptSync(key, 'mailflow-salt', 32);
 }
 
 /**

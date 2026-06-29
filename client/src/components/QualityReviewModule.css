@@ -1,0 +1,256 @@
+.quality-review-module {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    color: var(--text-primary);
+}
+
+.quality-review-module.empty,
+.qr-panel {
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: 14px;
+    padding: 18px;
+}
+
+.qr-header,
+.qr-detail-header,
+.qr-filter-row,
+.qr-form-row,
+.qr-pagination {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.qr-header {
+    justify-content: space-between;
+}
+
+.qr-header h2,
+.qr-detail-header h3 {
+    margin: 0;
+}
+
+.qr-header p,
+.qr-detail-header p {
+    margin: 6px 0 0;
+    color: var(--text-secondary);
+}
+
+.qr-panel-title {
+    margin-bottom: 12px;
+    font-weight: 700;
+}
+
+.qr-button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    padding: 8px 12px;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    cursor: pointer;
+}
+
+.qr-button.primary {
+    background: var(--accent);
+    color: var(--accent-contrast);
+    border-color: transparent;
+}
+
+.qr-button.ghost {
+    background: transparent;
+}
+
+.qr-button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.qr-form-row,
+.qr-filter-row {
+    flex-wrap: wrap;
+}
+
+.qr-form-row input,
+.qr-filter-row input,
+.qr-filter-row select,
+.qr-review-form select,
+.qr-review-form textarea {
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    background: var(--bg-core);
+    color: var(--text-primary);
+    padding: 8px 10px;
+}
+
+.qr-candidates {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 8px;
+    margin-top: 14px;
+}
+
+.qr-candidate,
+.qr-context-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 10px;
+    background: var(--bg-core);
+}
+
+.qr-candidate {
+    cursor: pointer;
+}
+
+.qr-candidate input {
+    align-self: flex-start;
+}
+
+.qr-candidate small,
+.qr-context-row small {
+    color: var(--text-secondary);
+}
+
+.qr-alert {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border-radius: 10px;
+    padding: 10px 12px;
+}
+
+.qr-alert.error {
+    color: var(--status-error);
+    background: color-mix(in oklch, var(--status-error) 12%, transparent);
+}
+
+.qr-alert.success {
+    color: var(--status-success);
+    background: color-mix(in oklch, var(--status-success) 12%, transparent);
+}
+
+.qr-inline-loading {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+    color: var(--text-secondary);
+}
+
+.qr-table-wrap {
+    overflow: auto;
+}
+
+.qr-table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.qr-table th,
+.qr-table td {
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 11px 10px;
+    text-align: left;
+    white-space: nowrap;
+}
+
+.qr-table tbody tr {
+    cursor: pointer;
+}
+
+.qr-table tbody tr:hover,
+.qr-table tbody tr.selected {
+    background: var(--bg-hover);
+}
+
+.qr-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    color: var(--text-secondary);
+    padding: 24px;
+}
+
+.qr-badge {
+    display: inline-flex;
+    border-radius: 999px;
+    padding: 4px 9px;
+    font-size: 12px;
+    background: var(--bg-elevated);
+}
+
+.qr-badge.source {
+    color: var(--status-info);
+}
+
+.qr-badge.status-completed {
+    color: var(--status-success);
+}
+
+.qr-badge.status-pending,
+.qr-badge.status-reviewing {
+    color: var(--status-warning);
+}
+
+.qr-badge.status-ignored {
+    color: var(--text-muted);
+}
+
+.qr-pagination {
+    justify-content: flex-end;
+    margin-top: 12px;
+}
+
+.qr-detail-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 10px;
+    margin: 14px 0;
+}
+
+.qr-review-form {
+    display: grid;
+    gap: 10px;
+}
+
+.qr-review-form textarea {
+    min-height: 90px;
+    resize: vertical;
+}
+
+.qr-context {
+    margin-top: 18px;
+}
+
+.qr-context h4 {
+    margin: 0 0 10px;
+}
+
+.qr-context-row {
+    width: 100%;
+    margin-bottom: 8px;
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+}
+
+@media (max-width: 760px) {
+    .qr-header,
+    .qr-detail-header {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+
+    .qr-table th,
+    .qr-table td {
+        white-space: normal;
+    }
+}

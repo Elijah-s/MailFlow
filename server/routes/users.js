@@ -1,8 +1,9 @@
 const express = require('express');
 const bcrypt = require('bcrypt');
-const { User } = require('../models');
+const { User, Email, EmailTicket, sequelize } = require('../models');
 const { authMiddleware } = require('../middleware/auth');
 const { requireSuperAdmin, PERMISSIONS, hasPermission } = require('../middleware/permissions');
+const { PROCESSING_EVENT_TYPES, recordProcessingEvents } = require('../utils/processingEvents');
 
 const router = express.Router();
 
@@ -16,7 +17,7 @@ router.use(authMiddleware);
 router.get('/', async (req, res) => {
     try {
         const users = await User.findAll({
-            attributes: ['id', 'username', 'displayName', 'role', 'department', 'createdAt', 'updatedAt'],
+            attributes: ['id', 'username', 'displayName', 'role', 'department', 'employeeId', 'createdAt', 'updatedAt'],
             order: [['createdAt', 'DESC']]
         });
 
@@ -206,6 +207,148 @@ router.post('/:id/reset-password', requireSuperAdmin, async (req, res) => {
     } catch (error) {
         console.error('[Users API] Reset password error:', error);
         res.status(500).json({ error: '重置密码失败' });
+    }
+});
+
+/**
+ * POST /api/users/merge
+ * 合并用户账号
+ * 将源用户的 employeeId 迁移到目标用户，并迁移关联数据后删除源用户
+ */
+router.post('/merge', requireSuperAdmin, async (req, res) => {
+    const transaction = await sequelize.transaction();
+
+    try {
+        const { sourceUserId, targetUserId } = req.body;
+
+        // 参数验证
+        if (!sourceUserId || !targetUserId) {
+            await transaction.rollback();
+            return res.status(400).json({ error: '请提供源用户ID和目标用户ID' });
+        }
+
+        if (sourceUserId === targetUserId) {
+            await transaction.rollback();
+            return res.status(400).json({ error: '源用户和目标用户不能相同' });
+        }
+
+        // 查找源用户和目标用户
+        const sourceUser = await User.findByPk(sourceUserId, { transaction });
+        const targetUser = await User.findByPk(targetUserId, { transaction });
+
+        if (!sourceUser) {
+            await transaction.rollback();
+            return res.status(404).json({ error: '源用户不存在' });
+        }
+
+        if (!targetUser) {
+            await transaction.rollback();
+            return res.status(404).json({ error: '目标用户不存在' });
+        }
+
+        // 不允许合并当前登录用户
+        if (sourceUserId === req.user.id) {
+            await transaction.rollback();
+            return res.status(400).json({ error: '不能合并当前登录的账户' });
+        }
+
+        // 检查源用户是否有 employeeId（SSO 用户）
+        if (!sourceUser.employeeId) {
+            await transaction.rollback();
+            return res.status(400).json({ error: '源用户没有绑定工号，无需合并' });
+        }
+
+        // 检查目标用户是否已有 employeeId（冲突）
+        if (targetUser.employeeId && targetUser.employeeId !== sourceUser.employeeId) {
+            await transaction.rollback();
+            return res.status(400).json({ error: '目标用户已绑定其他工号' });
+        }
+
+        console.log(`[Users API] Merging user ${sourceUserId} (${sourceUser.username}) into ${targetUserId} (${targetUser.username})`);
+
+        // 保存要迁移的 employeeId
+        const employeeIdToMigrate = sourceUser.employeeId;
+
+        // 1. 迁移 Email.assignedTo（邮件分配记录）
+        const [emailCount] = await Email.update(
+            { assignedTo: targetUserId },
+            { where: { assignedTo: sourceUserId }, transaction }
+        );
+        console.log(`[Users API] Migrated ${emailCount} emails`);
+
+        const affectedTickets = await EmailTicket.findAll({
+            where: { assignedTo: sourceUserId },
+            attributes: ['id', 'emailId'],
+            transaction,
+            raw: true,
+        });
+
+        // 2. 迁移 EmailTicket.assignedTo（工单分配记录）
+        const [ticketCount] = await EmailTicket.update(
+            { assignedTo: targetUserId },
+            { where: { assignedTo: sourceUserId }, transaction }
+        );
+        console.log(`[Users API] Migrated ${ticketCount} tickets`);
+
+        if (affectedTickets.length > 0) {
+            const ticketsByEmailId = new Map();
+            for (const ticket of affectedTickets) {
+                const emailId = Number(ticket.emailId);
+                if (!ticketsByEmailId.has(emailId)) {
+                    ticketsByEmailId.set(emailId, []);
+                }
+                ticketsByEmailId.get(emailId).push(Number(ticket.id));
+            }
+
+            for (const [emailId, ticketIds] of ticketsByEmailId.entries()) {
+                await recordProcessingEvents({
+                    emailId,
+                    ticketIds,
+                    actorUserId: req.user?.id ?? null,
+                    eventType: PROCESSING_EVENT_TYPES.REASSIGNED,
+                    eventAt: new Date(),
+                    metadata: {
+                        assigneeId: targetUserId,
+                        previousAssigneeId: sourceUserId,
+                        source: 'user_merge',
+                    },
+                    transaction,
+                });
+            }
+        }
+
+        // 3. 先从源用户清除 employeeId（避免唯一约束冲突）
+        await sourceUser.update({ employeeId: null }, { transaction });
+
+        // 4. 将 employeeId 更新到目标用户
+        await targetUser.update({ employeeId: employeeIdToMigrate }, { transaction });
+
+        // 5. 删除源用户
+        await sourceUser.destroy({ transaction });
+
+        // 提交事务
+        await transaction.commit();
+
+
+        console.log(`[Users API] Merge completed: ${sourceUser.username} -> ${targetUser.username}`);
+
+        res.json({
+            success: true,
+            message: `已将 ${sourceUser.displayName} 合并到 ${targetUser.displayName}，迁移了 ${emailCount} 封邮件、${ticketCount} 个工单`,
+            targetUser: {
+                id: targetUser.id,
+                username: targetUser.username,
+                displayName: targetUser.displayName,
+                role: targetUser.role,
+                employeeId: employeeIdToMigrate
+            },
+            migratedEmails: emailCount,
+            migratedTickets: ticketCount
+        });
+    } catch (error) {
+        await transaction.rollback();
+        console.error('[Users API] Merge error:', error);
+        res.status(500).json({ error: '合并用户失败' });
     }
 });
 

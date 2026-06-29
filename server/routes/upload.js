@@ -3,7 +3,10 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { authMiddleware } = require('../middleware/auth');
+const { requirePermission, PERMISSIONS } = require('../middleware/permissions');
 const router = express.Router();
+
+const emailWritePermission = requirePermission(PERMISSIONS.EMAIL_WRITE);
 
 function applyAuthFromQueryToken(req) {
     if (req.headers.authorization) return;
@@ -159,7 +162,7 @@ function runRawParser(req, res, cb) {
 }
 
 // Upload raw image bytes (non-multipart) for better compatibility on some clients.
-router.post('/upload/image/raw', authMiddleware, (req, res) => {
+router.post('/upload/image/raw', authMiddleware, emailWritePermission, (req, res) => {
     runRawParser(req, res, (err) => {
         if (err) {
             console.error('[Upload] Raw image parse error:', err);
@@ -212,7 +215,7 @@ router.post('/upload/image/raw', authMiddleware, (req, res) => {
 });
 
 // Upload raw attachment bytes (non-multipart) for better compatibility on some clients.
-router.post('/upload/attachment/raw', authMiddleware, (req, res) => {
+router.post('/upload/attachment/raw', authMiddleware, emailWritePermission, (req, res) => {
     runRawParser(req, res, (err) => {
         if (err) {
             console.error('[Upload] Raw attachment parse error:', err);
@@ -265,7 +268,7 @@ router.post('/upload/attachment/raw', authMiddleware, (req, res) => {
 });
 
 // Upload single file (for images pasted in editor)
-router.post('/upload/image', authMiddleware, (req, res) => {
+router.post('/upload/image', authMiddleware, emailWritePermission, (req, res) => {
     const uploadMiddleware = upload.single('image');
 
     uploadMiddleware(req, res, (err) => {
@@ -310,7 +313,7 @@ router.post('/upload/image', authMiddleware, (req, res) => {
 });
 
 // Upload multiple files (for attachments)
-router.post('/upload/attachments', authMiddleware, (req, res) => {
+router.post('/upload/attachments', authMiddleware, emailWritePermission, (req, res) => {
     const uploadMiddleware = upload.array('files', 10);
 
     uploadMiddleware(req, res, (err) => {

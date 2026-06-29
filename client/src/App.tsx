@@ -66,6 +66,7 @@ function App() {
     setUser(null);
   };
 
+  // 分享页面：需要登录才能查看
   if (isSharePage) {
     if (loading) {
       return (

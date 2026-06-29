@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Plus, Edit2, Trash2, Key, UserCircle } from 'lucide-react';
+import { Plus, Edit2, Trash2, Key, UserCircle, GitMerge } from 'lucide-react';
 import { api, type UserInfo } from '../api/client';
 import './UserManagement.css';
 
@@ -8,8 +8,10 @@ export default function UserManagement() {
     const [canManage, setCanManage] = useState(false);  // 权限控制
     const [loading, setLoading] = useState(true);
     const [showModal, setShowModal] = useState(false);
-    const [modalMode, setModalMode] = useState<'create' | 'edit' | 'reset'>('create');
+    const [modalMode, setModalMode] = useState<'create' | 'edit' | 'reset' | 'merge'>('create');
     const [selectedUser, setSelectedUser] = useState<UserInfo | null>(null);
+    const [targetUserId, setTargetUserId] = useState<number | ''>('');
+    const [merging, setMerging] = useState(false);
     const [error, setError] = useState('');
 
     const [formData, setFormData] = useState({
@@ -74,6 +76,39 @@ export default function UserManagement() {
             await loadUsers();
         } catch (err: unknown) {
             alert(err instanceof Error ? err.message : '删除失败');
+        }
+    };
+
+    // 合并账号（SSO 用户合并到老账号）
+    const handleMerge = (user: UserInfo) => {
+        setModalMode('merge');
+        setSelectedUser(user);
+        setTargetUserId('');
+        setError('');
+        setShowModal(true);
+    };
+
+    const handleMergeSubmit = async () => {
+        if (!selectedUser || !targetUserId) {
+            setError('请选择目标账号');
+            return;
+        }
+
+        const targetUser = users.find(u => u.id === targetUserId);
+        if (!confirm(`确定要将 "${selectedUser.displayName}" 合并到 "${targetUser?.displayName}" 吗？\n\n合并后：\n- 工号将迁移到目标账号\n- 相关数据将迁移\n- 源账号将被删除`)) {
+            return;
+        }
+
+        try {
+            setMerging(true);
+            const result = await api.mergeUsers(selectedUser.id, Number(targetUserId));
+            alert(result.message);
+            setShowModal(false);
+            await loadUsers();
+        } catch (err: unknown) {
+            setError(err instanceof Error ? err.message : '合并失败');
+        } finally {
+            setMerging(false);
         }
     };
 
@@ -193,6 +228,16 @@ export default function UserManagement() {
                                             >
                                                 <Trash2 size={14} />
                                             </button>
+                                            {/* SSO 用户显示合并按钮 */}
+                                            {user.employeeId && (
+                                                <button
+                                                    className="btn-icon-small merge"
+                                                    onClick={() => handleMerge(user)}
+                                                    title="合并到其他账号"
+                                                >
+                                                    <GitMerge size={14} />
+                                                </button>
+                                            )}
                                         </div>
                                     ) : (
                                         <span className="text-muted">-</span>
@@ -218,6 +263,7 @@ export default function UserManagement() {
                             {modalMode === 'create' && '添加用户'}
                             {modalMode === 'edit' && '编辑用户'}
                             {modalMode === 'reset' && '重置密码'}
+                            {modalMode === 'merge' && '合并账号'}
                         </h3>
 
                         <form onSubmit={handleSubmit}>
@@ -292,15 +338,60 @@ export default function UserManagement() {
                                 </div>
                             )}
 
+                            {modalMode === 'merge' && selectedUser && (
+                                <div className="merge-info">
+                                    <div className="merge-source">
+                                        <label>源账号（SSO 新建）</label>
+                                        <div className="user-display">
+                                            <UserCircle size={20} />
+                                            <span>{selectedUser.displayName}</span>
+                                            <span className="employee-id">工号: {selectedUser.employeeId}</span>
+                                        </div>
+                                    </div>
+                                    <div className="merge-arrow">→</div>
+                                    <div className="form-group">
+                                        <label>目标账号（合并到）*</label>
+                                        <select
+                                            value={targetUserId}
+                                            onChange={(e) => setTargetUserId(e.target.value ? Number(e.target.value) : '')}
+                                            required
+                                        >
+                                            <option value="">请选择目标账号</option>
+                                            {users
+                                                .filter(u => u.id !== selectedUser.id && !u.employeeId)
+                                                .map(u => (
+                                                    <option key={u.id} value={u.id}>
+                                                        {u.displayName} ({u.username})
+                                                    </option>
+                                                ))}
+                                        </select>
+                                    </div>
+                                    <p className="merge-warning">
+                                        ⚠️ 合并后源账号将被删除，工号和数据将迁移到目标账号
+                                    </p>
+                                </div>
+                            )}
+
                             {error && <div className="error-message">{error}</div>}
 
                             <div className="modal-actions">
                                 <button type="button" className="btn-secondary" onClick={() => setShowModal(false)}>
                                     取消
                                 </button>
-                                <button type="submit" className="btn-primary">
-                                    确定
-                                </button>
+                                {modalMode === 'merge' ? (
+                                    <button
+                                        type="button"
+                                        className="btn-primary"
+                                        onClick={handleMergeSubmit}
+                                        disabled={merging || !targetUserId}
+                                    >
+                                        {merging ? '合并中...' : '确认合并'}
+                                    </button>
+                                ) : (
+                                    <button type="submit" className="btn-primary">
+                                        确定
+                                    </button>
+                                )}
                             </div>
                         </form>
                     </div>

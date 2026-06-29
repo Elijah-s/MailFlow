@@ -12,6 +12,16 @@ const PERMISSIONS = {
     // AI_CONFIG: 'ai:config',        //Deprecated: old constant, keeping for reference but not used in new logic
     SYSTEM_CONFIG: 'system:config',   // 系统设置
     EMAIL_ASSIGN: 'email:assign',     // 邮件指派
+    EMAIL_WRITE: 'email:write',       // 邮件处理、回复、状态更新
+    EMAIL_DELETE: 'email:delete',     // 删除/移出邮件
+    ANNOUNCEMENT_MANAGE: 'announcement:manage', // 公告管理
+    ANALYTICS_MANAGE: 'analytics:manage', // 数据分析报告生成/保存/编辑
+    RUNTIME_CONFIG_MANAGE: 'runtime-config:manage', // 运行时配置文件更新
+    DRAFT_REPLY_REVIEW: 'draft:review', // AI 回复草稿审批
+    AUTO_REPLY_VIEW: 'auto-reply:view', // AI 自动回复查看
+    AUTO_REPLY_MANAGE: 'auto-reply:manage', // AI 自动回复策略管理
+    AUTO_REPLY_KNOWLEDGE_PUBLISH: 'auto-reply:knowledge:publish', // AI 自动回复知识库发布
+    AUTO_REPLY_KILL_SWITCH: 'auto-reply:kill-switch', // AI 自动回复紧急停机
 };
 
 // 分组权限映射
@@ -20,6 +30,9 @@ const DEPARTMENT_PERMISSIONS = {
         PERMISSIONS.USER_VIEW,
         PERMISSIONS.SYSTEM_CONFIG,
         PERMISSIONS.AI_CONFIG_VIEW,  // 仅查看 AI 配置列表
+        PERMISSIONS.ANNOUNCEMENT_MANAGE,
+        PERMISSIONS.ANALYTICS_MANAGE,
+        PERMISSIONS.RUNTIME_CONFIG_MANAGE,
     ],
     support: [
         PERMISSIONS.USER_VIEW,
@@ -27,9 +40,21 @@ const DEPARTMENT_PERMISSIONS = {
         PERMISSIONS.AI_CONFIG_MANAGE,  // 管理详情
         PERMISSIONS.SYSTEM_CONFIG,
         PERMISSIONS.EMAIL_ASSIGN,
+        PERMISSIONS.EMAIL_WRITE,
+        PERMISSIONS.EMAIL_DELETE,
+        PERMISSIONS.ANNOUNCEMENT_MANAGE,
+        PERMISSIONS.ANALYTICS_MANAGE,
+        PERMISSIONS.RUNTIME_CONFIG_MANAGE,
+        PERMISSIONS.DRAFT_REPLY_REVIEW,
+        PERMISSIONS.AUTO_REPLY_VIEW,
+        PERMISSIONS.AUTO_REPLY_MANAGE,
+        PERMISSIONS.AUTO_REPLY_KNOWLEDGE_PUBLISH,
+        PERMISSIONS.AUTO_REPLY_KILL_SWITCH,
     ],
     agent: [
         PERMISSIONS.USER_VIEW,
+        PERMISSIONS.EMAIL_WRITE,
+        PERMISSIONS.EMAIL_DELETE,
     ],
 };
 
@@ -76,6 +101,15 @@ function isSuperAdmin(user) {
  */
 function canConfigureAI(user) {
     return hasPermission(user, PERMISSIONS.AI_CONFIG_MANAGE);
+}
+
+/**
+ * 检查用户是否可以管理 AI 自动回复
+ * @param {Object} user
+ * @returns {boolean}
+ */
+function canManageAutoReply(user) {
+    return hasPermission(user, PERMISSIONS.AUTO_REPLY_MANAGE);
 }
 
 /**
@@ -149,15 +183,93 @@ function requireSuperAdmin(req, res, next) {
     next();
 }
 
+function canAccessReplyAudit(user) {
+    return user?.role === 'superadmin' || user?.department === 'support';
+}
+
+function canAccessQualityReview(user) {
+    return user?.role === 'superadmin' || user?.department === 'support';
+}
+
+function canUseReplyFaq(user) {
+    if (!user) return false;
+    if (user.role === 'superadmin' || user.role === 'admin') return true;
+    return ['support', 'operations', 'agent'].includes(user.department);
+}
+
+function canManageReplyFaq(user) {
+    if (!user) return false;
+    if (user.role === 'superadmin' || user.role === 'admin') return true;
+    return user.department === 'support';
+}
+
+function requireReplyAuditAccess(req, res, next) {
+    if (!req.user) {
+        return res.status(401).json({ error: '未授权' });
+    }
+
+    if (!canAccessReplyAudit(req.user)) {
+        return res.status(403).json({ error: '权限不足' });
+    }
+
+    next();
+}
+
+function requireQualityReviewAccess(req, res, next) {
+    if (!req.user) {
+        return res.status(401).json({ error: '未授权' });
+    }
+
+    if (!canAccessQualityReview(req.user)) {
+        return res.status(403).json({ error: '权限不足' });
+    }
+
+    next();
+}
+
+function requireReplyFaqUse(req, res, next) {
+    if (!req.user) {
+        return res.status(401).json({ error: '未授权' });
+    }
+
+    if (!canUseReplyFaq(req.user)) {
+        return res.status(403).json({ error: '权限不足' });
+    }
+
+    next();
+}
+
+function requireReplyFaqManage(req, res, next) {
+    if (!req.user) {
+        return res.status(401).json({ error: '未授权' });
+    }
+
+    if (!canManageReplyFaq(req.user)) {
+        return res.status(403).json({ error: '权限不足' });
+    }
+
+    next();
+}
+
 module.exports = {
     PERMISSIONS,
     DEPARTMENT_PERMISSIONS,
     hasPermission,
     isSuperAdmin,
     canConfigureAI,
+    canViewAIConfig,
+    canManageAutoReply,
     canAssignEmail,
     canManageUsers,
     canConfigureSystem,
+    canAccessReplyAudit,
+    canAccessQualityReview,
+    canUseReplyFaq,
+    canManageReplyFaq,
     requirePermission,
     requireSuperAdmin,
+    requireReplyAuditAccess,
+    requireQualityReviewAccess,
+    requireReplyFaqUse,
+    requireReplyFaqManage,
 };

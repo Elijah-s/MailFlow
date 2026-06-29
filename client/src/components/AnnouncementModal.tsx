@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Sparkles, Check, Plus, Palette, Wrench, Loader } from 'lucide-react';
 import './AnnouncementModal.css';
 import {
@@ -39,6 +39,16 @@ const getIconForCategory = (icon: string) => {
     }
 };
 
+const getVisibleItems = (items: string[]) => items.filter(item => item.trim().length > 0);
+
+const parseAnnouncementItem = (item: string) => {
+    const match = item.trim().match(/^(\d{1,4}[./-]\d{1,2}(?:[./-]\d{1,2})?)\s+([\s\S]*)$/);
+    if (!match) {
+        return { date: '', content: item };
+    }
+    return { date: match[1], content: match[2] };
+};
+
 // Check if announcement should be shown based on rules
 const shouldShowAnnouncement = (announcement: Announcement): boolean => {
     const { popupRule, startDate, endDate } = announcement;
@@ -56,6 +66,30 @@ export const AnnouncementModal: React.FC<AnnouncementModalProps> = ({ isOpen, on
     const [announcement, setAnnouncement] = useState<Announcement | null>(null);
     const [loading, setLoading] = useState(true);
     const [visible, setVisible] = useState(false);
+
+    const handleClose = useCallback(() => {
+        if (announcement) {
+            if (dontShowAgain) {
+                dismissAnnouncement(announcement.popupRule);
+            } else if (announcement.popupRule !== 'always' && announcement.popupRule !== 'session') {
+                dismissAnnouncement(announcement.popupRule);
+            }
+        }
+        onClose();
+    }, [announcement, dontShowAgain, onClose]);
+
+    // Enter / Escape 键关闭 modal
+    useEffect(() => {
+        if (!isOpen) return;
+        const handleKeyDown = (e: KeyboardEvent) => {
+            if (e.key === 'Enter' || e.key === 'Escape') {
+                e.preventDefault();
+                handleClose();
+            }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+    }, [isOpen, handleClose]);
 
     useEffect(() => {
         if (!isOpen) {
@@ -100,21 +134,6 @@ export const AnnouncementModal: React.FC<AnnouncementModalProps> = ({ isOpen, on
     // Early return if not open
     if (!isOpen) return null;
 
-    const handleClose = () => {
-        if (announcement) {
-            if (dontShowAgain) {
-                // Respect the configured popup rule.
-                // Especially important for `session`: suppress only for the current login session.
-                dismissAnnouncement(announcement.popupRule);
-            } else if (announcement.popupRule !== 'always' && announcement.popupRule !== 'session') {
-                // Keep existing behavior for non-session rules: closing counts as dismiss.
-                // For `session`, user must explicitly opt-out via the checkbox.
-                dismissAnnouncement(announcement.popupRule);
-            }
-        }
-        onClose();
-    };
-
     // Loading state
     if (loading) {
         return (
@@ -144,28 +163,44 @@ export const AnnouncementModal: React.FC<AnnouncementModalProps> = ({ isOpen, on
     };
 
     return (
-        <div className="announcement-overlay">
-            <div className="announcement-modal announcement-modal-large">
+        <div className="announcement-overlay" onClick={handleClose}>
+            <div className="announcement-modal announcement-modal-large" onClick={e => e.stopPropagation()}>
                 <div className="announcement-header">
                     <div className="announcement-icon-wrapper">
-                        <Sparkles size={28} />
+                        <Sparkles size={18} />
                     </div>
-                    <h3 className="announcement-title">📦 {announcement.title || '系统更新公告'}</h3>
+                    <div>
+                        <h3 className="announcement-title">{announcement.title || '系统更新公告'}</h3>
+                    </div>
                 </div>
 
                 <div className="announcement-content announcement-scrollable">
-                    {announcement.sections.map((section, sIndex) => (
-                        <div className="update-category" key={sIndex}>
-                            <h4 className="category-title">
-                                {getIconForCategory(section.icon)} {section.category} ({section.items.length})
-                            </h4>
-                            <ul className="update-items">
-                                {section.items.map((item, iIndex) => (
-                                    <li key={`${sIndex}-${iIndex}`}>{item}</li>
-                                ))}
-                            </ul>
-                        </div>
-                    ))}
+                    {announcement.sections.map((section, sIndex) => {
+                        const visibleItems = getVisibleItems(section.items);
+                        if (visibleItems.length === 0) return null;
+
+                        return (
+                            <section className="update-category" key={sIndex}>
+                                <h4 className="category-title">
+                                    <span className="category-title-main">
+                                        {getIconForCategory(section.icon)} {section.category}
+                                    </span>
+                                    <span className="category-count">{visibleItems.length} 项</span>
+                                </h4>
+                                <ul className="update-items">
+                                    {visibleItems.map((item, iIndex) => {
+                                        const parsed = parseAnnouncementItem(item);
+                                        return (
+                                            <li key={`${sIndex}-${iIndex}`}>
+                                                {parsed.date && <span className="update-item-date">{parsed.date}</span>}
+                                                <p className="update-item-text">{parsed.content}</p>
+                                            </li>
+                                        );
+                                    })}
+                                </ul>
+                            </section>
+                        );
+                    })}
                 </div>
 
                 <div className="announcement-footer">

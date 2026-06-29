@@ -20,7 +20,7 @@ if (!process.env.JWT_SECRET && !isProduction) {
  * 重要：JWT 中的 role/department 可能过时（管理员修改用户角色后不会立即更新 Token），
  * 因此每次请求都从数据库读取最新值，确保权限变更即时生效。
  */
-function authMiddleware(req, res, next) {
+async function authMiddleware(req, res, next) {
     let token = null;
 
     // 1. Try Authorization header first
@@ -38,38 +38,42 @@ function authMiddleware(req, res, next) {
         return res.status(401).json({ error: '未授权，请先登录' });
     }
 
+    let decoded;
     try {
-        const decoded = jwt.verify(token, JWT_SECRET);
-        const userId = decoded.userId || decoded.id;
-
-        // 从数据库读取最新的 role 和 department，确保权限变更即时生效
-        User.findByPk(userId, {
-            attributes: ['id', 'username', 'displayName', 'role', 'department'],
-        }).then(freshUser => {
-            if (!freshUser) {
-                return res.status(401).json({ error: '用户不存在或已被删除' });
-            }
-            // 合并：保留 Token 中的基本字段，用数据库最新值覆盖权限相关字段
-            req.user = {
-                ...decoded,
-                id: freshUser.id,
-                userId: freshUser.id,
-                role: freshUser.role,
-                department: freshUser.department,
-                displayName: freshUser.displayName,
-            };
-            next();
-        }).catch(dbErr => {
-            console.error('[Auth] 数据库查询用户失败，回退到 Token 数据:', dbErr.message);
-            // 数据库异常时回退到 Token 数据，不阻断请求
-            req.user = { ...decoded, id: decoded.userId || decoded.id };
-            next();
-        });
+        decoded = jwt.verify(token, JWT_SECRET);
     } catch (err) {
         if (err.name === 'TokenExpiredError') {
             return res.status(401).json({ error: '登录已过期，请重新登录' });
         }
         return res.status(401).json({ error: 'Token 无效' });
+    }
+
+    // 兼容历史 JWT 格式：旧版本使用 userId，新版本部分调用方使用 id
+    const userId = decoded.userId || decoded.id;
+
+    try {
+        const freshUser = await User.findByPk(userId, {
+            attributes: ['id', 'username', 'displayName', 'role', 'department', 'employeeId'],
+        });
+
+        if (!freshUser) {
+            return res.status(401).json({ error: '用户不存在或已被删除' });
+        }
+
+        // 合并：保留 Token 中的基本字段，用数据库最新值覆盖权限相关字段
+        req.user = {
+            ...decoded,
+            id: freshUser.id,
+            userId: freshUser.id,
+            role: freshUser.role,
+            department: freshUser.department,
+            displayName: freshUser.displayName,
+            employeeId: freshUser.employeeId,
+        };
+        return next();
+    } catch (dbErr) {
+        console.error('[Auth] 数据库查询用户失败，拒绝继续使用过期 Token 权限:', dbErr.message);
+        return res.status(503).json({ error: '认证服务暂时不可用，请稍后重试' });
     }
 }
 

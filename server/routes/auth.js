@@ -104,11 +104,12 @@ router.put('/profile', authMiddleware, async (req, res) => {
             }
 
             // Verify old password
-            if (!user.password.startsWith('$2')) {
-                return res.status(400).json({ error: '当前账号密码格式不受支持，请联系管理员重置密码' });
+            let isValid = false;
+            if (user.password.startsWith('$2')) {
+                isValid = await bcrypt.compare(oldPassword, user.password);
+            } else {
+                isValid = (oldPassword === user.password);
             }
-
-            const isValid = await bcrypt.compare(oldPassword, user.password);
 
             if (!isValid) {
                 return res.status(400).json({ error: '当前密码错误' });

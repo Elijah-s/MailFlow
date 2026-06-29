@@ -1,7 +1,8 @@
-import { useState, useEffect, useCallback } from 'react';
-import { User, Clock, Tag, Search as SearchIcon } from 'lucide-react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { Search as SearchIcon } from 'lucide-react';
 import { api } from '../api/client';
-import type { Email } from '../api/client';
+import type { Email, SearchResult } from '../api/client';
+import { getMailRowTags } from '../utils/mailRowTags';
 import './MailList.css';
 
 interface MailListProps {
@@ -10,9 +11,12 @@ interface MailListProps {
     folder?: string;
     lastUpdate?: number;
     className?: string;
-    searchResults?: Email[] | null;  // New prop for search results
+    searchResults?: SearchResult | null;
+    onLoadMoreSearchResults?: () => void;
+    searchLoadingMore?: boolean;
     isMyTasks?: boolean;  // For agent's "my tasks" view (pending)
     isMyProcessed?: boolean;  // For agent's "my processed" view (replied)
+    externalSelectedId?: string | null;
 }
 
 export default function MailList({
@@ -22,14 +26,18 @@ export default function MailList({
     lastUpdate,
     className = '',
     searchResults = null,
+    onLoadMoreSearchResults,
+    searchLoadingMore = false,
     isMyTasks = false,
-    isMyProcessed = false
+    isMyProcessed = false,
+    externalSelectedId = null,
 }: MailListProps) {
     const [selectedId, setSelectedId] = useState<string | null>(null);
     const [emails, setEmails] = useState<Email[]>([]);
     const [totalCount, setTotalCount] = useState<number>(0);
     const [loading, setLoading] = useState(true);
     const [loadingMore, setLoadingMore] = useState(false);
+    const listBodyRef = useRef<HTMLDivElement | null>(null);
 
     const PAGE_SIZE = 100;
 
@@ -37,13 +45,22 @@ export default function MailList({
     const isSearchMode = searchResults !== null;
 
     // Use search results if available, otherwise use loaded emails
-    const displayEmails = isSearchMode ? searchResults : emails;
+    const displayEmails = useMemo(
+        () => isSearchMode ? (searchResults?.results || []) : emails,
+        [emails, isSearchMode, searchResults]
+    );
+
+    const getRowTags = (email: Email) => {
+        const tags = getMailRowTags(email, { isMyTasks, isMyProcessed, isSearchMode });
+        // 角标不设数量上限：有多少显示多少（备注角标稳定展示）
+        // 容器溢出策略：.row-tags 不再裁切，由 row-subject 先被 ellipsis 压缩
+        return tags;
+    };
 
     const loadFirstPage = useCallback(async () => {
+        const previousScrollTop = listBodyRef.current?.scrollTop ?? 0;
         try {
             setLoading(true);
-            setEmails([]);
-            setTotalCount(0);
 
             let data: Email[] = [];
             if (isMyTasks) {
@@ -58,6 +75,11 @@ export default function MailList({
                 setTotalCount(page.count);
             }
             setEmails(data);
+            window.requestAnimationFrame(() => {
+                if (listBodyRef.current) {
+                    listBodyRef.current.scrollTop = previousScrollTop;
+                }
+            });
         } catch (error) {
             console.error('Failed to load emails:', error);
         } finally {
@@ -66,11 +88,30 @@ export default function MailList({
     }, [PAGE_SIZE, accountId, folder, isMyProcessed, isMyTasks]);
 
     useEffect(() => {
+        setSelectedId(null);
+        setEmails([]);
+        setTotalCount(0);
+        if (listBodyRef.current) {
+            listBodyRef.current.scrollTop = 0;
+        }
+    }, [accountId, folder, isMyProcessed, isMyTasks, isSearchMode]);
+
+    useEffect(() => {
         // Only load from folder if not in search mode
         if (!isSearchMode) {
             loadFirstPage();
         }
     }, [isSearchMode, loadFirstPage, lastUpdate]);
+
+    useEffect(() => {
+        if (displayEmails.length === 0) return;
+        if (selectedId) return;
+        if (externalSelectedId) return;
+
+        const nextSelectedId = displayEmails[0].id.toString();
+        setSelectedId(nextSelectedId);
+        onSelectEmail(nextSelectedId);
+    }, [displayEmails, onSelectEmail, selectedId, externalSelectedId]);
 
     const loadMore = async () => {
         if (loadingMore || isMyTasks || isMyProcessed || isSearchMode) return;
@@ -143,7 +184,9 @@ export default function MailList({
     }
 
     const unreadCount = displayEmails.filter(e => !e.isRead).length;
-    const totalText = isSearchMode ? `${displayEmails.length} 封邮件` : `${unreadCount} 封未读 / 共 ${(isMyTasks || isMyProcessed) ? displayEmails.length : totalCount} 封`;
+    const totalText = isSearchMode
+        ? `${searchResults?.count || 0} 封邮件`
+        : `${unreadCount} 封未读 / 共 ${(isMyTasks || isMyProcessed) ? displayEmails.length : totalCount} 封`;
 
     return (
         <div className={`mail-list ${className}`}>
@@ -157,77 +200,32 @@ export default function MailList({
                 </span>
             </div>
 
-            <div className="mail-list-body">
+            <div className="mail-list-body" ref={listBodyRef}>
                 {displayEmails.map(email => (
                     <button
                         key={email.id}
-                        className={`mail-item ${selectedId === email.id.toString() ? 'selected' : ''} ${!email.isRead ? 'unread' : ''}`}
+                        className={`mail-item mail-row ${selectedId === email.id.toString() ? 'selected active' : ''} ${!email.isRead ? 'unread' : ''}`}
                         onClick={() => handleSelect(email.id)}
                     >
-                        {/* Unread indicator */}
-                        {!email.isRead && <div className="unread-dot" />}
-
-                        {/* Avatar */}
-                        <div className="mail-avatar">
-                            <User size={16} />
+                        <div className="row-dot">
+                            <div className="dot" />
                         </div>
-
-                        {/* Content */}
-                        <div className="mail-content">
-                            <div className="mail-header-row">
-                                <span className="mail-from">{email.fromName || email.from || '未知发件人'}</span>
-                                <span className="mail-time">
-                                    <Clock size={12} />
-                                    {formatTime(email.receivedAt)}
+                        <div className="row-content">
+                            <div className="row-line1">
+                                <span className="row-from" title={email.fromName || email.from || '未知发件人'}>
+                                    {email.fromName || email.from || '未知发件人'}
                                 </span>
+                                <span className="row-time">{formatTime(email.receivedAt)}</span>
                             </div>
-
-                            <div className="mail-subject">{email.subject}</div>
-
-                            <div className="mail-preview">{email.preview}</div>
-
-                            {/* Tags */}
-                            <div className="mail-tags">
-                                {/* 争议退款用户标签 - 优先显示 */}
-                                {email.disputeInfo?.hasDispute && (
-                                    <span className="tag tag-dispute">⚠️ 争议</span>
-                                )}
-                                {email.assignee && (
-                                    <span className="tag tag-assigned">
-                                        <Tag size={10} />
-                                        已分配: {email.assignee.displayName}
-                                    </span>
-                                )}
-                                {email.hasAttachment && (
-                                    <span className="tag tag-attachment">📎 附件</span>
-                                )}
-                                {email.isReplied && (email.handlingStatus === 'replied_closed' || email.handlingStatus === 'replied_followup') && (
-                                    <span className="tag tag-replied">✓ 已回复</span>
-                                )}
-                                {email.isForwarded && (
-                                    <span className="tag tag-forwarded">↗ 已转发</span>
-                                )}
-                                {/* 等待核实 */}
-                                {!email.isForwarded && email.handlingStatus === 'pending_verification' && (
-                                    <span className="tag tag-pending">⏳ 等待核实</span>
-                                )}
-                                {/* 搁置 */}
-                                {!email.isForwarded && email.handlingStatus === 'on_hold' && (
-                                    <span className="tag tag-onhold">⏸ 搁置</span>
-                                )}
-                                {/* 已结案: 只有 replied_closed/replied_followup 且不是已回复状态才显示 */}
-                                {!email.isForwarded && !(email.isReplied && (email.handlingStatus === 'replied_closed' || email.handlingStatus === 'replied_followup')) && ['replied_closed', 'replied_followup'].includes(email.handlingStatus || '') && (
-                                    <span className="tag tag-closed">✓ 已结案</span>
-                                )}
-                                {email.notes && (
-                                    <span className="tag tag-notes">📝 已备注</span>
-                                )}
-                                {/* Show folder badge in search mode */}
-                                {isSearchMode && email.folder && (
-                                    <span className="tag tag-folder">
-                                        📁 {email.folder === 'INBOX' ? '收件箱' : email.folder}
-                                    </span>
-                                )}
+                            <div className="row-line2">
+                                <span className="row-subject">{email.subject || '(无主题)'}</span>
+                                <div className="row-tags">
+                                    {getRowTags(email).map(tag => (
+                                        <span key={tag.key} className={`tag rtag ${tag.className}`}>
+                                            {tag.label}
+                                        </span>
+                                    ))}
+                                </div>
                             </div>
                         </div>
                     </button>
@@ -236,6 +234,22 @@ export default function MailList({
                 {displayEmails.length === 0 && (
                     <div className="empty-list">
                         <p>{isSearchMode ? '未找到匹配的邮件' : '暂无邮件'}</p>
+                    </div>
+                )}
+
+                {isSearchMode && displayEmails.length > 0 && displayEmails.length < (searchResults?.count || 0) && (
+                    <div className="empty-list">
+                        <button
+                            type="button"
+                            className="mail-item"
+                            onClick={onLoadMoreSearchResults}
+                            disabled={searchLoadingMore}
+                            style={{ justifyContent: 'center' }}
+                        >
+                            {searchLoadingMore
+                                ? '加载中...'
+                                : `加载更多（已显示 ${displayEmails.length}/${searchResults?.count || 0}）`}
+                        </button>
                     </div>
                 )}
 

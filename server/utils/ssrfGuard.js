@@ -12,12 +12,52 @@ function isIpv4InCidr(ip, base, maskBits) {
     return (ipInt & mask) === (baseInt & mask);
 }
 
+function getSafeAllowLoopback() {
+    return process.env.NODE_ENV !== 'production' && process.env.SSRF_ALLOW_LOOPBACK === 'true';
+}
+
+function normalizeIpv4MappedIpv6(ip) {
+    const normalized = String(ip || '').trim().toLowerCase();
+    const dottedMatch = normalized.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+    if (dottedMatch) {
+        return net.isIP(dottedMatch[1]) === 4 ? dottedMatch[1] : null;
+    }
+
+    const hexMatch = normalized.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (!hexMatch) return null;
+    const high = Number.parseInt(hexMatch[1], 16);
+    const low = Number.parseInt(hexMatch[2], 16);
+    if (!Number.isInteger(high) || !Number.isInteger(low)) return null;
+    return [
+        (high >> 8) & 0xff,
+        high & 0xff,
+        (low >> 8) & 0xff,
+        low & 0xff,
+    ].join('.');
+}
+
 function isForbiddenIp(ip, { allowLoopback }) {
     const ipVersion = net.isIP(ip);
+    const mappedIpv4 = normalizeIpv4MappedIpv6(ip);
+    if (mappedIpv4) {
+        return isForbiddenIp(mappedIpv4, { allowLoopback });
+    }
+
     if (ipVersion === 4) {
         if (ip === '0.0.0.0') return true;
         if (ip === '169.254.169.254') return true; // Cloud metadata (AWS/Azure/etc.)
+        if (isIpv4InCidr(ip, '10.0.0.0', 8)) return true; // RFC1918 private
+        if (isIpv4InCidr(ip, '172.16.0.0', 12)) return true; // RFC1918 private
+        if (isIpv4InCidr(ip, '192.168.0.0', 16)) return true; // RFC1918 private
+        if (isIpv4InCidr(ip, '100.64.0.0', 10)) return true; // Carrier-grade NAT
         if (isIpv4InCidr(ip, '169.254.0.0', 16)) return true; // Link-local
+        if (isIpv4InCidr(ip, '192.0.0.0', 24)) return true; // IETF protocol assignments
+        if (isIpv4InCidr(ip, '192.0.2.0', 24)) return true; // Documentation
+        if (isIpv4InCidr(ip, '198.18.0.0', 15)) return true; // Benchmarking
+        if (isIpv4InCidr(ip, '198.51.100.0', 24)) return true; // Documentation
+        if (isIpv4InCidr(ip, '203.0.113.0', 24)) return true; // Documentation
+        if (isIpv4InCidr(ip, '224.0.0.0', 4)) return true; // Multicast/reserved
+        if (isIpv4InCidr(ip, '240.0.0.0', 4)) return true; // Reserved
         if (!allowLoopback && isIpv4InCidr(ip, '127.0.0.0', 8)) return true; // Loopback
         return false;
     }
@@ -25,7 +65,10 @@ function isForbiddenIp(ip, { allowLoopback }) {
     if (ipVersion === 6) {
         const normalized = ip.toLowerCase();
         if (normalized === '::') return true;
+        if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // Unique local
         if (normalized.startsWith('fe80:')) return true; // IPv6 link-local
+        if (normalized.startsWith('ff')) return true; // Multicast
+        if (normalized.startsWith('2001:db8:')) return true; // Documentation
         if (!allowLoopback && normalized === '::1') return true;
         return false;
     }
@@ -91,4 +134,9 @@ async function assertSafeHttpUrl(url, options = {}) {
 module.exports = {
     assertSafeHost,
     assertSafeHttpUrl,
+    getSafeAllowLoopback,
+    _internal: {
+        isForbiddenIp,
+        normalizeIpv4MappedIpv6,
+    },
 };

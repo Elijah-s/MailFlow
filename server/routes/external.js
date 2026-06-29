@@ -1,30 +1,49 @@
 /**
  * 外部 API 路由
- * 为外部集成方提供邮件查询接口
+ * 为合作方提供邮件查询接口
  */
 
 const express = require('express');
+const router = express.Router();
 const crypto = require('crypto');
-const { Op, fn, col, where } = require('sequelize');
 const { Email, ExternalApiKey, ExternalApiLog, MailAccount } = require('../models');
 const { apiLimiter } = require('../middleware/rateLimit');
+const { Op, fn, col, where } = require('sequelize');
+const qualityReviewService = require('../services/qualityReviewService');
+const {
+    getLegacyAccountIdByExternalCode,
+    resolveBusinessLine,
+} = require('../utils/externalAccounts');
 
-const router = express.Router();
+async function resolveAccountForBusinessLine(businessLine, accountModel = MailAccount) {
+    const normalizedBusinessLine = resolveBusinessLine(businessLine);
+    if (!normalizedBusinessLine) return null;
 
-function parseAccountId(value) {
-    const accountId = Number.parseInt(String(value || ''), 10);
-    return Number.isFinite(accountId) && accountId > 0 ? accountId : null;
+    const legacyAccountId = getLegacyAccountIdByExternalCode(normalizedBusinessLine);
+    if (legacyAccountId) {
+        return accountModel.findByPk(legacyAccountId);
+    }
+
+    return accountModel.findOne({ where: { externalCode: normalizedBusinessLine } });
 }
 
+/**
+ * 计算 API Key 的 SHA-256 哈希
+ */
 function hashApiKey(key) {
     return crypto.createHash('sha256').update(key).digest('hex');
 }
 
+/**
+ * 数据库验证 API Key 中间件
+ * 支持环境变量回退（用于迁移过渡期）
+ */
 async function verifyApiKey(req, res, next) {
     const apiKey = req.headers['x-api-key'];
     const clientIp = req.ip || req.connection?.remoteAddress || 'unknown';
 
     if (!apiKey) {
+        // 记录失败日志
         await ExternalApiLog.create({
             apiKeyId: null,
             endpoint: req.path,
@@ -38,22 +57,28 @@ async function verifyApiKey(req, res, next) {
     }
 
     const keyHash = hashApiKey(apiKey);
+
+    // 从数据库查找 API Key
     const apiKeyRecord = await ExternalApiKey.findOne({
         where: { keyHash, isActive: true },
     });
 
     if (apiKeyRecord) {
+        // 数据库验证成功，附加到请求对象
         req.apiKeyRecord = apiKeyRecord;
         return next();
     }
 
+    // 回退：检查环境变量（用于迁移过渡期）
     const envApiKey = process.env.EXTERNAL_API_KEY;
     if (envApiKey && apiKey === envApiKey) {
-        req.apiKeyRecord = null;
-        console.warn('[External API] Using legacy env EXTERNAL_API_KEY fallback');
+        // 环境变量验证成功，但不记录到特定 Key
+        req.apiKeyRecord = null; // 标记为环境变量验证
+        console.warn('[External API] Using legacy env EXTERNAL_API_KEY (migrate to database)');
         return next();
     }
 
+    // 验证失败
     await ExternalApiLog.create({
         apiKeyId: null,
         endpoint: req.path,
@@ -69,39 +94,54 @@ async function verifyApiKey(req, res, next) {
 
 /**
  * GET /api/external/email-check
- * 查询某邮箱是否向指定邮箱账户发送过邮件
+ * 查询某邮箱是否向指定业务线发送过邮件
  *
  * Query Parameters:
  *   - email: 要查询的邮箱地址（必填）
- *   - accountId: 目标邮箱账户 ID（当 API Key 未绑定账户时必填）
+ *
+ * Headers:
+ *   - X-API-Key: API 密钥（必填）
+ *
+ * Response:
+ *   - found: boolean - 是否有邮件记录
+ *   - count: number - 邮件数量
+ *   - receivedDates: string[] - 各邮件的接收时间（ISO 格式，倒序）
  */
 router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
     const clientIp = req.ip || req.connection?.remoteAddress || 'unknown';
     const apiKeyRecord = req.apiKeyRecord;
-    const requestedAccountId = parseAccountId(req.query.accountId);
-    const targetAccountId = apiKeyRecord?.accountId || requestedAccountId;
+    let requestedBusinessLine = null;
+    let targetAccount = null;
+    let targetAccountId = null;
 
     try {
         const { email } = req.query;
+        requestedBusinessLine = resolveBusinessLine(req.query.businessLine);
 
+        // 参数验证
         if (!email || typeof email !== 'string') {
             return res.status(400).json({ error: 'Email parameter is required' });
         }
-        if (!targetAccountId) {
-            return res.status(400).json({ error: 'accountId parameter is required when the API key is not bound to a mail account' });
-        }
 
-        const account = await MailAccount.findByPk(targetAccountId, {
-            attributes: ['id', 'email'],
-        });
-        if (!account) {
-            return res.status(400).json({ error: 'Mail account not found' });
-        }
-
+        // 清理邮箱格式
         const cleanEmail = email.trim().toLowerCase();
+
+        // 简单的邮箱格式验证
         if (!cleanEmail.includes('@')) {
             return res.status(400).json({ error: 'Invalid email format' });
         }
+
+        if (!requestedBusinessLine) {
+            return res.status(400).json({ error: 'Invalid businessLine. Provide an account externalCode.' });
+        }
+
+        targetAccount = await resolveAccountForBusinessLine(requestedBusinessLine);
+
+        if (!targetAccount) {
+            return res.status(400).json({ error: 'Invalid businessLine. Provide an account externalCode.' });
+        }
+
+        targetAccountId = targetAccount.id;
 
         if (apiKeyRecord?.accountId && apiKeyRecord.accountId !== targetAccountId) {
             await ExternalApiLog.create({
@@ -111,32 +151,48 @@ router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
                 accountId: targetAccountId,
                 ipAddress: clientIp,
                 success: false,
-                errorMessage: `API Key is not allowed for accountId ${targetAccountId}`,
+                errorMessage: `API Key is not allowed for businessLine ${requestedBusinessLine}`,
             }).catch(err => console.error('[External API] Log error:', err));
 
-            return res.status(403).json({ error: 'API Key has no access to this mail account' });
+            return res.status(403).json({ error: 'API Key has no access to this businessLine' });
         }
 
+        // 查询指定业务线的来信
         const emails = await Email.findAll({
             where: {
                 accountId: targetAccountId,
                 direction: 'incoming',
                 [Op.and]: [
-                    where(fn('LOWER', col('from')), cleanEmail),
-                ],
+                    where(fn('LOWER', col('from')), cleanEmail)
+                ]
             },
-            attributes: ['receivedAt'],
-            order: [['receivedAt', 'DESC']],
+            attributes: [
+                'id', 'accountId', 'from', 'fromName', 'subject', 'preview', 'receivedAt',
+                'category', 'handlingStatus', 'status', 'isReplied', 'isForwarded', 'assignedTo',
+                'direction',
+            ],
+            order: [['receivedAt', 'DESC']]
         });
 
         const count = emails.length;
+        // 转换为北京时间（UTC+8）ISO 格式
         const receivedDates = emails.map(e => {
             const date = new Date(e.receivedAt);
-            const utc8Date = new Date(date.getTime() + 8 * 60 * 60 * 1000);
-            return utc8Date.toISOString().slice(0, 19);
+            // 北京时间 = UTC + 8 小时
+            const beijingOffset = 8 * 60; // 分钟
+            const localDate = new Date(date.getTime() + beijingOffset * 60 * 1000);
+            // 格式化为 ISO 8601 带时区偏移
+            const year = localDate.getUTCFullYear();
+            const month = String(localDate.getUTCMonth() + 1).padStart(2, '0');
+            const day = String(localDate.getUTCDate()).padStart(2, '0');
+            const hours = String(localDate.getUTCHours()).padStart(2, '0');
+            const minutes = String(localDate.getUTCMinutes()).padStart(2, '0');
+            const seconds = String(localDate.getUTCSeconds()).padStart(2, '0');
+            return `${year}-${month}-${day}T${hours}:${minutes}:${seconds}`;
         });
 
-        await ExternalApiLog.create({
+        // 记录查询日志
+        const externalApiLog = await ExternalApiLog.create({
             apiKeyId: apiKeyRecord?.id || null,
             endpoint: '/email-check',
             queryEmail: cleanEmail,
@@ -145,8 +201,18 @@ router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
             resultCount: count,
             ipAddress: clientIp,
             success: true,
-        }).catch(err => console.error('[External API] Log error:', err));
+        });
 
+        if (count > 0) {
+            await qualityReviewService.createFromExternalEmailCheck({
+                externalApiLog,
+                accountId: targetAccountId,
+                queryEmail: cleanEmail,
+                matchedEmails: emails,
+            });
+        }
+
+        // 更新 API Key 使用统计
         if (apiKeyRecord) {
             await apiKeyRecord.update({
                 lastUsedAt: new Date(),
@@ -154,18 +220,19 @@ router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
             }).catch(err => console.error('[External API] Update usage error:', err));
         }
 
-        console.log(`[External API] email-check: ${cleanEmail}, accountId=${targetAccountId}, found=${count > 0}, count=${count}`);
+        console.log(`[External API] email-check: ${cleanEmail}, found: ${count > 0}, count: ${count}`);
 
         res.json({
-            accountId: targetAccountId,
-            accountEmail: account.email,
+            businessLine: targetAccount.externalCode,
             found: count > 0,
             count,
-            receivedDates,
+            receivedDates
         });
+
     } catch (error) {
         console.error('[External API] email-check error:', error);
 
+        // 记录错误日志
         await ExternalApiLog.create({
             apiKeyId: apiKeyRecord?.id || null,
             endpoint: '/email-check',
@@ -182,5 +249,6 @@ router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
 
 module.exports = router;
 module.exports._internal = {
-    parseAccountId,
+    resolveBusinessLine,
+    resolveAccountForBusinessLine,
 };

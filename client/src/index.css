@@ -1,66 +1,60 @@
 :root {
-  /* --- Obsidian Theme Palette --- */
+  /* v2 Warm Linen / Indigo Theme */
 
   /* Backgrounds */
-  --bg-core: #000000;
-  /* Pure Black */
-  --bg-sidebar: #050505;
-  /* Almost Black */
-  --bg-panel: #0a0a0a;
-  /* Panel Black */
-  --bg-hover: #141414;
-  /* Hover Step */
-  --bg-active: #1a1a1a;
-  /* Active Step */
+  --bg-root: oklch(96.5% 0.006 68);
+  --bg-core: var(--bg-root);
+  --bg-sidebar: oklch(93% 0.009 68);
+  --bg-panel: oklch(98.5% 0.003 68);
+  --bg-hover: oklch(90.5% 0.011 68);
+  --bg-active: oklch(88.5% 0.013 68);
 
   /* Text Colors */
-  --text-primary: #f5f5f5;
-  /* Off White - Slightly brighter */
-  --text-secondary: #b0b0b0;
-  /* Silver Grey - Brightened from #888888 */
-  --text-muted: #a8a8a8;
-  /* Medium Grey - Brightened for better chart/label visibility */
+  --text-primary: oklch(20% 0.013 55);
+  --text-secondary: oklch(44% 0.011 55);
+  --text-muted: oklch(62% 0.008 55);
 
-  /* Accents (Matte Gold / Bronze) */
-  --accent-gold: #c5a059;
-  --accent-gold-dim: #8a703e;
-  --accent-gold-glow: rgba(197, 160, 89, 0.15);
+  /* Primary Accent */
+  --accent: oklch(52% 0.14 268);
+  --accent-deep: oklch(42% 0.13 268);
+  --accent-contrast: #fff;
+  --accent-light: oklch(52% 0.14 268 / 0.10);
+  --accent-muted: oklch(52% 0.14 268 / 0.14);
 
-  /* Data Visualization Accents (Theme-aware) */
-  --accent-blue-rgb: 79 172 254;
-  --accent-green-rgb: 67 233 123;
-  --accent-purple-rgb: 161 140 209;
-  --accent-orange-rgb: 243 156 18;
+  /* Legacy aliases kept while old components are being migrated */
+  --accent-gold: var(--accent);
+  --accent-gold-dim: oklch(62% 0.10 268);
+  --accent-gold-glow: var(--accent-light);
+
+  /* Data Visualization Accents */
+  --accent-blue-rgb: 37 99 235;
+  --accent-green-rgb: 15 118 110;
+  --accent-purple-rgb: 91 78 220;
+  --accent-orange-rgb: 180 83 9;
 
   /* Chart Tokens */
-  --chart-grid: rgba(255, 255, 255, 0.05);
-  --chart-cursor: rgba(255, 255, 255, 0.06);
-  --chart-tooltip-bg: rgba(23, 23, 23, 0.95);
-  --chart-tooltip-border: rgba(255, 255, 255, 0.10);
-  --chart-tooltip-shadow: 0 8px 32px rgba(0, 0, 0, 0.40);
+  --chart-grid: oklch(20% 0.013 55 / 0.07);
+  --chart-cursor: oklch(20% 0.013 55 / 0.04);
+  --chart-tooltip-bg: oklch(98.5% 0.003 68 / 0.98);
+  --chart-tooltip-border: oklch(20% 0.013 55 / 0.10);
+  --chart-tooltip-shadow: 0 8px 24px oklch(20% 0.013 55 / 0.12);
 
   /* Chip Tokens */
-  --chip-bg-alpha: 0.10;
-  --chip-border-alpha: 0.22;
+  --chip-bg-alpha: 0.12;
+  --chip-border-alpha: 0.28;
 
   /* Status Colors */
-  --status-success: #2e8b57;
-  /* Sea Green */
-  --status-warning: #c5a059;
-  /* Gold */
-  --status-error: #cd5c5c;
-  /* Indian Red */
-  --status-info: #4682b4;
-  /* Steel Blue */
+  --status-success: oklch(48% 0.12 155);
+  --status-warning: oklch(62% 0.13 75);
+  --status-error: oklch(54% 0.18 25);
+  --status-info: var(--accent);
 
   /* Borders & Dividers */
-  --border-subtle: #1f1f1f;
-  --border-strong: #333333;
+  --border-subtle: oklch(88% 0.009 68);
+  --border-strong: oklch(82% 0.013 68);
 
-  /* Typography - macOS Style (Cross-Platform) */
-  /* Inter -> SF Pro 替代品 (英文) */
-  /* Noto Sans SC -> PingFang 替代品 (中文) */
-  --font-sans: "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "PingFang SC", "Microsoft YaHei", sans-serif;
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
   --font-mono: "SF Mono", "Monaco", "Menlo", "Consolas", "Ubuntu Mono", "Courier New", monospace;
 
   /* Font Sizes - Optimized for 1080p */
@@ -73,6 +67,11 @@
   --font-2xl: 18px;
   --font-3xl: 20px;
 
+  /* Radius */
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+
   /* Spacing - Compact for 1080p */
   --space-xs: 4px;
   --space-sm: 8px;
@@ -82,68 +81,32 @@
   --space-2xl: 24px;
 }
 
-/* Light Theme Overrides */
-/* Light Theme Overrides - Premium White/Gold */
+/* Single v2 theme. Keep the light selector for component-level overrides. */
 [data-theme='light'] {
-  /* Backgrounds - Warm, Premium Feel */
-  --bg-core: #f8f9fa;
-  /* Soft Off-White */
-  --bg-sidebar: #ffffff;
-  /* Pure White */
-  --bg-panel: #ffffff;
-  /* Process White */
-  --bg-hover: #f1f3f5;
-  /* Subtle Grey Hover */
-  --bg-active: #e9ecef;
-  /* Darker Active */
-
-  /* Text Colors - High Contrast but Soft */
-  --text-primary: #2d3436;
-  /* Charcoal */
-  --text-secondary: #4a5568;
-  /* Slate Grey - Darkened for better contrast on white */
-  --text-muted: #8694a0;
-  /* Cool Grey - Darkened from #b2bec3 for readability */
-
-  /* Borders & Dividers */
-  --border-subtle: #edf2f7;
-  --border-strong: #dfe6e9;
-
-  /* Accents (Gold - Tuned for Light Mode) */
-  --accent-gold: #c5a059;
-  /* Keep consistent gold */
-  --accent-gold-dim: #e3d5b2;
-  /* Washy Gold */
-  --accent-gold-glow: rgba(197, 160, 89, 0.12);
-
-  /* Data Visualization Accents (More premium in light mode) */
-  --accent-blue-rgb: 47 111 237;
-  --accent-green-rgb: 26 127 86;
-  --accent-purple-rgb: 124 92 216;
-  --accent-orange-rgb: 196 125 18;
-
-  /* Chart Tokens */
-  --chart-grid: rgba(0, 0, 0, 0.07);
-  --chart-cursor: rgba(0, 0, 0, 0.04);
-  --chart-tooltip-bg: rgba(255, 255, 255, 0.98);
-  --chart-tooltip-border: rgba(0, 0, 0, 0.10);
-  --chart-tooltip-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
-
-  /* Chip Tokens */
-  --chip-bg-alpha: 0.12;
-  --chip-border-alpha: 0.28;
-
-  /* Status Colors (Tune for light mode contrast) */
-  --status-success: rgb(var(--accent-green-rgb));
-  --status-info: rgb(var(--accent-blue-rgb));
-  --status-error: #b54747;
-}
-
-/* Theme View Transition */
-::view-transition-old(root),
-::view-transition-new(root) {
-  animation: none;
-  mix-blend-mode: normal;
+  --bg-root: oklch(96.5% 0.006 68);
+  --bg-core: var(--bg-root);
+  --bg-sidebar: oklch(93% 0.009 68);
+  --bg-panel: oklch(98.5% 0.003 68);
+  --bg-hover: oklch(90.5% 0.011 68);
+  --bg-active: oklch(88.5% 0.013 68);
+  --text-primary: oklch(20% 0.013 55);
+  --text-secondary: oklch(44% 0.011 55);
+  --text-muted: oklch(62% 0.008 55);
+  --border-subtle: oklch(88% 0.009 68);
+  --border-strong: oklch(82% 0.013 68);
+  --accent: oklch(52% 0.14 268);
+  --accent-deep: oklch(42% 0.13 268);
+  --accent-contrast: #fff;
+  --accent-light: oklch(52% 0.14 268 / 0.10);
+  --accent-muted: oklch(52% 0.14 268 / 0.14);
+  --accent-gold: var(--accent);
+  --accent-gold-dim: oklch(62% 0.10 268);
+  --accent-gold-glow: var(--accent-light);
+  --chart-grid: oklch(20% 0.013 55 / 0.07);
+  --chart-cursor: oklch(20% 0.013 55 / 0.04);
+  --chart-tooltip-bg: oklch(98.5% 0.003 68 / 0.98);
+  --chart-tooltip-border: oklch(20% 0.013 55 / 0.10);
+  --chart-tooltip-shadow: 0 8px 24px oklch(20% 0.013 55 / 0.12);
 }
 
 /* Reset & Base */
@@ -341,7 +304,7 @@ input:focus {
 }
 
 .custom-dropdown-item.selected {
-  background: rgba(197, 160, 89, 0.1);
+  background: var(--accent-light);
   color: var(--accent-gold);
 }
 

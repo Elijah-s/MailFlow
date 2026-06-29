@@ -1,12 +1,14 @@
 // ============================================
 // Global Exception Handlers (must be first)
 // ============================================
-// Prevent process crashes from unhandled exceptions/rejections
-// This is a safety net - errors should still be caught at their source
+const EXIT_ON_FATAL_PROCESS_ERROR = process.env.NODE_ENV === 'production';
+
 process.on('uncaughtException', (err, origin) => {
     console.error(`[Process] ⚠️ Uncaught Exception (${origin}):`, err.message || err);
     console.error(err.stack);
-    // Do not exit - allow the process to continue
+    if (EXIT_ON_FATAL_PROCESS_ERROR) {
+        process.exit(1);
+    }
 });
 
 process.on('unhandledRejection', (reason, promise) => {
@@ -15,125 +17,58 @@ process.on('unhandledRejection', (reason, promise) => {
     if (reason instanceof Error && reason.stack) {
         console.error(reason.stack);
     }
-    // Do not exit - allow the process to continue
-});
-
-require('dotenv').config();
-const express = require('express');
-const http = require('http');
-const cors = require('cors');
-const cron = require('node-cron');
-const { initDatabase, sequelize, TranslationCache } = require('./models');
-const { Op } = require('sequelize');
-const apiRoutes = require('./routes/api');
-const aiRoutes = require('./routes/ai');
-const syncRoutes = require('./routes/sync');
-const uploadRoutes = require('./routes/upload');
-const authRoutes = require('./routes/auth');
-const usersRoutes = require('./routes/users');
-const ticketsRoutes = require('./routes/tickets');
-const analyticsRoutes = require('./routes/analytics');
-const externalRoutes = require('./routes/external');
-const tokenUsageRoutes = require('./routes/tokenUsage');
-const imapSyncService = require('./services/imapSync');
-const imapIdleService = require('./services/imapIdleService');
-const translationPreloader = require('./services/translationPreloader');
-const translationService = require('./services/translationService');
-const translationJobs = require('./services/translationJobs');
-const { attachUploadWebsocket } = require('./ws/uploadWs');
-
-const DISABLE_SCHEDULED_TASKS = process.env.DISABLE_SCHEDULED_TASKS === 'true';
-
-// Initialize translation service with ai module exports
-// This allows translationPreloader and other services to use translation functions directly
-translationService.initTranslationService(aiRoutes);
-if (DISABLE_SCHEDULED_TASKS) {
-    console.warn('[Server] DISABLE_SCHEDULED_TASKS=true, skipping background job workers and cron schedules');
-} else {
-    translationJobs.recoverStuckJobs().catch(err => console.error('[TranslationJob] Recover failed:', err?.message || err));
-    translationJobs.start();
-}
-
-const app = express();
-const PORT = process.env.PORT || 3001;
-
-// ============================================
-// CORS Configuration
-// ============================================
-const allowedOrigins = process.env.ALLOWED_ORIGINS
-    ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim())
-    : ['http://localhost:5173', 'http://localhost:3000'];
-
-app.use(cors({
-    origin: (origin, callback) => {
-        // Allow requests with no origin (like mobile apps or curl requests)
-        if (!origin || allowedOrigins.includes(origin)) {
-            callback(null, true);
-        } else if (process.env.NODE_ENV !== 'production') {
-            // In development, allow all origins but log a warning
-            console.warn(`[CORS] Allowing non-listed origin in dev mode: ${origin}`);
-            callback(null, true);
-        } else {
-            callback(new Error('CORS not allowed'));
-        }
-    },
-    credentials: true
-}));
-
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
-
-// Initialize Database
-initDatabase();
-
-// ============================================
-// Health Check Endpoint (Enhanced)
-// ============================================
-app.get('/api/health', async (req, res) => {
-    try {
-        await sequelize.authenticate();
-        res.json({
-            status: 'ok',
-            service: 'mailflow-backend',
-            database: 'connected',
-            uptime: Math.floor(process.uptime()),
-            timestamp: new Date().toISOString(),
-            environment: process.env.NODE_ENV || 'development'
-        });
-    } catch (error) {
-        res.status(503).json({
-            status: 'error',
-            service: 'mailflow-backend',
-            database: 'disconnected',
-            error: error.message,
-            timestamp: new Date().toISOString()
-        });
+    if (EXIT_ON_FATAL_PROCESS_ERROR) {
+        process.exit(1);
     }
 });
 
-// Routes
-app.use('/api/auth', authRoutes);
-app.use('/api/users', usersRoutes);
-app.use('/api', ticketsRoutes);
-app.use('/api', apiRoutes);
-app.use('/api', aiRoutes);
-app.use('/api', syncRoutes);
-app.use('/api', uploadRoutes);
-app.use('/api/analytics', analyticsRoutes);
-app.use('/api/token-usage', tokenUsageRoutes);
-app.use('/api', externalRoutes);
+require('dotenv').config();
+const http = require('http');
+const cron = require('node-cron');
+const { initDatabase, sequelize, TranslationCache } = require('./models');
+const { Op } = require('sequelize');
+const { createApp, createRuntimeState, serializeError } = require('./app');
+const imapSyncService = require('./services/imapSync');
+const imapIdleService = require('./services/imapIdleService');
+const translationPreloader = require('./services/translationPreloader');
+const threadSummaryPreloader = require('./services/threadSummaryPreloader');
+const translationJobs = require('./services/translationJobs');
+const { attachUploadWebsocket } = require('./ws/uploadWs');
+const {
+    normalizeProcessRole,
+    shouldRunHttpServer,
+    shouldRunBackgroundTasks,
+} = require('./services/processRole');
 
-// Error handling middleware (must be last)
-const errorHandler = require('./middleware/errorHandler');
-app.use(errorHandler);
+const DISABLE_SCHEDULED_TASKS = process.env.DISABLE_SCHEDULED_TASKS === 'true';
+const PORT = process.env.PORT || 3001;
+const PROCESS_ROLE = normalizeProcessRole();
+const runtimeState = createRuntimeState();
+const app = createApp({ runtimeState });
+let server = null;
 
-// ============================================
-// Cron Jobs
-// ============================================
+function startBackgroundTasks() {
+    if (!shouldRunBackgroundTasks(PROCESS_ROLE)) {
+        console.warn(`[Server] PROCESS_ROLE=${PROCESS_ROLE}, skipping background job workers and cron schedules`);
+        return {
+            enabled: false,
+            startedAt: null,
+            reason: `PROCESS_ROLE=${PROCESS_ROLE}`,
+        };
+    }
 
-// IMAP IDLE service for real-time email notifications
-// Falls back to polling every 30 minutes as a safety net
-if (!DISABLE_SCHEDULED_TASKS) {
+    if (DISABLE_SCHEDULED_TASKS) {
+        console.warn('[Server] DISABLE_SCHEDULED_TASKS=true, skipping background job workers and cron schedules');
+        return {
+            enabled: false,
+            startedAt: null,
+            reason: 'DISABLE_SCHEDULED_TASKS=true',
+        };
+    }
+
+    translationJobs.recoverStuckJobs().catch(err => console.error('[TranslationJob] Recover failed:', err?.message || err));
+    translationJobs.start();
+
     // Initialize IMAP IDLE service
     imapIdleService.setImapSyncService(imapSyncService);
     imapIdleService.start().catch(err => {
@@ -148,26 +83,36 @@ if (!DISABLE_SCHEDULED_TASKS) {
 
         // Task 1: IMAP Sync (fallback for any missed emails)
         try {
-            console.log('[Cron] [1/2] Running fallback IMAP sync...');
+            console.log('[Cron] [1/3] Running fallback IMAP sync...');
             await imapSyncService.syncAllAccounts();
-            console.log(`[Cron] [1/2] Fallback IMAP sync completed in ${Date.now() - startTime}ms`);
+            console.log(`[Cron] [1/3] Fallback IMAP sync completed in ${Date.now() - startTime}ms`);
         } catch (err) {
-            console.error('[Cron] [1/2] IMAP sync error:', err.message || err);
+            console.error('[Cron] [1/3] IMAP sync error:', err.message || err);
         }
 
         // Task 2: Translation Preloader (runs independently, even if sync failed)
         try {
-            console.log('[Cron] [2/2] Running translation preloader...');
+            console.log('[Cron] [2/3] Running translation preloader...');
             const translationStart = Date.now();
             await translationPreloader.processAllAccounts();
-            console.log(`[Cron] [2/2] Translation preloader completed in ${Date.now() - translationStart}ms`);
+            console.log(`[Cron] [2/3] Translation preloader completed in ${Date.now() - translationStart}ms`);
         } catch (err) {
-            console.error('[Cron] [2/2] Translation preloader error:', err.message || err);
+            console.error('[Cron] [2/3] Translation preloader error:', err.message || err);
+        }
+
+        // Task 3: Thread Summary Preloader (cache warmer; bounded by service config)
+        try {
+            console.log('[Cron] [3/3] Running thread summary preloader...');
+            const summaryStart = Date.now();
+            await threadSummaryPreloader.processAllAccounts();
+            console.log(`[Cron] [3/3] Thread summary preloader completed in ${Date.now() - summaryStart}ms`);
+        } catch (err) {
+            console.error('[Cron] [3/3] Thread summary preloader error:', err.message || err);
         }
 
         console.log(`[Cron] ========== All tasks completed in ${Date.now() - startTime}ms ==========`);
     });
-    console.log('[Cron] Fallback IMAP sync + translation preloader scheduled: every 30 minutes');
+    console.log('[Cron] Fallback IMAP sync + translation + thread summary preload scheduled: every 30 minutes');
 
     // Translation cache cleanup (daily at 3am)
     cron.schedule('0 3 * * *', async () => {
@@ -183,19 +128,52 @@ if (!DISABLE_SCHEDULED_TASKS) {
         }
     });
     console.log('[Cron] Translation cache cleanup scheduled: daily at 3am');
+
+    return {
+        enabled: true,
+        startedAt: new Date().toISOString(),
+        reason: null,
+    };
 }
 
 // ============================================
 // Start Server with Graceful Shutdown
 // ============================================
-const httpServer = http.createServer(app);
-attachUploadWebsocket(httpServer);
+async function bootstrapRuntime() {
+    await initDatabase();
+    runtimeState.backgroundTasks = startBackgroundTasks();
+    runtimeState.ready = true;
+    runtimeState.bootstrappedAt = new Date().toISOString();
+    runtimeState.lastBootstrapError = null;
+}
 
-const server = httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Server] Running on http://0.0.0.0:${PORT}`);
-    console.log(`[Server] Environment: ${process.env.NODE_ENV || 'development'}`);
-    console.log('[Server] IMAP sync service initialized');
-});
+async function startServer() {
+    try {
+        await bootstrapRuntime();
+    } catch (err) {
+        runtimeState.ready = false;
+        runtimeState.lastBootstrapError = serializeError(err);
+        console.error('[Server] Runtime bootstrap failed:', err.message || err);
+        process.exit(1);
+    }
+
+    if (!shouldRunHttpServer(PROCESS_ROLE)) {
+        console.log(`[Server] PROCESS_ROLE=${PROCESS_ROLE}, runtime ready without public HTTP listener`);
+        return;
+    }
+
+    const httpServer = http.createServer(app);
+    attachUploadWebsocket(httpServer);
+
+    server = httpServer.listen(PORT, '0.0.0.0', () => {
+        console.log(`[Server] Running on http://0.0.0.0:${PORT}`);
+        console.log(`[Server] Environment: ${process.env.NODE_ENV || 'development'}`);
+        console.log(`[Server] Process role: ${PROCESS_ROLE}`);
+        console.log('[Server] Runtime bootstrap completed');
+    });
+}
+
+startServer();
 
 // Graceful shutdown handling
 const gracefulShutdown = (signal) => {
@@ -213,9 +191,7 @@ const gracefulShutdown = (signal) => {
         console.error('[IMAP IDLE] Stop error:', err.message || err);
     }
 
-    server.close(() => {
-        console.log('[Server] HTTP server closed');
-
+    const closeDatabaseAndExit = () => {
         sequelize.close().then(() => {
             console.log('[Server] Database connection closed');
             process.exit(0);
@@ -223,6 +199,16 @@ const gracefulShutdown = (signal) => {
             console.error('[Server] Error closing database:', err);
             process.exit(1);
         });
+    };
+
+    if (!server) {
+        closeDatabaseAndExit();
+        return;
+    }
+
+    server.close(() => {
+        console.log('[Server] HTTP server closed');
+        closeDatabaseAndExit();
     });
 
     // Force close after 10 seconds
@@ -234,3 +220,4 @@ const gracefulShutdown = (signal) => {
 
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+// nodemon trigger 1766593343

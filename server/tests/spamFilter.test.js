@@ -11,15 +11,19 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const workloadScheduler = require('../services/workloadScheduler');
+const { AiProviderBusyError } = require('../services/aiProviderGateway');
 
 const {
     isSpamFolder,
+    analyzeEmailWithAI,
     HIGH_CONFIDENCE_THRESHOLD,
     _internal: {
         isUnsubscribeOrStopContactEmail,
         buildUnsubscribeHeuristicResult,
         isFailoverError,
         buildAnalysisPrompt,
+        shouldAutoCorrectUnsubscribeEmail,
     },
 } = require('../services/spamFilter');
 
@@ -69,6 +73,35 @@ test('isUnsubscribeOrStopContactEmail 不误判正常邮件', () => {
 test('isUnsubscribeOrStopContactEmail 对空输入返回 false', () => {
     assert.equal(isUnsubscribeOrStopContactEmail(null), false);
     assert.equal(isUnsubscribeOrStopContactEmail({}), false);
+});
+
+test('shouldAutoCorrectUnsubscribeEmail only auto-corrects spam-folder unsubscribe rows', () => {
+    assert.equal(shouldAutoCorrectUnsubscribeEmail({
+        folder: '垃圾邮件',
+        subject: 'Unsubscribe',
+        category: 'spam',
+        handlingStatus: 'on_hold',
+        status: 'resolved',
+        spamAnalysisResult: { isLegitimate: false },
+    }), true);
+
+    assert.equal(shouldAutoCorrectUnsubscribeEmail({
+        folder: 'INBOX',
+        subject: 'Unsubscribe',
+        category: 'spam',
+        handlingStatus: 'on_hold',
+        status: 'resolved',
+        spamAnalysisResult: { isLegitimate: false },
+    }), false);
+
+    assert.equal(shouldAutoCorrectUnsubscribeEmail({
+        folder: '垃圾邮件',
+        subject: 'Need help',
+        category: 'spam',
+        handlingStatus: 'on_hold',
+        status: 'resolved',
+        spamAnalysisResult: { isLegitimate: false },
+    }), false);
 });
 
 // =====================================================================
@@ -136,4 +169,35 @@ test('buildAnalysisPrompt 截断超长正文', () => {
 
 test('HIGH_CONFIDENCE_THRESHOLD 为 0.8', () => {
     assert.equal(HIGH_CONFIDENCE_THRESHOLD, 0.8);
+});
+
+test('analyzeEmailWithAI returns explicit deferred result when gateway is busy', async () => {
+    const originalResolveCandidates = workloadScheduler.resolveConfiguredFeatureCandidates;
+    const originalRunFeature = workloadScheduler.runFeature;
+
+    workloadScheduler.resolveConfiguredFeatureCandidates = () => ([
+        { provider: { id: 'p1', name: 'Provider 1', apiKey: 'k', isActive: true, models: ['m1'] }, model: 'm1' },
+    ]);
+    workloadScheduler.runFeature = async () => {
+        throw new AiProviderBusyError({
+            feature: 'spam_filter',
+            lane: 'background_automatic',
+            reason: 'busy',
+        });
+    };
+
+    try {
+        const result = await analyzeEmailWithAI({
+            subject: 'Refund request',
+            from: 'user@example.com',
+            body: 'Need help with my subscription',
+        });
+
+        assert.equal(result.deferred, true);
+        assert.equal(result.reasonCode, 'busy');
+        assert.equal(result.code, 'AI_PROVIDER_BUSY');
+    } finally {
+        workloadScheduler.resolveConfiguredFeatureCandidates = originalResolveCandidates;
+        workloadScheduler.runFeature = originalRunFeature;
+    }
 });

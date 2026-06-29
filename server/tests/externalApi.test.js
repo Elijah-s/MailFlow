@@ -1,23 +1,46 @@
-const test = require('node:test');
+const { after, test } = require('node:test');
 const assert = require('node:assert/strict');
+const { sequelize } = require('../models');
 
 const {
     _internal: {
-        parseAccountId,
+        resolveBusinessLine,
+        resolveAccountForBusinessLine,
     },
 } = require('../routes/external');
 
-test('parseAccountId returns null for empty input', () => {
-    assert.equal(parseAccountId(undefined), null);
+after(async () => {
+    await sequelize.close();
 });
 
-test('parseAccountId accepts positive integer values', () => {
-    assert.equal(parseAccountId('1'), 1);
-    assert.equal(parseAccountId(12), 12);
+test('resolveBusinessLine rejects empty input', () => {
+    assert.equal(resolveBusinessLine(undefined), null);
 });
 
-test('parseAccountId rejects invalid values', () => {
-    assert.equal(parseAccountId('unknown'), null);
-    assert.equal(parseAccountId('0'), null);
-    assert.equal(parseAccountId('-1'), null);
+test('resolveBusinessLine normalizes account codes', () => {
+    assert.equal(resolveBusinessLine('account-b'), 'ACCOUNT_B');
+    assert.equal(resolveBusinessLine('account-c'), 'ACCOUNT_C');
+});
+
+test('resolveBusinessLine normalizes dynamic values', () => {
+    assert.equal(resolveBusinessLine('new-line'), 'NEW_LINE');
+});
+
+test('resolveAccountForBusinessLine resolves dynamic accounts by externalCode', async () => {
+    const calls = [];
+    const accountModel = {
+        async findByPk(id) {
+            calls.push(['findByPk', id]);
+            return null;
+        },
+        async findOne(query) {
+            calls.push(['findOne', query.where.externalCode]);
+            return { id: 7, externalCode: query.where.externalCode };
+        },
+    };
+
+    const account = await resolveAccountForBusinessLine('new_line', accountModel);
+
+    assert.deepEqual(account, { id: 7, externalCode: 'NEW_LINE' });
+    assert.deepEqual(calls, [['findOne', 'NEW_LINE']]);
 });

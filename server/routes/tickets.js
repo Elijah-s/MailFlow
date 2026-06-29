@@ -1,12 +1,96 @@
 const express = require('express');
-const { EmailTicket, EmailCategory, Email, User, EmailTicketAssignment, sequelize } = require('../models');
+const { EmailTicket, EmailCategory, Email, User, EmailTicketAssignment, EmailProcessingEvent, sequelize } = require('../models');
 const { Op } = require('sequelize');
 const { authMiddleware } = require('../middleware/auth');
 const { requirePermission, PERMISSIONS } = require('../middleware/permissions');
 const { buildIncomingInScopeEmailWhere, buildIncomingInboxEmailWhere, IN_SCOPE_FOLDERS, OUT_OF_SCOPE_FOLDERS } = require('../utils/inScope');
+const { deriveIsRepliedFromHandlingStatus, isTerminalReplyProcessStatus } = require('../utils/replyProcessing');
+const { buildAgentProcessingStats } = require('../utils/agentProcessingStats');
+const { PROCESSING_EVENT_TYPES, HANDLING_EVENT_TYPES, recordProcessingEvents } = require('../utils/processingEvents');
 const conversationStats = require('../services/conversationStats');
 
 const router = express.Router();
+const HANDLING_EVENT_TYPE_VALUES = Array.from(HANDLING_EVENT_TYPES);
+
+function toNumericId(value) {
+    const id = Number(value);
+    return Number.isFinite(id) ? id : null;
+}
+
+function buildUserSummary(user) {
+    if (!user) return null;
+    return {
+        id: user.id,
+        displayName: user.displayName,
+    };
+}
+
+function compareDateAsc(left, right) {
+    const leftTime = left ? new Date(left).getTime() : Number.MAX_SAFE_INTEGER;
+    const rightTime = right ? new Date(right).getTime() : Number.MAX_SAFE_INTEGER;
+    return (Number.isNaN(leftTime) ? Number.MAX_SAFE_INTEGER : leftTime)
+        - (Number.isNaN(rightTime) ? Number.MAX_SAFE_INTEGER : rightTime);
+}
+
+function compareDateDesc(left, right) {
+    const leftTime = left ? new Date(left).getTime() : 0;
+    const rightTime = right ? new Date(right).getTime() : 0;
+    return (Number.isNaN(rightTime) ? 0 : rightTime)
+        - (Number.isNaN(leftTime) ? 0 : leftTime);
+}
+
+function applyTicketDisplayHandlers(tickets, outgoingReplies = [], handlingEvents = []) {
+    const firstReplyByEmailId = new Map();
+    for (const reply of [...outgoingReplies].sort((a, b) => {
+        const dateCompare = compareDateAsc(a.sentAt, b.sentAt) || compareDateAsc(a.createdAt, b.createdAt);
+        return dateCompare || ((Number(a.id) || 0) - (Number(b.id) || 0));
+    })) {
+        const replyTo = toNumericId(reply.replyTo);
+        if (!replyTo || firstReplyByEmailId.has(replyTo)) continue;
+        firstReplyByEmailId.set(replyTo, reply);
+    }
+
+    const latestEventByTicketId = new Map();
+    for (const event of [...handlingEvents].sort((a, b) => {
+        const dateCompare = compareDateDesc(a.eventAt, b.eventAt);
+        return dateCompare || ((Number(b.id) || 0) - (Number(a.id) || 0));
+    })) {
+        const ticketId = toNumericId(event.ticketId);
+        if (!ticketId || latestEventByTicketId.has(ticketId)) continue;
+        latestEventByTicketId.set(ticketId, event);
+    }
+
+    return tickets.map(ticket => {
+        const emailId = toNumericId(ticket.email?.id || ticket.emailId);
+        const ticketId = toNumericId(ticket.id);
+        const outgoingReply = emailId ? firstReplyByEmailId.get(emailId) : null;
+        const event = ticketId ? latestEventByTicketId.get(ticketId) : null;
+
+        const replier = buildUserSummary(outgoingReply?.sender);
+        const assignee = buildUserSummary(ticket.assignee);
+        const eventActor = buildUserSummary(event?.actor);
+
+        let handler = null;
+        let handlerSource = null;
+        if (replier) {
+            handler = replier;
+            handlerSource = 'reply';
+        } else if (assignee) {
+            handler = assignee;
+            handlerSource = 'assignment';
+        } else if (eventActor) {
+            handler = eventActor;
+            handlerSource = 'event';
+        }
+
+        return {
+            ...ticket,
+            replier,
+            handler,
+            handlerSource,
+        };
+    });
+}
 
 /**
  * GET /api/categories
@@ -59,7 +143,7 @@ router.post('/categories', authMiddleware, requirePermission(PERMISSIONS.SYSTEM_
  */
 router.get('/tickets', authMiddleware, async (req, res) => {
     try {
-        const { status, category, assignedTo, startDate, endDate, from, handlingStatus, accountId, hasNotes } = req.query;
+        const { status, category, assignedTo, startDate, endDate, from, content, handlingStatus, accountId, hasNotes } = req.query;
 
         // Parse pagination params with defaults
         const page = Math.max(1, Number(req.query.page) || 1);
@@ -89,6 +173,19 @@ router.get('/tickets', authMiddleware, async (req, res) => {
         if (from) {
             where['$email.from$'] = { [Op.like]: `%${from}%` };
         }
+        // Content filter - search in related email's body and preview fields
+        if (content && String(content).trim()) {
+            const contentTerm = `%${String(content).trim()}%`;
+            where[Op.and] = [
+                ...(where[Op.and] || []),
+                {
+                    [Op.or]: [
+                        { '$email.body$': { [Op.iLike]: contentTerm } },
+                        { '$email.preview$': { [Op.iLike]: contentTerm } }
+                    ]
+                }
+            ];
+        }
         // Handling status filter - search in related email's handlingStatus field
         if (handlingStatus) {
             where['$email.handlingStatus$'] = handlingStatus;
@@ -109,29 +206,41 @@ router.get('/tickets', authMiddleware, async (req, res) => {
 
         // Handle assignedTo filter: match BOTH assigned tickets AND replied tickets
         let repliedEmailIds = [];
+        let handledEventTicketIds = [];
         if (assignedTo) {
+            const assignedUserId = Number(assignedTo);
             // Find all emails that this user has replied to
             const repliedEmails = await Email.findAll({
                 attributes: ['replyTo'],
                 where: {
                     direction: 'outgoing',
-                    sentBy: Number(assignedTo),
+                    sentBy: assignedUserId,
                     replyTo: { [Op.not]: null }
                 },
                 raw: true
             });
             repliedEmailIds = repliedEmails.map(e => e.replyTo).filter(Boolean);
 
-            // Use OR: assignedTo = userId OR emailId in repliedEmailIds
+            const handledEvents = await EmailProcessingEvent.findAll({
+                attributes: ['ticketId'],
+                where: {
+                    actorUserId: assignedUserId,
+                    eventType: { [Op.in]: HANDLING_EVENT_TYPE_VALUES },
+                    ticketId: { [Op.not]: null }
+                },
+                raw: true
+            });
+            handledEventTicketIds = handledEvents.map(event => event.ticketId).filter(Boolean);
+
+            // Use OR: assignedTo = userId OR replied by user OR handled by user event.
+            const assignedToClauses = [{ assignedTo: assignedUserId }];
             if (repliedEmailIds.length > 0) {
-                where[Op.or] = [
-                    { assignedTo: Number(assignedTo) },
-                    { emailId: { [Op.in]: repliedEmailIds } }
-                ];
-            } else {
-                // No replied emails, just filter by assignedTo
-                where.assignedTo = Number(assignedTo);
+                assignedToClauses.push({ emailId: { [Op.in]: repliedEmailIds } });
             }
+            if (handledEventTicketIds.length > 0) {
+                assignedToClauses.push({ id: { [Op.in]: handledEventTicketIds } });
+            }
+            where[Op.or] = assignedToClauses;
         }
 
         // Query with pagination
@@ -152,33 +261,37 @@ router.get('/tickets', authMiddleware, async (req, res) => {
             offset
         });
 
-        // For each ticket, find the actual replier from outgoing emails
-        const ticketsWithReplier = await Promise.all(rows.map(async (ticket) => {
-            const ticketData = ticket.toJSON();
+        const ticketRows = rows.map(ticket => ticket.toJSON());
+        const pageEmailIds = [...new Set(ticketRows.map(ticket => ticket.email?.id).filter(Boolean))];
+        const pageTicketIds = [...new Set(ticketRows.map(ticket => ticket.id).filter(Boolean))];
 
-            // Find the first outgoing reply to this email
-            if (ticketData.email?.id) {
-                const outgoingReply = await Email.findOne({
-                    where: {
-                        replyTo: ticketData.email.id,
-                        direction: 'outgoing',
-                        sentBy: { [Op.not]: null }
-                    },
-                    include: [{ model: User, as: 'sender', attributes: ['id', 'displayName'] }],
-                    order: [['sentAt', 'ASC']]
-                });
+        const outgoingReplies = pageEmailIds.length === 0 ? [] : await Email.findAll({
+            attributes: ['id', 'replyTo', 'sentBy', 'sentAt', 'createdAt'],
+            where: {
+                replyTo: { [Op.in]: pageEmailIds },
+                direction: 'outgoing',
+                sentBy: { [Op.not]: null }
+            },
+            include: [{ model: User, as: 'sender', attributes: ['id', 'displayName'] }],
+            order: [['replyTo', 'ASC'], ['sentAt', 'ASC'], ['createdAt', 'ASC'], ['id', 'ASC']]
+        });
 
-                ticketData.replier = outgoingReply?.sender || null;
-            } else {
-                ticketData.replier = null;
-            }
+        const handlingEvents = pageTicketIds.length === 0 ? [] : await EmailProcessingEvent.findAll({
+            attributes: ['id', 'ticketId', 'actorUserId', 'eventType', 'eventAt'],
+            where: {
+                ticketId: { [Op.in]: pageTicketIds },
+                actorUserId: { [Op.not]: null },
+                eventType: { [Op.in]: HANDLING_EVENT_TYPE_VALUES }
+            },
+            include: [{ model: User, as: 'actor', attributes: ['id', 'displayName'] }],
+            order: [['ticketId', 'ASC'], ['eventAt', 'DESC'], ['id', 'DESC']]
+        });
 
-            return ticketData;
-        }));
+        const ticketsWithHandlers = applyTicketDisplayHandlers(ticketRows, outgoingReplies, handlingEvents);
 
         // Return structured response
         res.json({
-            tickets: ticketsWithReplier,
+            tickets: ticketsWithHandlers,
             total: count,
             page,
             limit,
@@ -239,7 +352,7 @@ router.get('/tickets/:id', authMiddleware, async (req, res) => {
  * POST /api/tickets
  * Create new ticket (auto-called by IMAP sync)
  */
-router.post('/tickets', authMiddleware, async (req, res) => {
+router.post('/tickets', authMiddleware, requirePermission(PERMISSIONS.EMAIL_WRITE), async (req, res) => {
     try {
         const { emailId, receivedAt } = req.body;
 
@@ -265,7 +378,7 @@ router.post('/tickets', authMiddleware, async (req, res) => {
  * PATCH /api/tickets/:id
  * Update ticket (category, priority, status, notes)
  */
-router.patch('/tickets/:id', authMiddleware, async (req, res) => {
+router.patch('/tickets/:id', authMiddleware, requirePermission(PERMISSIONS.EMAIL_WRITE), async (req, res) => {
     try {
         const ticket = await EmailTicket.findByPk(req.params.id);
 
@@ -275,6 +388,7 @@ router.patch('/tickets/:id', authMiddleware, async (req, res) => {
 
         const { category, handlingStatus, priority, status, notes, assignedTo } = req.body;
         const previousAssignedTo = ticket.assignedTo;
+        const previousStatus = ticket.status;
         const updates = {};
         const now = new Date();
 
@@ -305,7 +419,7 @@ router.patch('/tickets/:id', authMiddleware, async (req, res) => {
         // Assignment
         if (assignedTo !== undefined && assignedTo !== ticket.assignedTo) {
             updates.assignedTo = assignedTo;
-            if (!ticket.assignedAt) {
+            if (assignedTo !== null) {
                 updates.assignedAt = new Date();
             }
         }
@@ -344,8 +458,62 @@ router.patch('/tickets/:id', authMiddleware, async (req, res) => {
                     assignedByUserId: req.user?.id ?? null,
                     assignedAt: new Date(),
                 });
+                await recordProcessingEvents({
+                    emailId: ticket.emailId,
+                    ticketIds: [ticket.id],
+                    actorUserId: req.user?.id ?? null,
+                    eventType: previousAssignedTo ? PROCESSING_EVENT_TYPES.REASSIGNED : PROCESSING_EVENT_TYPES.ASSIGNED,
+                    eventAt: now,
+                    metadata: {
+                        assigneeId: assignedTo,
+                        previousAssigneeId: previousAssignedTo ?? null,
+                        source: 'ticket_patch',
+                    },
+                });
             } catch (err) {
                 console.error('[Tickets API] Failed to record assignment event:', err);
+            }
+        }
+
+        if (assignedTo !== undefined && assignedTo !== previousAssignedTo && assignedTo === null) {
+            try {
+                await recordProcessingEvents({
+                    emailId: ticket.emailId,
+                    ticketIds: [ticket.id],
+                    actorUserId: req.user?.id ?? null,
+                    eventType: PROCESSING_EVENT_TYPES.UNASSIGNED,
+                    eventAt: now,
+                    metadata: {
+                        previousAssigneeId: previousAssignedTo ?? null,
+                        source: 'ticket_patch',
+                    },
+                });
+            } catch (err) {
+                console.error('[Tickets API] Failed to record unassign event:', err);
+            }
+        }
+
+        if (
+            status !== undefined &&
+            status !== previousStatus &&
+            (status === 'open' || status === 'in_progress') &&
+            (previousStatus === 'closed' || previousStatus === 'resolved')
+        ) {
+            try {
+                await recordProcessingEvents({
+                    emailId: ticket.emailId,
+                    ticketIds: [ticket.id],
+                    actorUserId: req.user?.id ?? null,
+                    eventType: PROCESSING_EVENT_TYPES.REOPENED,
+                    eventAt: now,
+                    metadata: {
+                        previousStatus,
+                        nextStatus: status,
+                        source: 'ticket_patch',
+                    },
+                });
+            } catch (err) {
+                console.error('[Tickets API] Failed to record reopen event:', err);
             }
         }
 
@@ -358,16 +526,40 @@ router.patch('/tickets/:id', authMiddleware, async (req, res) => {
         }
 
         // Keep Email.handlingStatus consistent when edited from ticket center
+        let shouldRecordSpamHandling = false;
+
         if (handlingStatus !== undefined) {
             const emailUpdates = { handlingStatus };
 
             // If a terminal handling status is set, also mark the email as resolved/replied.
-            if (handlingStatus === 'on_hold' || handlingStatus === 'replied_closed' || handlingStatus === 'replied_followup') {
+            emailUpdates.isReplied = deriveIsRepliedFromHandlingStatus(handlingStatus);
+
+            if (isTerminalReplyProcessStatus(handlingStatus)) {
                 emailUpdates.status = 'resolved';
-                emailUpdates.isReplied = true;
             }
 
             await Email.update(emailUpdates, { where: { id: ticket.emailId } });
+
+            shouldRecordSpamHandling = handlingStatus === 'on_hold' || category === 'spam';
+        }
+
+        if ((category === 'spam' || shouldRecordSpamHandling) && !(previousStatus === 'closed' && handlingStatus !== 'on_hold')) {
+            try {
+                await recordProcessingEvents({
+                    emailId: ticket.emailId,
+                    ticketIds: [ticket.id],
+                    actorUserId: req.user?.id ?? null,
+                    eventType: PROCESSING_EVENT_TYPES.MARKED_SPAM,
+                    eventAt: now,
+                    metadata: {
+                        source: 'ticket_patch',
+                        handlingStatus: handlingStatus ?? null,
+                        category: category ?? null,
+                    },
+                });
+            } catch (err) {
+                console.error('[Tickets API] Failed to record spam handling event:', err);
+            }
         }
 
         // Reload with associations
@@ -841,160 +1033,64 @@ router.get('/statistics/agents/summary', authMiddleware, async (req, res) => {
             raw: true,
         });
 
-        const userMap = new Map(users.map(u => [u.id, u]));
-
-        // Assigned unique tickets per assignee (date by assignment event)
-        const assignedRows = await EmailTicketAssignment.findAll({
+        const assignableUsers = users.filter(u => u.department === 'agent');
+        const assignableUserIds = assignableUsers.map(u => u.id);
+        const baseTicketRows = await EmailTicket.findAll({
             attributes: [
-                [sequelize.col('assigneeId'), 'assigneeId'],
-                [sequelize.fn('COUNT', sequelize.fn('DISTINCT', sequelize.col('EmailTicketAssignment.ticketId'))), 'assignedTicketCount'],
+                'id',
+                'emailId',
+                'assignedTo',
+                'assignedAt',
+                [sequelize.col('email.status'), 'emailStatus'],
+                [sequelize.col('email.handlingStatus'), 'handlingStatus'],
+                [sequelize.col('email.isReplied'), 'isReplied'],
+                [sequelize.col('email.isForwarded'), 'isForwarded'],
             ],
-            where: {
-                assignedAt: { [Op.gte]: periodStart, [Op.lte]: periodEnd },
-                assigneeId: { [Op.in]: users.map(u => u.id) },
-            },
             include: [
                 {
-                    model: EmailTicket,
-                    as: 'ticket',
+                    model: Email,
+                    as: 'email',
                     required: true,
                     attributes: [],
-                    include: [
-                        {
-                            model: Email,
-                            as: 'email',
-                            required: true,
-                            attributes: [],
-                            where: buildIncomingInScopeEmailWhere(emailBaseWhere),
-                        },
-                    ],
+                    where: buildIncomingInScopeEmailWhere({
+                        ...emailBaseWhere,
+                        receivedAt: { [Op.gte]: periodStart, [Op.lte]: periodEnd },
+                    }),
                 },
             ],
-            group: [sequelize.col('assigneeId')],
             raw: true,
         });
 
-        const assignedCountByAssignee = new Map(
-            assignedRows.map(r => [Number(r.assigneeId), Number(r.assignedTicketCount) || 0])
-        );
-
-        // Handled unique tickets per assignee (within the assigned ticket set in range)
-        const handledStatuses = ['replied_closed', 'replied_followup', 'pending_verification', 'on_hold'];
-        const handledRows = await EmailTicketAssignment.findAll({
-            attributes: [
-                [sequelize.col('assigneeId'), 'assigneeId'],
-                [sequelize.fn('COUNT', sequelize.fn('DISTINCT', sequelize.col('EmailTicketAssignment.ticketId'))), 'handledTicketCount'],
-            ],
+        const ticketIds = baseTicketRows.map(row => Number(row.id)).filter(Number.isFinite);
+        const processingEvents = ticketIds.length === 0 ? [] : await EmailProcessingEvent.findAll({
+            attributes: ['id', 'emailId', 'ticketId', 'actorUserId', 'eventType', 'eventAt', 'metadata'],
             where: {
-                assignedAt: { [Op.gte]: periodStart, [Op.lte]: periodEnd },
-                assigneeId: { [Op.in]: users.map(u => u.id) },
+                ticketId: { [Op.in]: ticketIds },
+                eventAt: { [Op.lte]: periodEnd },
             },
-            include: [
-                {
-                    model: EmailTicket,
-                    as: 'ticket',
-                    required: true,
-                    attributes: [],
-                    include: [
-                        {
-                            model: Email,
-                            as: 'email',
-                            required: true,
-                            attributes: [],
-                            where: {
-                                ...buildIncomingInScopeEmailWhere(emailBaseWhere),
-                                handlingStatus: { [Op.in]: handledStatuses },
-                            },
-                        },
-                    ],
-                },
-            ],
-            group: [sequelize.col('assigneeId')],
+            order: [['eventAt', 'ASC'], ['id', 'ASC']],
             raw: true,
         });
 
-        const handledCountByAssignee = new Map(
-            handledRows.map(r => [Number(r.assigneeId), Number(r.handledTicketCount) || 0])
-        );
-
-        // Additionally count sent emails per user (for users who reply directly without assignment)
-        const sentEmailRows = await Email.findAll({
-            attributes: [
-                'sentBy',
-                [sequelize.fn('COUNT', sequelize.col('id')), 'sentCount']
-            ],
-            where: {
-                ...emailBaseWhere,  // Apply accountId filter
-                direction: 'outgoing',
-                sentBy: { [Op.in]: users.map(u => u.id) },
-                receivedAt: { [Op.gte]: periodStart, [Op.lte]: periodEnd },
-            },
-            group: ['sentBy'],
-            raw: true,
+        const processingStats = buildAgentProcessingStats({
+            ticketRows: baseTicketRows,
+            eventRows: processingEvents,
+            periodStart,
+            periodEnd,
+            assignableUserIds,
         });
 
-        const sentCountByUser = new Map(
-            sentEmailRows.map(r => [Number(r.sentBy), Number(r.sentCount) || 0])
-        );
-
-        const agents = users.map(u => {
-            const assignedCount = assignedCountByAssignee.get(u.id) || 0;
-            const handledFromAssignment = handledCountByAssignee.get(u.id) || 0;
-            const sentEmailCount = sentCountByUser.get(u.id) || 0;
-
-            // Use the max of handled tickets and sent emails as "handled" count
-            // This ensures users who reply directly (without assignment) are counted
-            const handledCount = Math.max(handledFromAssignment, sentEmailCount);
-
-            // For admin users, unify assigned and handled counts
-            // Admins typically handle emails directly without needing to be assigned first
-            // superadmin 和 admin 都视为管理员
-            const isAdmin = u.role === 'superadmin' || u.role === 'admin';
-            const effectiveAssignedCount = isAdmin ? handledCount : assignedCount;
-
-            return {
-                id: u.id,
-                username: u.username,
-                displayName: u.displayName,
-                role: u.role,
-                department: u.department, // Add department field
-                assignedTicketCount: effectiveAssignedCount,
-                handledTicketCount: handledCount,
-                sentEmailCount: sentEmailCount,  // Additional field for transparency
-            };
-        });
-
-        // === Daily Trend (Assigned vs Handled) ===
-        // 1. Daily Assigned (Team Total) - grouped by assignedAt date
-        const dailyAssigned = await EmailTicketAssignment.findAll({
-            attributes: [
-                [sequelize.fn('DATE', sequelize.col('assignedAt')), 'date'],
-                [sequelize.fn('COUNT', sequelize.fn('DISTINCT', sequelize.col('ticketId'))), 'count']
-            ],
-            where: {
-                assignedAt: { [Op.gte]: periodStart, [Op.lte]: periodEnd },
-                assigneeId: { [Op.in]: users.map(u => u.id) }
-            },
-            group: [sequelize.fn('DATE', sequelize.col('assignedAt'))],
-            order: [[sequelize.fn('DATE', sequelize.col('assignedAt')), 'ASC']],
-            raw: true
-        });
-
-        // 2. Daily Handled (Team Total) - grouped by receivedAt date (Outgoing Emails sent)
-        // Count all outgoing emails as "handled" work
-        const dailyHandled = await Email.findAll({
-            attributes: [
-                [sequelize.fn('DATE', sequelize.col('receivedAt')), 'date'],
-                [sequelize.fn('COUNT', sequelize.col('id')), 'count']
-            ],
-            where: {
-                receivedAt: { [Op.gte]: periodStart, [Op.lte]: periodEnd },
-                direction: 'outgoing'
-            },
-            group: [sequelize.fn('DATE', sequelize.col('receivedAt'))],
-            order: [[sequelize.fn('DATE', sequelize.col('receivedAt')), 'ASC']],
-            raw: true
-        });
+        const agents = users.map(u => ({
+            id: u.id,
+            username: u.username,
+            displayName: u.displayName,
+            role: u.role,
+            department: u.department,
+            assignedTicketCount: u.department === 'agent'
+                ? (processingStats.assignedTicketCountByUserId[u.id] || 0)
+                : 0,
+            handledTicketCount: processingStats.handledTicketCountByUserId[u.id] || 0,
+        }));
 
         const trendMap = new Map();
         const getOrCreate = (date) => {
@@ -1003,12 +1099,12 @@ router.get('/statistics/agents/summary', authMiddleware, async (req, res) => {
             return trendMap.get(d);
         };
 
-        dailyAssigned.forEach(item => {
-            getOrCreate(item.date).assigned = parseInt(item.count, 10) || 0;
+        processingStats.dailyAssigned.forEach(item => {
+            getOrCreate(item.date).assigned = parseInt(item.assigned, 10) || 0;
         });
 
-        dailyHandled.forEach(item => {
-            getOrCreate(item.date).handled = parseInt(item.count, 10) || 0;
+        processingStats.dailyHandled.forEach(item => {
+            getOrCreate(item.date).handled = parseInt(item.handled, 10) || 0;
         });
 
         const dailyTrend = Array.from(trendMap.values()).sort((a, b) => new Date(a.date) - new Date(b.date));
@@ -1040,7 +1136,7 @@ router.get('/statistics/agents/:userId/detail', authMiddleware, async (req, res)
             return res.status(400).json({ error: 'userId 无效' });
         }
 
-        const { startDate, endDate, period, page, limit, handlingStatus, category } = req.query;
+        const { startDate, endDate, period, page, limit, handlingStatus, category, accountId } = req.query;
 
         const periodEnd = endDate ? new Date(endDate) : new Date();
         if (endDate) periodEnd.setHours(23, 59, 59, 999);
@@ -1053,88 +1149,75 @@ router.get('/statistics/agents/:userId/detail', authMiddleware, async (req, res)
         const pageNum = Math.max(1, Number(page) || 1);
         const limitNum = Math.min(100, Math.max(1, Number(limit) || 15));
         const offset = (pageNum - 1) * limitNum;
+        const emailBaseWhere = accountId ? { accountId: Number(accountId) } : {};
 
         const excludedUsernames = (process.env.EXCLUDED_HANDLER_USERNAMES || '').split(',').filter(Boolean);
-        const agent = await User.findByPk(userId, { attributes: ['id', 'username', 'displayName', 'role'], raw: true });
+        const agent = await User.findByPk(userId, { attributes: ['id', 'username', 'displayName', 'role', 'department'], raw: true });
         if (!agent || excludedUsernames.includes(agent.username)) {
             return res.status(404).json({ error: '客服不存在' });
         }
 
-        // Base: distinct ticketIds assigned to this agent within range (date by assignment event)
-        const baseAssignedTicketRows = await EmailTicketAssignment.findAll({
+        const assignableUserIds = agent.department === 'agent' ? [userId] : [];
+
+        const baseTicketRows = await EmailTicket.findAll({
             attributes: [
-                [sequelize.col('ticketId'), 'ticketId'],
-                [sequelize.fn('MAX', sequelize.col('EmailTicketAssignment.assignedAt')), 'latestAssignedAt'],
+                'id',
+                'emailId',
+                'assignedTo',
+                'assignedAt',
+                [sequelize.col('email.status'), 'emailStatus'],
+                [sequelize.col('email.handlingStatus'), 'handlingStatus'],
+                [sequelize.col('email.isReplied'), 'isReplied'],
+                [sequelize.col('email.isForwarded'), 'isForwarded'],
             ],
-            where: {
-                assigneeId: userId,
-                assignedAt: { [Op.gte]: periodStart, [Op.lte]: periodEnd },
-            },
             include: [
                 {
-                    model: EmailTicket,
-                    as: 'ticket',
-                    required: true,
-                    attributes: [],
-                    include: [
-                        {
-                            model: Email,
-                            as: 'email',
-                            required: true,
-                            attributes: [],
-                            where: buildIncomingInScopeEmailWhere(),
-                        },
-                    ],
-                },
-            ],
-            group: [sequelize.col('ticketId')],
-            order: [[sequelize.fn('MAX', sequelize.col('EmailTicketAssignment.assignedAt')), 'DESC']],
-            raw: true,
-        });
-
-        const assignedTicketIds = baseAssignedTicketRows.map(r => Number(r.ticketId));
-
-        // Additionally: find tickets where this user directly replied (for users without assignment)
-        // Query outgoing emails sent by this user
-        const repliedEmails = await Email.findAll({
-            attributes: ['replyTo'],
-            where: {
-                direction: 'outgoing',
-                sentBy: userId,
-                replyTo: { [Op.not]: null },
-                receivedAt: { [Op.gte]: periodStart, [Op.lte]: periodEnd },
-            },
-            raw: true,
-        });
-
-        const repliedToEmailIds = repliedEmails.map(e => e.replyTo).filter(Boolean);
-
-        // Find tickets for those replied-to emails
-        let repliedTicketIds = [];
-        if (repliedToEmailIds.length > 0) {
-            const repliedTickets = await EmailTicket.findAll({
-                attributes: ['id'],
-                where: { emailId: { [Op.in]: repliedToEmailIds } },
-                include: [{
                     model: Email,
                     as: 'email',
                     required: true,
                     attributes: [],
-                    where: buildIncomingInScopeEmailWhere(),
-                }],
-                raw: true,
-            });
-            repliedTicketIds = repliedTickets.map(t => Number(t.id));
-        }
+                    where: buildIncomingInScopeEmailWhere({
+                        ...emailBaseWhere,
+                        receivedAt: { [Op.gte]: periodStart, [Op.lte]: periodEnd },
+                    }),
+                },
+            ],
+            raw: true,
+        });
 
-        // Merge assigned tickets and replied tickets (deduplicated)
-        const baseTicketIds = [...new Set([...assignedTicketIds, ...repliedTicketIds])];
+        const ticketIds = baseTicketRows.map(row => Number(row.id)).filter(Number.isFinite);
+        const processingEvents = ticketIds.length === 0 ? [] : await EmailProcessingEvent.findAll({
+            attributes: ['id', 'emailId', 'ticketId', 'actorUserId', 'eventType', 'eventAt', 'metadata'],
+            where: {
+                ticketId: { [Op.in]: ticketIds },
+                eventAt: { [Op.lte]: periodEnd },
+            },
+            order: [['eventAt', 'ASC'], ['id', 'ASC']],
+            raw: true,
+        });
 
-        // Filters only affect the list/pagination (distributions keep base date range scope)
-        let filteredTicketIds = baseTicketIds;
+        const processingStats = buildAgentProcessingStats({
+            ticketRows: baseTicketRows,
+            eventRows: processingEvents,
+            periodStart,
+            periodEnd,
+            assignableUserIds,
+        });
+
+        const handledTicketIds = processingStats.handledTicketIdsByUserId[userId] || [];
+        const assignedTicketIds = processingStats.assignedTicketIdsByUserId[userId] || [];
+        const latestAssignedAtByTicketId = processingStats.latestAssignedAtByTicketId;
+        const handledAtByTicketId = new Map(
+            Array.from(processingStats.handledEventByTicketId.entries())
+                .filter(([, event]) => Number(event.actorUserId) === userId)
+                .map(([ticketId, event]) => [Number(ticketId), event.eventAt])
+        );
+
+        // Filters only affect the handled list/pagination (summary keeps base date range scope)
+        let filteredTicketIds = handledTicketIds;
         if (handlingStatus || category) {
             const filtered = await EmailTicket.findAll({
-                where: { id: { [Op.in]: baseTicketIds } },
+                where: { id: { [Op.in]: handledTicketIds } },
                 attributes: ['id'],
                 include: [
                     {
@@ -1143,7 +1226,7 @@ router.get('/statistics/agents/:userId/detail', authMiddleware, async (req, res)
                         required: true,
                         attributes: [],
                         where: {
-                            ...buildIncomingInScopeEmailWhere(),
+                            ...buildIncomingInScopeEmailWhere(emailBaseWhere),
                             ...(handlingStatus ? { handlingStatus } : {}),
                             ...(category ? { category } : {}),
                         },
@@ -1152,8 +1235,21 @@ router.get('/statistics/agents/:userId/detail', authMiddleware, async (req, res)
                 raw: true,
             });
             const allowed = new Set(filtered.map(r => Number(r.id)));
-            filteredTicketIds = baseTicketIds.filter(id => allowed.has(id));
+            filteredTicketIds = handledTicketIds.filter(id => allowed.has(id));
         }
+
+        filteredTicketIds = [...filteredTicketIds].sort((leftTicketId, rightTicketId) => {
+            const leftHandledAt = handledAtByTicketId.get(leftTicketId);
+            const rightHandledAt = handledAtByTicketId.get(rightTicketId);
+            const leftTime = leftHandledAt ? new Date(leftHandledAt).getTime() : 0;
+            const rightTime = rightHandledAt ? new Date(rightHandledAt).getTime() : 0;
+
+            if (leftTime !== rightTime) {
+                return rightTime - leftTime;
+            }
+
+            return rightTicketId - leftTicketId;
+        });
 
         const pagedTicketIds = filteredTicketIds.slice(offset, offset + limitNum);
 
@@ -1164,7 +1260,7 @@ router.get('/statistics/agents/:userId/detail', authMiddleware, async (req, res)
                     model: Email,
                     as: 'email',
                     required: true,
-                    where: buildIncomingInScopeEmailWhere(),
+                    where: buildIncomingInScopeEmailWhere(emailBaseWhere),
                     attributes: ['id', 'subject', 'from', 'receivedAt', 'folder', 'category', 'handlingStatus', 'isReplied', 'notes'],
                 },
             ],
@@ -1176,53 +1272,49 @@ router.get('/statistics/agents/:userId/detail', authMiddleware, async (req, res)
             .map(ticketId => {
                 const ticket = ticketById.get(ticketId);
                 if (!ticket) return null;
-                // For assigned tickets, use assignment time; for replied tickets, use email receivedAt
-                const latestAssignedAt = baseAssignedTicketRows.find(r => Number(r.ticketId) === ticketId)?.latestAssignedAt
-                    || ticket.email?.receivedAt;
                 return {
                     ticketId: ticket.id,
                     emailId: ticket.emailId,
-                    latestAssignedAt,
+                    latestAssignedAt: latestAssignedAtByTicketId.get(ticketId) || null,
+                    handledAt: handledAtByTicketId.get(ticketId) || null,
                     email: ticket.email,
                 };
             })
             .filter(Boolean);
 
-        // Distributions for all distinct tickets in range
-        const handledStatuses = ['replied_closed', 'replied_followup', 'pending_verification', 'on_hold'];
-
-        const categoryStats = baseTicketIds.length === 0 ? [] : await EmailTicket.findAll({
+        // Distributions for all handled distinct tickets in range
+        const categoryStats = handledTicketIds.length === 0 ? [] : await EmailTicket.findAll({
             attributes: [
                 [sequelize.col('email.category'), 'category'],
                 [sequelize.fn('COUNT', sequelize.fn('DISTINCT', sequelize.col('EmailTicket.id'))), 'count'],
             ],
-            where: { id: { [Op.in]: baseTicketIds } },
+            where: { id: { [Op.in]: handledTicketIds } },
             include: [
                 {
                     model: Email,
                     as: 'email',
                     required: true,
                     attributes: [],
-                    where: buildIncomingInScopeEmailWhere(),
+                    where: buildIncomingInScopeEmailWhere(emailBaseWhere),
                 },
             ],
             group: [sequelize.col('email.category')],
             raw: true,
         });
 
-        const statusStats = baseTicketIds.length === 0 ? [] : await EmailTicket.findAll({
+        const statusStats = handledTicketIds.length === 0 ? [] : await EmailTicket.findAll({
             attributes: [
                 [sequelize.col('email.handlingStatus'), 'handlingStatus'],
                 [sequelize.fn('COUNT', sequelize.fn('DISTINCT', sequelize.col('EmailTicket.id'))), 'count'],
             ],
-            where: { id: { [Op.in]: baseTicketIds } },
+            where: { id: { [Op.in]: handledTicketIds } },
             include: [
                 {
                     model: Email,
                     as: 'email',
                     required: true,
                     attributes: [],
-                    where: buildIncomingInScopeEmailWhere(),
+                    where: buildIncomingInScopeEmailWhere(emailBaseWhere),
                 },
             ],
             group: [sequelize.col('email.handlingStatus')],
@@ -1268,23 +1360,8 @@ router.get('/statistics/agents/:userId/detail', authMiddleware, async (req, res)
             }
         });
 
-        const assignedTicketCount = baseTicketIds.length;
-
-        // handled unique ticket count based on email.handlingStatus
-        const handledTicketCount = baseTicketIds.length === 0 ? 0 : await EmailTicket.count({
-            where: { id: { [Op.in]: baseTicketIds } },
-            include: [{
-                model: Email,
-                as: 'email',
-                required: true,
-                where: {
-                    ...buildIncomingInScopeEmailWhere(),
-                    handlingStatus: { [Op.in]: handledStatuses },
-                },
-                attributes: [],
-            }],
-            distinct: true,
-        });
+        const assignedTicketCount = assignedTicketIds.length;
+        const handledTicketCount = handledTicketIds.length;
 
         res.json({
             agent,
@@ -1311,3 +1388,7 @@ router.get('/statistics/agents/:userId/detail', authMiddleware, async (req, res)
 });
 
 module.exports = router;
+module.exports._internal = {
+    buildAgentProcessingStats,
+    applyTicketDisplayHandlers,
+};

@@ -285,14 +285,28 @@ export default function ForwardEditor({ email, onClose, onSent }: ForwardEditorP
                     <div className="confirm-dialog-overlay">
                         <div className="confirm-dialog">
                             <div className="confirm-dialog-header">
-                                <span>✉️ 确认转发</span>
+                                <span className="confirm-dialog-icon">
+                                    <Send size={18} />
+                                </span>
+                                <div className="confirm-dialog-title-block">
+                                    <span className="confirm-dialog-title">确认转发</span>
+                                    <span className="confirm-dialog-subtitle">转发前请确认收件人和原邮件信息</span>
+                                </div>
                             </div>
                             <div className="confirm-dialog-body">
-                                <p>确定要转发这封邮件吗？</p>
                                 <div className="confirm-dialog-info">
-                                    <div><strong>转发至:</strong> {toEmail}</div>
-                                    <div><strong>原主题:</strong> {email.subject}</div>
-                                    <div><strong>原发件人:</strong> {email.from}</div>
+                                    <div className="confirm-dialog-row">
+                                        <strong>转发至</strong>
+                                        <span>{toEmail}</span>
+                                    </div>
+                                    <div className="confirm-dialog-row">
+                                        <strong>原主题</strong>
+                                        <span>{email.subject}</span>
+                                    </div>
+                                    <div className="confirm-dialog-row">
+                                        <strong>原发件人</strong>
+                                        <span>{email.from}</span>
+                                    </div>
                                 </div>
                             </div>
                             <div className="confirm-dialog-actions">

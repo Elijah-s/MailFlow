@@ -6,15 +6,23 @@
  */
 
 const fs = require('fs');
-const path = require('path');
-const { Email, MailAccount, EmailTicket, sequelize } = require('../models');
+const { Email, MailAccount, EmailTicket } = require('../models');
 const { Op } = require('sequelize');
 const { logTokenUsage, estimateTokens } = require('./tokenUsageService');
+const workloadScheduler = require('./workloadScheduler');
+const { hideTicketsForSpam, restoreTicketsFromSpam } = require('../utils/spamTicketVisibility');
+const { PROCESSING_EVENT_TYPES, recordProcessingEventsForEmail } = require('../utils/processingEvents');
+const {
+    buildRestoreFromSpamPatch,
+    shouldApplyRestoredCategoryToTickets,
+} = require('../utils/spamRestoreState');
 // 复用 ai.js 中已验证的 endpoint 构建逻辑，避免各服务商 baseUrl 格式差异导致 404
-const { resolveBaseUrl, buildChatCompletionsEndpoint } = require('../routes/ai');
+const { resolveBaseUrl, buildChatCompletionsEndpoint, fetchWithTimeout } = require('../routes/ai');
+// 复用单一事实源的 ai-config 路径，避免文件迁移后再次漂移（详见 runtimeConfigRepository）
+const { CONFIG_FILES } = require('./runtimeConfigRepository');
 
-// AI 配置文件路径（与 ai.js 保持一致）
-const CONFIG_FILE = path.join(__dirname, '../ai-config.json');
+// AI 配置文件路径（统一走 runtimeConfigRepository.CONFIG_FILES.ai）
+const CONFIG_FILE = CONFIG_FILES.ai;
 
 // 垃圾邮件文件夹关键词
 const SPAM_FOLDER_KEYWORDS = ['垃圾', 'spam', 'junk'];
@@ -129,83 +137,12 @@ function isFailoverError(err) {
 }
 
 /**
- * 获取用于垃圾邮件分析的 AI 服务商
- * 返回格式: { primary: { provider, model }, fallback: { provider, model } }
- */
-function getAnalysisProvider() {
-    const config = loadConfig();
-
-    let primary = null;
-    let fallback = null;
-
-    // 优先使用 spamFilter 配置
-    const spamFilterConfig = config.featureAssignment?.spamFilter;
-    if (spamFilterConfig?.providerId) {
-        const provider = config.providers.find(p => p.id === spamFilterConfig.providerId && p.isActive !== false);
-        if (provider) {
-            primary = { provider, model: spamFilterConfig.model || provider.models?.[0] };
-        } else {
-            // 如果指定的 provider 被禁用，记录警告
-            const disabledProvider = config.providers.find(p => p.id === spamFilterConfig.providerId);
-            if (disabledProvider && disabledProvider.isActive === false) {
-                console.warn(`[Spam Filter] Configured provider "${disabledProvider.name}" is disabled, looking for alternatives...`);
-            }
-        }
-
-        // 只有在显式配置了 spamFilter 时才检查 fallback
-        if (spamFilterConfig.fallbackProviderId) {
-            const fallbackProvider = config.providers.find(p => p.id === spamFilterConfig.fallbackProviderId && p.isActive !== false);
-            if (fallbackProvider) {
-                fallback = {
-                    provider: fallbackProvider,
-                    model: spamFilterConfig.fallbackModel || fallbackProvider.models?.[0]
-                };
-            }
-        }
-    }
-
-    // 如果没有找到显式配置的 primary，尝试 fallback 逻辑 (analysis -> translation -> active)
-    // 注意：这种自动 fallback 得到的只有 primary，没有 secondary fallback
-    if (!primary) {
-        // 其次使用 analysis 配置
-        const analysisConfig = config.featureAssignment?.analysis;
-        if (analysisConfig?.providerId && analysisConfig?.enabled !== false) {
-            const provider = config.providers.find(p => p.id === analysisConfig.providerId && p.isActive !== false);
-            if (provider) {
-                primary = { provider, model: analysisConfig.model || provider.models?.[0] };
-            }
-        }
-    }
-
-    if (!primary) {
-        // 再次使用 translation 配置
-        const translationConfig = config.featureAssignment?.translation;
-        if (translationConfig?.providerId) {
-            const provider = config.providers.find(p => p.id === translationConfig.providerId && p.isActive !== false);
-            if (provider) {
-                primary = { provider, model: translationConfig.model || provider.models?.[0] };
-            }
-        }
-    }
-
-    if (!primary) {
-        // 最后使用第一个启用且有 apiKey 的服务商
-        const activeProvider = config.providers.find(p => p.apiKey && p.isActive !== false);
-        if (activeProvider) {
-            primary = { provider: activeProvider, model: activeProvider.models?.[0] };
-        }
-    }
-
-    return { primary, fallback };
-}
-
-/**
  * 构建 AI 分析提示词
  */
 function buildAnalysisPrompt(email) {
     const bodyPreview = (email.body || email.preview || '').substring(0, 500);
 
-    return `你是一个邮件分类助手，负责判断邮件是否为合法用户咨询。
+    return `你是一个邮件分类助手，专门为AI音乐生成平台（类似Suno的服务）判断邮件是否为合法用户咨询。
 
 请分析以下邮件：
 - 发件人：${email.from}
@@ -250,15 +187,14 @@ async function tryAnalyzeWithProvider(email, provider, model) {
         requestBody.max_tokens = 200;
     }
 
-    const response = await fetch(endpoint, {
+    const response = await fetchWithTimeout(endpoint, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${provider.apiKey}`
         },
         body: JSON.stringify(requestBody),
-        signal: AbortSignal.timeout(30000) // 30秒超时
-    });
+    }, 30000);
 
     if (!response.ok) {
         const errorText = await response.text();
@@ -319,37 +255,36 @@ async function analyzeEmailWithAI(email) {
         return buildUnsubscribeHeuristicResult();
     }
 
-    const providers = getAnalysisProvider();
-    if (!providers.primary) {
+    const aiConfig = loadConfig();
+    const candidates = workloadScheduler.resolveConfiguredFeatureCandidates(aiConfig, 'spamFilter', {
+        fallbackFeatureKeys: ['analysis', 'translation'],
+    });
+    if (!candidates.length) {
         console.log('[Spam Filter] No AI provider configured, skipping analysis');
-        return null;
+        return { deferred: true, reasonCode: 'not_configured' };
     }
 
-    const { primary, fallback } = providers;
-
     try {
-        // 1. Try Primary
-        return await tryAnalyzeWithProvider(email, primary.provider, primary.model);
-    } catch (primaryErr) {
-        // 2. Check Failover
-        const canFailover = fallback && fallback.provider && isFailoverError(primaryErr);
-
-        if (!canFailover) {
-            console.error(`[Spam Filter] Primary provider failed: ${primaryErr.message}`);
-            return null; // Don't throw, just return null so we skip this email but continue processing calls
+        return await workloadScheduler.runFeature('spam_filter', {
+            candidates,
+            run: async ({ provider, model }) => tryAnalyzeWithProvider(email, provider, model),
+        });
+    } catch (err) {
+        if (workloadScheduler.isBusyError(err)) {
+            return {
+                deferred: true,
+                reasonCode: err.reason || 'busy',
+                code: err.code,
+                providerId: err.providerId || null,
+                model: err.model || null,
+            };
         }
-
-        console.warn(`[Spam Filter] Primary provider failed (${primaryErr.message}), switching to fallback: ${fallback.provider.name}`);
-
-        // 3. Try Fallback
-        try {
-            const result = await tryAnalyzeWithProvider(email, fallback.provider, fallback.model);
-            result.usedFallback = true;
-            return result;
-        } catch (fallbackErr) {
-            console.error(`[Spam Filter] Fallback provider also failed: ${fallbackErr.message}`);
-            return null;
-        }
+        console.error(`[Spam Filter] Provider execution failed: ${err.message}`);
+        return {
+            deferred: true,
+            reasonCode: 'provider_failure',
+            error: err.message,
+        };
     }
 }
 
@@ -373,6 +308,71 @@ function getInboxFolder(account) {
         f.toLowerCase() === '收件箱'
     );
     return inboxFolder || 'INBOX';
+}
+
+function buildNonSpamFolderWhere() {
+    return {
+        [Op.and]: [
+            { [Op.notILike]: '%spam%' },
+            { [Op.notILike]: '%junk%' },
+            { [Op.notILike]: '%垃圾%' },
+        ],
+    };
+}
+
+async function markEmailAsSpamAndHideTickets(email, { note, now = new Date() } = {}) {
+    await email.update({
+        category: 'spam',
+        handlingStatus: 'on_hold',
+        isReplied: true,
+        status: 'resolved',
+    });
+
+    const result = await hideTicketsForSpam({
+        emailId: email.id,
+        now,
+        note,
+    });
+
+    await recordProcessingEventsForEmail({
+        emailId: email.id,
+        actorUserId: null,
+        eventType: PROCESSING_EVENT_TYPES.MARKED_SPAM,
+        eventAt: now,
+        metadata: {
+            source: 'spam_filter',
+            note: note || null,
+        },
+    });
+
+    return result;
+}
+
+async function restoreLegitimateEmailToInbox(email, inboxFolder, { note, now = new Date() } = {}) {
+    const patch = buildRestoreFromSpamPatch(email, { inboxFolder });
+
+    await email.update(patch);
+
+    const result = await restoreTicketsFromSpam({
+        emailId: email.id,
+        receivedAt: email.receivedAt || now,
+        now,
+        note,
+    });
+
+    await recordProcessingEventsForEmail({
+        emailId: email.id,
+        actorUserId: null,
+        eventType: PROCESSING_EVENT_TYPES.RESTORED_FROM_SPAM,
+        eventAt: now,
+        metadata: {
+            source: 'spam_filter',
+            inboxFolder,
+            note: note || null,
+        },
+    });
+
+    return result;
 }
 
 /**
@@ -402,13 +402,14 @@ async function processAccountSpam(account) {
         // Even if there are no pending spam emails, we still want to correct deterministic
         // unsubscribe/stop-contact emails that were previously misclassified.
         const corrected = await autoCorrectPreviouslyMisclassifiedUnsubscribeEmails(account);
-        return { analyzed: 0, moved: corrected.moved };
+        return { analyzed: 0, moved: corrected.moved, deferred: 0 };
     }
 
     console.log(`[Spam Filter] Found ${spamEmails.length} unanalyzed spam emails`);
 
     let analyzedCount = 0;
     let movedCount = 0;
+    let deferredCount = 0;
 
     // 本地模式：只更新数据库，不操作源邮箱 IMAP 服务器
     const inboxFolder = getInboxFolder(account);
@@ -419,21 +420,15 @@ async function processAccountSpam(account) {
             if (email.messageId) {
                 const duplicateInInbox = await Email.findOne({
                     where: {
+                        id: { [Op.ne]: email.id },
                         accountId: account.id,
                         messageId: email.messageId,
-                        folder: {
-                            [Op.and]: [
-                                { [Op.notILike]: '%spam%' },
-                                { [Op.notILike]: '%junk%' },
-                                { [Op.notILike]: '%垃圾%' }
-                            ]
-                        }
+                        folder: buildNonSpamFolderWhere(),
                     }
                 });
 
                 if (duplicateInInbox) {
                     console.log(`[Spam Filter] ⏭️ Skipping duplicate (already in ${duplicateInInbox.folder}): ${email.subject?.substring(0, 40)}...`);
-                    // 标记为已分析，避免重复处理，但标记为垃圾邮件（因为收件箱已有）
                     await email.update({
                         spamAnalyzed: true,
                         spamAnalysisResult: {
@@ -445,6 +440,9 @@ async function processAccountSpam(account) {
                             provider: 'system'
                         }
                     });
+                    await markEmailAsSpamAndHideTickets(email, {
+                        note: `[系统自动隐藏] 垃圾邮件 - dedup-check 命中收件箱邮件 ID ${duplicateInInbox.id}`,
+                    });
                     analyzedCount++;
                     continue;
                 }
@@ -454,8 +452,9 @@ async function processAccountSpam(account) {
 
             const analysisResult = await analyzeEmailWithAI(email);
 
-            if (!analysisResult) {
-                // 分析失败，跳过
+            if (analysisResult?.deferred) {
+                deferredCount++;
+                console.log(`[Spam Filter] Deferred email ${email.id}: ${analysisResult.reasonCode || 'unknown'}`);
                 continue;
             }
 
@@ -472,9 +471,9 @@ async function processAccountSpam(account) {
             // 高置信度的合法邮件：仅更新本地数据库 folder 字段（不操作源邮箱）
             if (analysisResult.isLegitimate && analysisResult.confidence >= HIGH_CONFIDENCE_THRESHOLD) {
                 console.log(`[Spam Filter] Marking as inbox (local only): ${email.subject?.substring(0, 50)}...`);
-
-                // 仅更新本地数据库，不调用 IMAP 移动
-                await email.update({ folder: inboxFolder });
+                await restoreLegitimateEmailToInbox(email, inboxFolder, {
+                    note: `[系统恢复] 垃圾箱邮件 AI 判定为非垃圾，恢复到收件箱（置信度 ${Math.round(analysisResult.confidence * 100)}%）`,
+                });
                 movedCount++;
                 console.log(`[Spam Filter] ✅ Local folder updated to ${inboxFolder}`);
             }
@@ -482,25 +481,9 @@ async function processAccountSpam(account) {
             // 高置信度的垃圾邮件：自动结案（分类=spam，状态=挂起）
             if (!analysisResult.isLegitimate && analysisResult.confidence >= HIGH_CONFIDENCE_THRESHOLD) {
                 console.log(`[Spam Filter] Auto-closing spam: ${email.subject?.substring(0, 50)}...`);
-                await email.update({
-                    category: 'spam',
-                    handlingStatus: 'on_hold',
-                    isReplied: true,
-                    status: 'resolved'
+                await markEmailAsSpamAndHideTickets(email, {
+                    note: `[系统自动隐藏] 垃圾邮件 - AI判定置信度${Math.round(analysisResult.confidence * 100)}%`,
                 });
-
-                // 同步更新关联的 EmailTicket
-                const now = new Date();
-                const systemNote = `[系统自动结案] 垃圾邮件 - AI判定置信度${Math.round(analysisResult.confidence * 100)}%`;
-                await EmailTicket.update(
-                    {
-                        category: 'spam',
-                        status: 'closed',
-                        closedAt: now,
-                        notes: sequelize.literal(`COALESCE(notes || E'\\n---\\n', '') || '${systemNote.replace(/'/g, "''")}'`)
-                    },
-                    { where: { emailId: email.id } }
-                );
 
                 console.log(`[Spam Filter] ✅ Spam email auto-closed`);
             }
@@ -516,8 +499,8 @@ async function processAccountSpam(account) {
     const corrected = await autoCorrectPreviouslyMisclassifiedUnsubscribeEmails(account);
     movedCount += corrected.moved;
 
-    console.log(`[Spam Filter] ✅ Completed ${account.email}: ${analyzedCount} analyzed, ${movedCount} moved (local only)`);
-    return { analyzed: analyzedCount, moved: movedCount };
+    console.log(`[Spam Filter] ✅ Completed ${account.email}: ${analyzedCount} analyzed, ${movedCount} moved (local only), ${deferredCount} deferred`);
+    return { analyzed: analyzedCount, moved: movedCount, deferred: deferredCount };
 }
 
 async function autoCorrectPreviouslyMisclassifiedUnsubscribeEmails(account) {
@@ -548,25 +531,38 @@ async function autoCorrectPreviouslyMisclassifiedUnsubscribeEmails(account) {
             console.log(`[Spam Filter] ♻️ Auto-correcting unsubscribe email: ${email.subject?.substring(0, 50)}...`);
 
             const patch = {
-                folder: inboxFolder,
                 spamAnalyzed: true,
                 spamAnalysisResult: buildUnsubscribeHeuristicResult(),
+                ...buildRestoreFromSpamPatch(email, {
+                    inboxFolder,
+                    restoredCategory: 'unsubscribe',
+                }),
             };
-
-            // If it was auto-closed as spam, revert to a normal pending item for manual handling.
-            if (email.category === 'spam') {
-                patch.category = 'unsubscribe';
-                patch.handlingStatus = null;
-                patch.isReplied = false;
-                patch.status = 'pending';
-            }
 
             await email.update(patch);
 
-            await EmailTicket.update(
-                { category: 'unsubscribe' },
-                { where: { emailId: email.id } }
-            );
+            const restoreResult = await restoreTicketsFromSpam({
+                emailId: email.id,
+                receivedAt: email.receivedAt,
+                note: '[系统恢复] 垃圾邮件中的退订/停止联系请求被识别为合法诉求，恢复工单可见状态',
+            });
+
+            await recordProcessingEventsForEmail({
+                emailId: email.id,
+                actorUserId: null,
+                eventType: PROCESSING_EVENT_TYPES.RESTORED_FROM_SPAM,
+                eventAt: new Date(),
+                metadata: {
+                    source: 'unsubscribe_auto_correct',
+                },
+            });
+
+            if (shouldApplyRestoredCategoryToTickets(email, restoreResult)) {
+                await EmailTicket.update(
+                    { category: 'unsubscribe' },
+                    { where: { id: restoreResult.ticketIds } }
+                );
+            }
 
             moved++;
             console.log(`[Spam Filter] ✅ Corrected: moved to ${inboxFolder}`);
@@ -594,17 +590,21 @@ async function processAllAccounts() {
 
         let totalAnalyzed = 0;
         let totalMoved = 0;
+        let totalDeferred = 0;
 
         for (const account of accounts) {
             const result = await processAccountSpam(account);
             totalAnalyzed += result.analyzed;
             totalMoved += result.moved;
+            totalDeferred += result.deferred || 0;
         }
 
-        console.log(`[Spam Filter] ✅ All accounts processed: ${totalAnalyzed} analyzed, ${totalMoved} moved`);
+        console.log(`[Spam Filter] ✅ All accounts processed: ${totalAnalyzed} analyzed, ${totalMoved} moved, ${totalDeferred} deferred`);
+        return { analyzed: totalAnalyzed, moved: totalMoved, deferred: totalDeferred };
 
     } catch (error) {
         console.error('[Spam Filter] Error:', error.message);
+        return { analyzed: 0, moved: 0, deferred: 0, error: error.message };
     }
 }
 
@@ -643,7 +643,7 @@ async function processAllAccountsWithProgress(progressCallback) {
 
         if (accounts.length === 0) {
             console.log('[Spam Filter] No active accounts found');
-            return { analyzed: 0, moved: 0, total: 0 };
+            return { analyzed: 0, moved: 0, deferred: 0, total: 0 };
         }
 
         // 计算待分析总数
@@ -651,11 +651,12 @@ async function processAllAccountsWithProgress(progressCallback) {
 
         if (totalPending === 0) {
             console.log('[Spam Filter] No unanalyzed spam emails');
-            return { analyzed: 0, moved: 0, total: 0 };
+            return { analyzed: 0, moved: 0, deferred: 0, total: 0 };
         }
 
         let totalAnalyzed = 0;
         let totalMoved = 0;
+        let totalDeferred = 0;
         let currentProgress = 0;
 
         for (const account of accounts) {
@@ -671,14 +672,15 @@ async function processAllAccountsWithProgress(progressCallback) {
             });
             totalAnalyzed += result.analyzed;
             totalMoved += result.moved;
+            totalDeferred += result.deferred || 0;
         }
 
-        console.log(`[Spam Filter] ✅ All accounts processed: ${totalAnalyzed} analyzed, ${totalMoved} moved`);
-        return { analyzed: totalAnalyzed, moved: totalMoved, total: totalPending };
+        console.log(`[Spam Filter] ✅ All accounts processed: ${totalAnalyzed} analyzed, ${totalMoved} moved, ${totalDeferred} deferred`);
+        return { analyzed: totalAnalyzed, moved: totalMoved, deferred: totalDeferred, total: totalPending };
 
     } catch (error) {
         console.error('[Spam Filter] Error:', error.message);
-        return { analyzed: 0, moved: 0, total: 0, error: error.message };
+        return { analyzed: 0, moved: 0, deferred: 0, total: 0, error: error.message };
     }
 }
 
@@ -704,13 +706,15 @@ async function processAccountSpamWithProgress(account, onEmailProcessed) {
 
     if (spamEmails.length === 0) {
         console.log(`[Spam Filter] No unanalyzed spam emails for ${account.email}`);
-        return { analyzed: 0, moved: 0 };
+        const corrected = await autoCorrectPreviouslyMisclassifiedUnsubscribeEmails(account);
+        return { analyzed: 0, moved: corrected.moved, deferred: 0 };
     }
 
     console.log(`[Spam Filter] Found ${spamEmails.length} unanalyzed spam emails`);
 
     let analyzedCount = 0;
     let movedCount = 0;
+    let deferredCount = 0;
     const inboxFolder = getInboxFolder(account);
 
     for (const email of spamEmails) {
@@ -719,15 +723,10 @@ async function processAccountSpamWithProgress(account, onEmailProcessed) {
             if (email.messageId) {
                 const duplicateInInbox = await Email.findOne({
                     where: {
+                        id: { [Op.ne]: email.id },
                         accountId: account.id,
                         messageId: email.messageId,
-                        folder: {
-                            [Op.and]: [
-                                { [Op.notILike]: '%spam%' },
-                                { [Op.notILike]: '%junk%' },
-                                { [Op.notILike]: '%垃圾%' }
-                            ]
-                        }
+                        folder: buildNonSpamFolderWhere(),
                     }
                 });
 
@@ -743,6 +742,9 @@ async function processAccountSpamWithProgress(account, onEmailProcessed) {
                             model: 'dedup-check',
                             provider: 'system'
                         }
+                    });
+                    await markEmailAsSpamAndHideTickets(email, {
+                        note: `[系统自动隐藏] 垃圾邮件 - dedup-check 命中收件箱邮件 ID ${duplicateInInbox.id}`,
                     });
                     analyzedCount++;
                     if (onEmailProcessed) {
@@ -762,7 +764,18 @@ async function processAccountSpamWithProgress(account, onEmailProcessed) {
 
             const analysisResult = await analyzeEmailWithAI(email);
 
-            if (!analysisResult) {
+            if (analysisResult?.deferred) {
+                deferredCount++;
+                console.log(`[Spam Filter] Deferred email ${email.id}: ${analysisResult.reasonCode || 'unknown'}`);
+                if (onEmailProcessed) {
+                    onEmailProcessed({
+                        id: email.id,
+                        subject: email.subject,
+                        sender: email.from,
+                        deferred: true,
+                        reason: analysisResult.reasonCode || analysisResult.error || 'deferred',
+                    });
+                }
                 continue;
             }
 
@@ -774,10 +787,11 @@ async function processAccountSpamWithProgress(account, onEmailProcessed) {
             });
 
             let wasMoved = false;
-            let wasClosed = false;
             if (analysisResult.isLegitimate && analysisResult.confidence >= HIGH_CONFIDENCE_THRESHOLD) {
                 console.log(`[Spam Filter] Marking as inbox: ${email.subject?.substring(0, 50)}...`);
-                await email.update({ folder: inboxFolder });
+                await restoreLegitimateEmailToInbox(email, inboxFolder, {
+                    note: `[系统恢复] 垃圾箱邮件 AI 判定为非垃圾，恢复到收件箱（置信度 ${Math.round(analysisResult.confidence * 100)}%）`,
+                });
                 movedCount++;
                 wasMoved = true;
                 console.log(`[Spam Filter] ✅ Local folder updated to ${inboxFolder}`);
@@ -786,27 +800,10 @@ async function processAccountSpamWithProgress(account, onEmailProcessed) {
             // 高置信度的垃圾邮件：自动结案
             if (!analysisResult.isLegitimate && analysisResult.confidence >= HIGH_CONFIDENCE_THRESHOLD) {
                 console.log(`[Spam Filter] Auto-closing spam: ${email.subject?.substring(0, 50)}...`);
-                await email.update({
-                    category: 'spam',
-                    handlingStatus: 'on_hold',
-                    isReplied: true,
-                    status: 'resolved'
+                await markEmailAsSpamAndHideTickets(email, {
+                    note: `[系统自动隐藏] 垃圾邮件 - AI判定置信度${Math.round(analysisResult.confidence * 100)}%`,
                 });
 
-                // 同步更新关联的 EmailTicket
-                const now = new Date();
-                const systemNote = `[系统自动结案] 垃圾邮件 - AI判定置信度${Math.round(analysisResult.confidence * 100)}%`;
-                await EmailTicket.update(
-                    {
-                        category: 'spam',
-                        status: 'closed',
-                        closedAt: now,
-                        notes: sequelize.literal(`COALESCE(notes || E'\\n---\\n', '') || '${systemNote.replace(/'/g, "''")}'`)
-                    },
-                    { where: { emailId: email.id } }
-                );
-
-                wasClosed = true;
                 console.log(`[Spam Filter] ✅ Spam email auto-closed`);
             }
 
@@ -832,8 +829,11 @@ async function processAccountSpamWithProgress(account, onEmailProcessed) {
         }
     }
 
-    console.log(`[Spam Filter] ✅ Completed ${account.email}: ${analyzedCount} analyzed, ${movedCount} moved`);
-    return { analyzed: analyzedCount, moved: movedCount };
+    const corrected = await autoCorrectPreviouslyMisclassifiedUnsubscribeEmails(account);
+    movedCount += corrected.moved;
+
+    console.log(`[Spam Filter] ✅ Completed ${account.email}: ${analyzedCount} analyzed, ${movedCount} moved, ${deferredCount} deferred`);
+    return { analyzed: analyzedCount, moved: movedCount, deferred: deferredCount };
 }
 
 /**
@@ -881,11 +881,8 @@ async function closeExistingAnalyzedSpam() {
 
             // 只处理高置信度的垃圾邮件
             if (result.confidence && result.confidence >= HIGH_CONFIDENCE_THRESHOLD) {
-                await email.update({
-                    category: 'spam',
-                    handlingStatus: 'on_hold',
-                    isReplied: true,
-                    status: 'resolved'
+                await markEmailAsSpamAndHideTickets(email, {
+                    note: '[历史回补隐藏] 垃圾箱邮件已分析为垃圾邮件，回补隐藏关联工单',
                 });
                 closedCount++;
                 console.log(`[Spam Filter] ✅ Closed: ${email.subject?.substring(0, 50)}...`);
@@ -910,5 +907,14 @@ module.exports = {
     getPendingSpamCount,
     closeExistingAnalyzedSpam,
     HIGH_CONFIDENCE_THRESHOLD,
-    _internal: { isUnsubscribeOrStopContactEmail, buildUnsubscribeHeuristicResult, isFailoverError, buildAnalysisPrompt },
+    _internal: {
+        isUnsubscribeOrStopContactEmail,
+        buildUnsubscribeHeuristicResult,
+        isFailoverError,
+        buildAnalysisPrompt,
+        tryAnalyzeWithProvider,
+        restoreLegitimateEmailToInbox,
+        autoCorrectPreviouslyMisclassifiedUnsubscribeEmails,
+        shouldAutoCorrectUnsubscribeEmail,
+    },
 };

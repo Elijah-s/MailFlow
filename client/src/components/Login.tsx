@@ -23,7 +23,6 @@ export default function Login({ onLoginSuccess }: LoginProps) {
     e.preventDefault();
     setError('');
     setLoading(true);
-
     try {
       const result = await api.login(username, password);
       onLoginSuccess(result.user);

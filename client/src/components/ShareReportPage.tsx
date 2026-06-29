@@ -124,7 +124,7 @@ export default function ShareReportPage() {
                     if (res.status === 401) {
                         setError('登录已过期，请重新登录后再打开此链接');
                     } else if (res.status === 403) {
-                        setError('当前账号没有权限查看此报告');
+                        setError('当前账号无权查看此报告');
                     } else if (res.status === 404) {
                         setError('报告不存在或链接已失效');
                     } else {
@@ -362,7 +362,6 @@ export default function ShareReportPage() {
             {/* Footer */}
             <footer className="share-footer">
                 <span>生成时间: {new Date(report.createdAt).toLocaleString('zh-CN')}</span>
-                {report.model && <span>模型: {report.model}</span>}
             </footer>
         </div>
     );

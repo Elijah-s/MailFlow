@@ -2,6 +2,7 @@ const { QueryTypes } = require('sequelize');
 const { sequelize, EmailCategory } = require('../models');
 
 const DEFAULT_SESSION_GAP_HOURS = 24;
+const DEFAULT_CUTOVER_DATE = '2025-12-18';
 
 function parseIntSafe(value) {
     const n = Number.parseInt(String(value ?? ''), 10);
@@ -46,7 +47,7 @@ function resolvePeriodRange(query) {
         periodStart = new Date(todayStart.getTime() - periodDays * 24 * 60 * 60 * 1000);
     }
 
-    const cutoverDate = parseCutoverDate(process.env.WORKLOAD_STATS_CUTOVER_DATE);
+    const cutoverDate = parseCutoverDate(process.env.WORKLOAD_STATS_CUTOVER_DATE || DEFAULT_CUTOVER_DATE);
     const includeLegacyBool = String(includeLegacy || '').toLowerCase() === 'true';
 
     // Default behavior: clamp to cutover date to avoid imported legacy emails polluting post-launch stats.

@@ -9,11 +9,11 @@ const crypto = require('crypto');
 const { TranslationCache, Email } = require('../models');
 const { getEmailTextForTranslation, stripHtml } = require('../utils/translationText');
 const { logTokenUsage, estimateTokens } = require('./tokenUsageService');
+const workloadScheduler = require('./workloadScheduler');
 
 const DEFAULT_TRANSLATION_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
-// 存储对 ai.js 中函数的引用，在运行时初始化
-let aiModule = null;
+let translationProviderClient = null;
 
 function hasTranslationErrorSegments(value) {
     if (!Array.isArray(value)) return false;
@@ -91,22 +91,36 @@ function getProviderConfig() {
 }
 
 /**
- * 初始化翻译服务（必须在服务器启动时调用）
- * @param {Object} module - ai.js 导出的模块
+ * 配置翻译 provider 客户端。
+ * 路由层只注册明确的 provider 函数，服务层不再接收整个 Express router。
  */
-function initTranslationService(module) {
-    aiModule = module;
+function configureTranslationProvider(client) {
+    const required = [
+        'getAiConfig',
+        'translateWithOpenAICompatible',
+        'translateStructureWithOpenAICompatible',
+        'translateByParagraphsWithOpenAICompatible',
+        'resolveBaseUrl',
+    ];
+    for (const key of required) {
+        if (typeof client?.[key] !== 'function') {
+            throw new Error(`Translation provider client missing ${key}`);
+        }
+    }
+    translationProviderClient = client;
     console.log('[TranslationService] Initialized');
 }
+
+const initTranslationService = configureTranslationProvider;
 
 /**
  * 获取 AI 配置
  */
 function getAiConfig() {
-    if (!aiModule) {
-        throw new Error('Translation service not initialized. Call initTranslationService first.');
+    if (!translationProviderClient) {
+        throw new Error('Translation service not initialized. Configure translation provider first.');
     }
-    return aiModule.getAiConfig();
+    return translationProviderClient.getAiConfig();
 }
 
 function getTranslationInput(email) {
@@ -196,7 +210,7 @@ async function tryTranslateWithProvider(options) {
         translateStructureWithOpenAICompatible,
         translateByParagraphsWithOpenAICompatible,
         resolveBaseUrl
-    } = aiModule;
+    } = translationProviderClient;
 
     const maxTokens = provider.maxTokens || 8192;
     const timeoutMs = Number.isFinite(provider.timeoutMs) ? provider.timeoutMs : 90000;
@@ -364,8 +378,8 @@ async function tryTranslateWithProvider(options) {
  * @param {boolean} [options.simple=false] - 是否使用简单模式（用于短文本如主题）
  * @returns {Promise<{translation: any, isStructured: boolean, cached: boolean}>}
  */
-async function translateEmail({ emailId, text, force = false, simple = false, type = 'body' }) {
-    if (!aiModule) {
+async function translateEmail({ emailId, text, force = false, simple = false, type = 'body', workloadFeature } = {}) {
+    if (!translationProviderClient) {
         throw new Error('Translation service not initialized');
     }
 
@@ -389,13 +403,12 @@ async function translateEmail({ emailId, text, force = false, simple = false, ty
     }
 
     // 获取配置（主 + 备用）
-    const { primary, fallback, targetLanguage } = getProviderConfig();
+    const { targetLanguage } = getProviderConfig();
+    const aiConfig = getAiConfig();
+    const candidates = workloadScheduler.resolveConfiguredFeatureCandidates(aiConfig, 'translation');
 
-    if (!primary.provider) {
+    if (!candidates.length) {
         throw new Error('未配置翻译服务商');
-    }
-    if (!primary.provider.apiKey) {
-        throw new Error('API Key 未配置');
     }
 
     const sourceHash = crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
@@ -412,17 +425,21 @@ async function translateEmail({ emailId, text, force = false, simple = false, ty
                 const expired = cached.expiresAt && new Date(cached.expiresAt).getTime() <= Date.now();
                 if (!expired) {
                     const payload = parseCachedTranslation(cached.translation);
-                    console.log(`[TranslationService] Cache hit: ${cacheKey.substring(0, 50)}...`);
-                    return {
-                        translation: payload,
-                        isStructured: Boolean(cached.isStructured),
-                        cached: true,
-                        sourceText: sourceText || text,
-                        providerId: cached.providerId,
-                        model: cached.model,
-                        targetLanguage,
-                        sourceHash,
-                    };
+                    if (hasTranslationErrorSegments(payload)) {
+                        console.warn(`[TranslationService] Cache contains error segments, skipping cache: ${cacheKey.substring(0, 50)}...`);
+                    } else {
+                        console.log(`[TranslationService] Cache hit: ${cacheKey.substring(0, 50)}...`);
+                        return {
+                            translation: payload,
+                            isStructured: Boolean(cached.isStructured),
+                            cached: true,
+                            sourceText: sourceText || text,
+                            providerId: cached.providerId,
+                            model: cached.model,
+                            targetLanguage,
+                            sourceHash,
+                        };
+                    }
                 }
             }
         } catch (cacheErr) {
@@ -430,12 +447,16 @@ async function translateEmail({ emailId, text, force = false, simple = false, ty
         }
     }
 
-    // 2. 尝试主服务商
-    try {
-        const result = await tryTranslateWithProvider({
+    const selectedFeature = workloadFeature || (force
+        ? 'translation_retranslation'
+        : 'translation_manual');
+
+    return workloadScheduler.runFeature(selectedFeature, {
+        candidates,
+        run: async ({ provider, model }) => tryTranslateWithProvider({
             text,
-            provider: primary.provider,
-            model: primary.model || primary.provider.models?.[0],
+            provider,
+            model,
             simple,
             targetLanguage,
             emailId,
@@ -444,45 +465,8 @@ async function translateEmail({ emailId, text, force = false, simple = false, ty
             sourceText,
             force,
             type,
-        });
-        return result;
-    } catch (primaryErr) {
-        // 3. 判断是否需要故障转移
-        const canFailover = fallback && fallback.provider && isFailoverError(primaryErr);
-
-        if (!canFailover) {
-            console.error(`[TranslationService] Primary provider failed: ${primaryErr.message}`);
-            throw primaryErr;
-        }
-
-        console.warn(`[TranslationService] Primary provider failed (${primaryErr.message}), switching to fallback: ${fallback.provider.name}`);
-
-        // 4. 尝试备用服务商
-        try {
-            const result = await tryTranslateWithProvider({
-                text,
-                provider: fallback.provider,
-                model: fallback.model || fallback.provider.models?.[0],
-                simple,
-                targetLanguage,
-                emailId,
-                sourceHash,
-                // 缓存 key 不再绑定 provider+model，主/备服务商共享同一缓存
-                cacheKey,
-                sourceText,
-                force,
-                type,
-            });
-
-            // 标记使用了 fallback
-            result.usedFallback = true;
-            return result;
-        } catch (fallbackErr) {
-            console.error(`[TranslationService] Fallback provider also failed: ${fallbackErr.message}`);
-            // 抛出备用服务商的错误，或者原始错误？抛出备用错误更直观（最后一次尝试的错误）
-            throw fallbackErr;
-        }
-    }
+        }),
+    });
 }
 
 /**
@@ -500,6 +484,7 @@ function isMainlyChinese(text) {
 }
 
 module.exports = {
+    configureTranslationProvider,
     initTranslationService,
     translateEmail,
     getEmailTextForTranslation,

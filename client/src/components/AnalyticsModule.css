@@ -51,6 +51,85 @@
     gap: 12px;
 }
 
+.token-time-selector {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+}
+
+.token-time-btn,
+.token-refresh-btn {
+    appearance: none;
+    -webkit-appearance: none;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.token-time-btn {
+    min-width: 58px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    font-size: 0.85rem;
+    font-weight: 500;
+    line-height: 1;
+}
+
+.token-time-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+}
+
+.token-time-btn.active {
+    background: var(--accent-gold-glow);
+    border-color: var(--accent-gold);
+    color: var(--accent-gold);
+    box-shadow: 0 0 0 1px rgba(197, 160, 89, 0.18);
+}
+
+.token-time-btn:focus-visible,
+.token-refresh-btn:focus-visible {
+    outline: none;
+    border-color: var(--accent-gold);
+    box-shadow: 0 0 0 3px var(--accent-gold-glow);
+}
+
+.token-refresh-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    background: var(--bg-panel);
+    border-color: var(--border-subtle);
+    border-radius: 8px;
+    color: var(--text-secondary);
+}
+
+.token-refresh-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+}
+
+.token-refresh-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+[data-theme='light'] .token-time-selector,
+[data-theme='light'] .token-refresh-btn {
+    background: var(--bg-sidebar);
+    border-color: var(--border-strong);
+}
+
 /* Base Style for Data Cards - Bento Grid approach (Zero Box Shadow, Thin Border) */
 .data-card {
     background: var(--bg-panel);
@@ -129,7 +208,7 @@
 .toolbar-btn.primary {
     background: var(--accent-gold);
     border-color: var(--accent-gold);
-    color: #1a1a1a;
+    color: var(--accent-contrast);
     font-weight: 600;
 }
 
@@ -137,7 +216,7 @@
 .toolbar-btn.primary:hover:not(:disabled) {
     background: var(--accent-gold-dim);
     border-color: var(--accent-gold-dim);
-    color: #000;
+    color: var(--accent-contrast);
 }
 
 /* Interactive States */
@@ -560,14 +639,14 @@
 }
 
 /* Deduping Stats Row Re-layout (Compact & Flattened) */
-.analytics-dedupe-note { 
-    display: flex; 
+.analytics-dedupe-note {
+    display: flex;
     align-items: center;
-    gap: 16px; 
+    gap: 16px;
     padding: 8px 16px 8px 32px; /* 凹陷感 */
-    background: var(--bg-hover); 
+    background: var(--bg-hover);
     border-bottom: 1px solid var(--border-subtle);
-    margin: 0; 
+    margin: 0;
 }
 .analytics-dedupe-note-head { display: flex; gap: 8px; align-items: center; margin-bottom: 0; }
 .analytics-dedupe-note-kicker { font-size: 0.7rem; text-transform: uppercase; font-weight: 600; color: var(--text-secondary); padding: 1px 4px; border-radius: 2px; border: 1px solid var(--border-strong); }
@@ -578,16 +657,16 @@
 .analytics-dedupe-note-foot { display: none; } /* 精简显示 */
 
 /* Retention Stats Row Re-layout */
-.retention-stats-content { 
-    padding: 8px 16px 8px 32px; 
-    background: var(--bg-hover); 
-    border-radius: 0; 
-    border: none; 
+.retention-stats-content {
+    padding: 8px 16px 8px 32px;
+    background: var(--bg-hover);
+    border-radius: 0;
+    border: none;
     border-bottom: 1px solid var(--border-subtle);
-    margin: 0; 
-    display: flex; 
-    gap: 16px; 
-    align-items: center; 
+    margin: 0;
+    display: flex;
+    gap: 16px;
+    align-items: center;
 }
 .retention-main { display: flex; align-items: center; gap: 8px; }
 .retention-label { font-size: 0.8rem; font-weight: 500; color: var(--text-secondary); }
@@ -638,12 +717,12 @@
 }
 .save-btn {
     background: var(--accent-gold);
-    color: var(--bg-core);
+    color: var(--accent-contrast);
     border: 1px solid var(--accent-gold);
 }
 .save-btn:hover {
     background: var(--accent-gold-dim);
-    color: var(--bg-core);
+    color: var(--accent-contrast);
     border-color: var(--accent-gold-dim);
 }
 
@@ -666,6 +745,19 @@
 }
 .analysis-editor:focus, .prompt-editor-textarea:focus {
     border-color: var(--accent-gold);
+}
+
+.analysis-result.editing {
+    min-height: 0;
+}
+
+.analysis-editor-main {
+    min-height: clamp(360px, 52vh, 720px);
+}
+
+.analysis-editor-history {
+    min-height: clamp(320px, 42vh, 560px);
+    margin-top: 0;
 }
 
 /* Editor Wrappers */

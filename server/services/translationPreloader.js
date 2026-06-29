@@ -5,7 +5,7 @@
  * 触发时机：每次 IMAP 同步完成后自动执行。
  * 
  * 规则：
- * - 只处理收件箱和垃圾邮件文件夹
+ * - 处理来信与已发往来邮件，覆盖客服打开线程前的常见历史记录
  * - 跳过纯中文邮件
  * - 每封邮件间隔 1 秒避免 API 限流
  * - 直接调用翻译服务模块，避免 HTTP 调用和认证问题
@@ -41,6 +41,32 @@ const stripHtml = translationService.stripHtml;
  */
 const isMainlyChinese = translationService.isMainlyChinese;
 
+const PRELOAD_FOLDER_KEYWORDS = [
+    'inbox',
+    '收件箱',
+    'spam',
+    'junk',
+    '垃圾',
+    'trash',
+    'deleted',
+    'bin',
+    '已删除',
+    '垃圾箱',
+    'sent',
+    '已发送',
+    '已发',
+    '发件箱',
+];
+
+function isTranslationPreloadDirection(direction) {
+    return direction === 'incoming' || direction === 'outgoing';
+}
+
+function isTranslationPreloadFolder(folder) {
+    const normalized = String(folder || '').toLowerCase();
+    return PRELOAD_FOLDER_KEYWORDS.some(keyword => normalized.includes(keyword));
+}
+
 async function enqueueEmailBodyTranslation(emailId) {
     try {
         const job = await translationJobs.enqueueEmailTranslation(emailId, { type: 'body', force: false, simple: false });
@@ -70,11 +96,11 @@ async function getEmailsToTranslate(accountId) {
     const now = new Date();
     const candidateLimit = Math.min((MAX_EMAILS_PER_RUN || 100) * 6, 500);
 
-    // 查询新同步的、在目标文件夹中的邮件
+    // 查询新同步的、在目标文件夹中的往来邮件。outgoing 也预翻译，避免客服展开已发记录时才等待模型。
     const emails = await Email.findAll({
         where: {
             accountId,
-            direction: 'incoming', // 只翻译收到的邮件
+            direction: { [Op.in]: ['incoming', 'outgoing'] },
             receivedAt: { [Op.gte]: lookbackCutoff },
             folder: {
                 [Op.or]: [
@@ -91,10 +117,15 @@ async function getEmailsToTranslate(accountId) {
                     { [Op.iLike]: '%bin%' },
                     { [Op.iLike]: '%已删除%' },
                     { [Op.iLike]: '%垃圾箱%' },
+                    // 已发/发件箱
+                    { [Op.iLike]: '%sent%' },
+                    { [Op.iLike]: '%已发送%' },
+                    { [Op.iLike]: '%已发%' },
+                    { [Op.iLike]: '%发件箱%' },
                 ]
             }
         },
-        attributes: ['id', 'subject', 'body', 'htmlBody', 'folder', 'receivedAt'],
+        attributes: ['id', 'subject', 'body', 'htmlBody', 'folder', 'direction', 'receivedAt'],
         order: [['receivedAt', 'DESC']],
         limit: candidateLimit
     });
@@ -132,20 +163,18 @@ async function getEmailsToTranslate(accountId) {
         const rawBody = email.htmlBody || email.body || '';
         const text = stripHtml(rawBody).trim();
 
-        // 跳过空内容
-        if (!text) continue;
-
-        // 跳过中文内容
-        if (isMainlyChinese(text)) continue;
-
-        const needsBody = !bodyCachedEmailIds.has(email.id);
+        // 标题翻译独立于正文：正文为空/中文时标题仍可入队
         const needsSubject = Boolean(email.subject && email.subject.trim() && !isMainlyChinese(email.subject) && !subjectCachedEmailIds.has(email.id));
+
+        // 正文为空或纯中文时跳过正文翻译，但标题仍可入队
+        const bodySkipped = !text || isMainlyChinese(text);
+        const needsBody = !bodySkipped && !bodyCachedEmailIds.has(email.id);
 
         if (!needsBody && !needsSubject) continue;
 
         toTranslate.push({
             email,
-            text,
+            text: bodySkipped ? '' : text,
             needsBody,
             needsSubject,
         });
@@ -250,46 +279,18 @@ async function processSingleEmail(email) {
         return { skipped: true, reason: 'invalid_email' };
     }
 
-    // 只处理收到的邮件
-    if (email.direction !== 'incoming') {
-        return { skipped: true, reason: 'not_incoming' };
+    if (!isTranslationPreloadDirection(email.direction)) {
+        return { skipped: true, reason: 'direction_out_of_scope' };
     }
 
-    // 文件夹过滤（复用现有逻辑）
-    const folder = String(email.folder || '').toLowerCase();
-    const inScopeFolders = ['inbox', '收件箱', 'spam', 'junk', '垃圾', 'trash', 'deleted', 'bin', '已删除', '垃圾箱'];
-    const isInScope = inScopeFolders.some(f => folder.includes(f));
-    if (!isInScope) {
+    if (!isTranslationPreloadFolder(email.folder)) {
         return { skipped: true, reason: 'folder_out_of_scope' };
-    }
-
-    // 内容检查
-    const rawBody = email.htmlBody || email.body || '';
-    const text = stripHtml(rawBody).trim();
-    if (!text) {
-        return { skipped: true, reason: 'empty_body' };
-    }
-
-    // 跳过纯中文内容
-    if (isMainlyChinese(text)) {
-        return { skipped: true, reason: 'chinese_content' };
     }
 
     let enqueuedBody = false;
     let enqueuedSubject = false;
 
-    // 入队正文翻译
-    try {
-        const bodyResult = await enqueueEmailBodyTranslation(email.id);
-        if (bodyResult.success) {
-            console.log(`[TranslationPreloader] 🚀 Real-time enqueued body job#${bodyResult.jobId}: ${String(email.subject || '').substring(0, 30)}...`);
-            enqueuedBody = true;
-        }
-    } catch (err) {
-        console.error('[TranslationPreloader] Real-time body enqueue error:', err.message);
-    }
-
-    // 入队主题翻译（如果非中文）
+    // 入队主题翻译（独立于正文内容检查，正文为空时标题仍可能需要翻译）
     const subject = String(email.subject || '').trim();
     if (subject && !isMainlyChinese(subject)) {
         try {
@@ -303,6 +304,29 @@ async function processSingleEmail(email) {
         }
     }
 
+    // 内容检查（仅影响正文翻译，标题翻译已独立入队）
+    const rawBody = email.htmlBody || email.body || '';
+    const text = stripHtml(rawBody).trim();
+    if (!text) {
+        return { skipped: enqueuedSubject ? false : true, reason: enqueuedSubject ? undefined : 'empty_body', enqueuedBody, enqueuedSubject };
+    }
+
+    // 跳过纯中文内容
+    if (isMainlyChinese(text)) {
+        return { skipped: enqueuedSubject ? false : true, reason: enqueuedSubject ? undefined : 'chinese_content', enqueuedBody, enqueuedSubject };
+    }
+
+    // 入队正文翻译
+    try {
+        const bodyResult = await enqueueEmailBodyTranslation(email.id);
+        if (bodyResult.success) {
+            console.log(`[TranslationPreloader] 🚀 Real-time enqueued body job#${bodyResult.jobId}: ${String(email.subject || '').substring(0, 30)}...`);
+            enqueuedBody = true;
+        }
+    } catch (err) {
+        console.error('[TranslationPreloader] Real-time body enqueue error:', err.message);
+    }
+
     return { skipped: false, enqueuedBody, enqueuedSubject };
 }
 
@@ -311,5 +335,7 @@ module.exports = {
     processAccountTranslation,
     processSingleEmail,
     isMainlyChinese,
+    isTranslationPreloadDirection,
+    isTranslationPreloadFolder,
     stripHtml,
 };

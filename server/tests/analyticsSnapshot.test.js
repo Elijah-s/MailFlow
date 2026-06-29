@@ -14,14 +14,14 @@ test('buildReportSnapshot keeps report totals and category stats', () => {
         previousTotal: 251,
         changeRate: '-29.08%',
         periodLabel: '03.02-03.08',
-        accountLabel: 'ACCOUNT1',
+        accountLabel: 'ACCOUNT_A',
         categoryStats: [{ category: 'account_refund', displayName: '退款', current: 38, previous: 45, changeRate: '↓-15.6%' }],
     });
 
     assert.equal(snapshot.currentTotal, 178);
     assert.equal(snapshot.previousTotal, 251);
     assert.equal(snapshot.periodLabel, '03.02-03.08');
-    assert.equal(snapshot.accountLabel, 'ACCOUNT1');
+    assert.equal(snapshot.accountLabel, 'ACCOUNT_A');
     assert.ok(Array.isArray(snapshot.categoryStats));
     assert.equal(snapshot.categoryStats.length, 1);
 });

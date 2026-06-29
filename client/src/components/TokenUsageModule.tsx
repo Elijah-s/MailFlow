@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import { Zap, TrendingUp, BarChart3, Database, RefreshCw } from 'lucide-react';
 import {
     AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer,
@@ -22,6 +22,7 @@ const LABELS: Record<string, string> = {
     analytics: '周报分析',
     chat: '聊天',
     polish: '润色',
+    thread_summary: '线程摘要',
 };
 
 // 时间筛选选项（24小时在前）
@@ -50,6 +51,7 @@ function getThemeColors(): Record<string, string> {
         analytics: rgb('--accent-green-rgb', '#43e97b'),
         chat: rgb('--accent-gold', '#c5a059'),
         polish: rgb('--accent-purple-rgb', '#a18cd1'),
+        thread_summary: '#f093fb',
     };
 }
 
@@ -84,10 +86,27 @@ interface TokenSummary {
     }>;
 }
 
+interface TooltipPayloadEntry {
+    dataKey?: string | number;
+    value?: string | number;
+}
+
+interface CustomTooltipProps {
+    active?: boolean;
+    payload?: TooltipPayloadEntry[];
+    label?: string | number;
+    colors: Record<string, string>;
+}
+
+type TrendRow = {
+    date: string;
+    total: number;
+} & Record<string, string | number>;
+
 /* ────────────────────── 子组件 ────────────────────── */
 
 // 自定义 Tooltip — 暗色玻璃风格
-const CustomTooltip = ({ active, payload, label, colors }: any) => {
+const CustomTooltip = ({ active, payload, label, colors }: CustomTooltipProps) => {
     if (!active || !payload?.length) return null;
     return (
         <div style={{
@@ -99,16 +118,19 @@ const CustomTooltip = ({ active, payload, label, colors }: any) => {
             fontSize: '12px',
         }}>
             <div style={{ color: 'var(--text-muted)', marginBottom: '6px' }}>{label}</div>
-            {payload.map((entry: any) => (
-                <div key={entry.dataKey} style={{
+            {payload.map((entry) => {
+                const dataKey = String(entry.dataKey || '');
+                return (
+                <div key={dataKey} style={{
                     display: 'flex', justifyContent: 'space-between', gap: '16px',
-                    color: colors[entry.dataKey] || 'var(--text-secondary)',
+                    color: colors[dataKey] || 'var(--text-secondary)',
                     lineHeight: '20px',
                 }}>
-                    <span>{LABELS[entry.dataKey] || entry.dataKey}</span>
+                    <span>{LABELS[dataKey] || dataKey}</span>
                     <span style={{ fontWeight: 600 }}>{fmt(Number(entry.value) || 0)}</span>
                 </div>
-            ))}
+                );
+            })}
         </div>
     );
 };
@@ -129,7 +151,7 @@ export default function TokenUsageModule() {
         return () => obs.disconnect();
     }, []);
 
-    const fetchData = async () => {
+    const fetchData = useCallback(async () => {
         setLoading(true);
         setError(null);
         try {
@@ -139,19 +161,19 @@ export default function TokenUsageModule() {
             });
             if (!res.ok) throw new Error('获取数据失败');
             setData(await res.json());
-        } catch (err: any) {
-            setError(err?.message || '获取数据失败');
+        } catch (err: unknown) {
+            setError(err instanceof Error ? err.message : '获取数据失败');
         } finally {
             setLoading(false);
         }
-    };
+    }, [days]);
 
-    useEffect(() => { fetchData(); }, [days]);
+    useEffect(() => { fetchData(); }, [fetchData]);
 
     // 按日期聚合趋势数据
     const trendData = useMemo(() => {
         if (!data?.dailyTrend?.length) return [];
-        const map = new Map<string, Record<string, any>>();
+        const map = new Map<string, TrendRow>();
         for (const item of data.dailyTrend) {
             // 小时粒度: "2026-03-24 14:00" → "14:00"；日粒度: "2026-03-24" → "03-24"
             const dateShort = item.date.includes(' ')

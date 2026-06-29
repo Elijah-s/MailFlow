@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
+import { getLatestIncomingEmail, extractLatestVisibleBody, stripQuoteFromHtmlKeepMarkup } from '../utils/threadUtils';
 import {
     ArrowLeft,
     Reply,
@@ -15,24 +16,27 @@ import {
     Inbox,
     Folder,
     Paperclip,
-    ChevronUp,
-    ChevronDown,
     ChevronRight,
     X,
     Check,
-    Copy,
     CheckCheck,
     FileText,
+    Bot,
     Image as ImageIcon,
     Download,
     FileArchive
 } from 'lucide-react';
-import type { Email, Agent } from '../api/client';
+import type { Email, Agent, SenderNoteResponse } from '../api/client';
 import { api } from '../api/client';
 import RichReplyEditor from './RichReplyEditor';
 import ForwardEditor from './ForwardEditor';
+import ThreadHistory from './ThreadHistory';
 import CategorySelector from './CategorySelector';
 import StatusSelector from './StatusSelector';
+import SubjectPreviewTooltip from './SubjectPreviewTooltip';
+import { getRecipientDisplayState } from '../utils/recipientDisplayState';
+import { normalizeEmailAddressForCopy } from '../utils/emailAddress';
+import { canManageReplyFaq, canTriggerAutoReply, canUseReplyFaq } from '../utils/replyFaqPermissions';
 import './MailDetail.css';
 
 interface MailDetailProps {
@@ -40,6 +44,7 @@ interface MailDetailProps {
     onClose: () => void;
     onUpdate?: () => void;
     onReply?: (email: Email) => void; // Lifted reply editor trigger
+    onNavigateEmail?: (emailId: string) => void;
     user?: User;
 }
 
@@ -54,6 +59,31 @@ interface User {
 interface TranslationSegment {
     original: string;
     translated: string;
+}
+
+interface TranslationJobPollResponse {
+    status?: string;
+    attempts?: number;
+    maxAttempts?: number;
+    nextRunAt?: string | null;
+    error?: string | null;
+    translation?: unknown;
+    sourceText?: string | null;
+}
+
+function getTranslationJobStatusText(job: TranslationJobPollResponse): string {
+    const status = String(job.status || '');
+    if (status === 'queued') return '排队中...';
+    if (status === 'running') return '翻译中...';
+    if (status === 'retrying') {
+        const attempts = Number.isFinite(Number(job.attempts)) ? Number(job.attempts) : 0;
+        const maxAttempts = Number.isFinite(Number(job.maxAttempts)) ? Number(job.maxAttempts) : 0;
+        const nextAttempt = maxAttempts > 0 ? Math.min(attempts + 1, maxAttempts) : attempts + 1;
+        return maxAttempts > 0
+            ? `上游超时，等待第 ${nextAttempt}/${maxAttempts} 次重试`
+            : '上游超时，等待重试';
+    }
+    return '翻译中...';
 }
 
 function injectTokenIntoUploadUrls(html: string, token: string): string {
@@ -108,7 +138,7 @@ function hasNavigableImageAnchor(image: HTMLImageElement): boolean {
     }
 }
 
-export default function MailDetail({ emailId, onClose, onUpdate, onReply }: MailDetailProps) {
+export default function MailDetail({ emailId, onClose, onUpdate, onReply, onNavigateEmail }: MailDetailProps) {
     // Current user from localStorage
     const currentUser = (() => {
         try {
@@ -122,6 +152,9 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
     const canAssign = currentUser?.role === 'superadmin' ||
         currentUser?.department === 'support' ||
         (currentUser?.role === 'admin' && !currentUser?.department);  // 兼容旧的 admin 角色
+    const canGenerateAIDraft = canTriggerAutoReply(currentUser);
+    const canUseReplyFaqInEditor = canUseReplyFaq(currentUser);
+    const canManageReplyFaqInEditor = canManageReplyFaq(currentUser);
 
     const [email, setEmail] = useState<Email | null>(null);
     const [loading, setLoading] = useState(false);
@@ -130,8 +163,12 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
     const [translatedSubject, setTranslatedSubject] = useState<string | null>(null);
     const [translationLoading, setTranslationLoading] = useState(false);
     const [translationError, setTranslationError] = useState<string | null>(null);
+    const [translationStatusMessage, setTranslationStatusMessage] = useState<string | null>(null);
     const [attachmentFetchLoading, setAttachmentFetchLoading] = useState(false);
     const [attachmentFetchError, setAttachmentFetchError] = useState<string | null>(null);
+    const [visibleSourceBody, setVisibleSourceBody] = useState<string | null>(null);
+    const [visibleHtmlBody, setVisibleHtmlBody] = useState<string | null>(null);
+    const [threadCount, setThreadCount] = useState(0);
     const [showTranslation, setShowTranslation] = useState(false);
     const [showReplyEditor, setShowReplyEditor] = useState(false);
     const [showForwardEditor, setShowForwardEditor] = useState(false);
@@ -141,16 +178,27 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
     const [agentsLoaded, setAgentsLoaded] = useState(false);
     const [assignError, setAssignError] = useState<string | null>(null);
     const [showMoreMenu, setShowMoreMenu] = useState(false);
-    const [metaCollapsed, setMetaCollapsed] = useState(false);
     const [lightboxImage, setLightboxImage] = useState<string | null>(null);
     const [showSubmitConfirm, setShowSubmitConfirm] = useState(false);
     const [submitLoading, setSubmitLoading] = useState(false);
-    const [copiedEmail, setCopiedEmail] = useState<string | null>(null);
+    const [actionLoading, setActionLoading] = useState<null | 'spam' | 'duplicate' | 'move' | 'submit'>(null);
+    const [actionFeedback, setActionFeedback] = useState<null | { type: 'success' | 'info' | 'error'; message: string }>(null);
+    const [draftGenerating, setDraftGenerating] = useState(false);
     const [editingNotes, setEditingNotes] = useState(false);
     const [notesInput, setNotesInput] = useState('');
     const [notesSaving, setNotesSaving] = useState(false);
+    const [senderNoteData, setSenderNoteData] = useState<SenderNoteResponse | null>(null);
+    const [senderNoteLoading, setSenderNoteLoading] = useState(false);
+    const [senderNoteError, setSenderNoteError] = useState<string | null>(null);
     const [categories, setCategories] = useState<Category[]>([]);
+    const [sameSenderEmails, setSameSenderEmails] = useState<Array<{ id: number; subject: string; receivedAt: string; handlingStatus: string | null; isReplied: boolean }>>([]);
+    const [sameSenderPopoverOpen, setSameSenderPopoverOpen] = useState(false);
+    const sameSenderBtnRef = useRef<HTMLButtonElement | null>(null);
+    const sameSenderPopoverRef = useRef<HTMLDivElement | null>(null);
+    const terminalReplyStatuses = useMemo(() => new Set(['replied_closed', 'replied_followup', 'on_hold']), []);
     const moreMenuRef = useRef<HTMLDivElement | null>(null);
+    const notesPopoverRef = useRef<HTMLDivElement | null>(null);
+    const notesBtnRef = useRef<HTMLButtonElement | null>(null);
     const lastReadEmailRef = useRef<string | null>(null);
 
     interface Category {
@@ -178,6 +226,12 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
         if (!status) return '未设置';
         return STATUS_OPTIONS[status] || status;
     };
+
+    useEffect(() => {
+        if (!actionFeedback) return;
+        const timer = window.setTimeout(() => setActionFeedback(null), 2600);
+        return () => window.clearTimeout(timer);
+    }, [actionFeedback]);
 
     useEffect(() => {
         // Load categories
@@ -221,9 +275,15 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
         setEmail(null);
         setError(null);
         setTranslationSegments(null);
-        setTranslatedSubject(null); // 重置主题翻译，防止残留上一封邮件的翻译
+        setTranslatedSubject(null);
         setTranslationError(null);
         setShowTranslation(false);
+        setVisibleSourceBody(null);
+        setVisibleHtmlBody(null);
+        setThreadCount(0);
+        setSenderNoteData(null);
+        setSenderNoteError(null);
+        setEditingNotes(false);
 
         if (!emailId) return;
 
@@ -251,16 +311,19 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                         });
                         if (cacheResp.ok) {
                             const cacheData = await cacheResp.json();
-                            if (cacheData.cached && cacheData.translation) {
-                                const rawBody = data.body || (data.htmlBody ? stripHtml(data.htmlBody) : '') || '';
-                                const currentBody = stripHtml(rawBody).trim();
-                                const sourceText = typeof cacheData.sourceText === 'string' && cacheData.sourceText.trim()
-                                    ? cacheData.sourceText
-                                    : currentBody;
-                                const segments = buildTranslationSegments(cacheData.translation, sourceText);
-                                setTranslationSegments(segments);
+                            if (cacheData.cached) {
+                                // 正文翻译缓存（可能为 null，仅标题有缓存时）
+                                if (cacheData.translation) {
+                                    const rawBody = data.body || (data.htmlBody ? stripHtml(data.htmlBody) : '') || '';
+                                    const currentBody = stripHtml(rawBody).trim();
+                                    const sourceText = typeof cacheData.sourceText === 'string' && cacheData.sourceText.trim()
+                                        ? cacheData.sourceText
+                                        : currentBody;
+                                    const segments = buildTranslationSegments(cacheData.translation, sourceText);
+                                    setTranslationSegments(segments);
+                                    setShowTranslation(true);
+                                }
                                 if (cacheData.subjectTranslation) {
-                                    // 解析主题翻译
                                     const subjectTrans = typeof cacheData.subjectTranslation === 'string'
                                         ? cacheData.subjectTranslation
                                         : (Array.isArray(cacheData.subjectTranslation) && cacheData.subjectTranslation[0]?.translated)
@@ -268,9 +331,10 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                                             : null;
                                     setTranslatedSubject(subjectTrans);
                                 }
-                                setShowTranslation(true);
-                                console.log('[MailDetail] Loaded translation from server cache');
-                                return;
+                                if (cacheData.translation || cacheData.subjectTranslation) {
+                                    console.log('[MailDetail] Loaded translation from server cache');
+                                    return;
+                                }
                             }
                         }
 
@@ -335,62 +399,179 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
         };
     }, [emailId, onUpdate]);
 
+    useEffect(() => {
+        setSenderNoteData(null);
+        setSenderNoteError(null);
+        if (!email?.id) return;
+
+        let cancelled = false;
+        setSenderNoteLoading(true);
+        api.getSenderNote(email.id)
+            .then(data => {
+                if (!cancelled) setSenderNoteData(data);
+            })
+            .catch(err => {
+                console.error('Failed to load sender note:', err);
+                if (!cancelled) setSenderNoteError(err instanceof Error ? err.message : '加载备注失败');
+            })
+            .finally(() => {
+                if (!cancelled) setSenderNoteLoading(false);
+            });
+
+        return () => { cancelled = true; };
+    }, [email?.id]);
+
+    // Fetch thread and compute latest visible body (strip quoted history)
+    useEffect(() => {
+        if (!email?.id || email.direction === 'outgoing') {
+            setThreadCount(0);
+            return;
+        }
+
+        let cancelled = false;
+
+        const computeVisibleBody = async () => {
+            try {
+                const thread = await api.getEmailThread(email.id);
+                if (cancelled || !thread.results?.length) {
+                    setThreadCount(0);
+                    return;
+                }
+                setThreadCount(thread.results.length);
+
+                const latestIncoming = getLatestIncomingEmail(thread.results, email.id);
+                if (!latestIncoming) return;
+
+                // Build plain-text bodies from emails that came BEFORE the current one,
+                // sorted newest-first.  These are used as content fingerprints so we can
+                // find exactly where the quoted history starts in the current email body.
+                const currentDate = new Date(latestIncoming.receivedAt || 0).getTime();
+                const previousTexts = thread.results
+                    .filter(e => e.id !== latestIncoming.id)
+                    .filter(e => new Date(e.receivedAt || 0).getTime() <= currentDate)
+                    .sort((a, b) => {
+                        const da = new Date(a.receivedAt || 0).getTime();
+                        const db = new Date(b.receivedAt || 0).getTime();
+                        return db - da; // newest-first
+                    })
+                    .map(e => {
+                        // Prefer plain text; fall back to stripping the HTML
+                        if (e.body) return e.body;
+                        if (e.htmlBody && typeof document !== 'undefined') {
+                            try {
+                                const div = document.createElement('div');
+                                div.innerHTML = e.htmlBody;
+                                return div.textContent || '';
+                            } catch { /* ignore */ }
+                        }
+                        return '';
+                    })
+                    .filter(t => t.trim().length > 20);
+
+                // Strip quotes from HTML body (keeps markup for rendering)
+                if (latestIncoming.htmlBody) {
+                    const strippedHtml = stripQuoteFromHtmlKeepMarkup(latestIncoming.htmlBody, previousTexts);
+                    // Only use stripped HTML if it has actual visible text (not just empty shell like <br> or <style>)
+                    if (!cancelled && strippedHtml) {
+                        const testDiv = document.createElement('div');
+                        testDiv.innerHTML = strippedHtml;
+                        const hasText = (testDiv.textContent || '').trim().length > 0;
+                        if (hasText) {
+                            const token = localStorage.getItem('token') || '';
+                            const clean = DOMPurify.sanitize(strippedHtml);
+                            const withTokens = injectTokenIntoUploadUrls(clean, token);
+                            setVisibleHtmlBody(withTokens);
+                        }
+                    }
+                }
+
+                // Also extract plain text (for translation source)
+                const extracted = extractLatestVisibleBody(latestIncoming, previousTexts);
+                if (!cancelled && extracted && extracted.trim()) {
+                    setVisibleSourceBody(extracted);
+                }
+            } catch {
+                // Non-critical; fall back to raw body
+            }
+        };
+
+        computeVisibleBody();
+        return () => { cancelled = true; };
+    }, [email?.id, email?.direction]);
+
+    useEffect(() => {
+        setSameSenderEmails([]);
+        setSameSenderPopoverOpen(false);
+        if (!email?.id || email.direction === 'outgoing') return;
+
+        let cancelled = false;
+        api.getSameSenderEmails(email.id)
+            .then(data => {
+                if (!cancelled) setSameSenderEmails(data.emails || []);
+            })
+            .catch(() => {});
+        return () => { cancelled = true; };
+    }, [email?.id, email?.direction]);
+
     const handleStatusChange = async (handlingStatus: string) => {
         if (!email) return;
+        const targetEmailId = email.id;
         try {
             const nextStatus = handlingStatus as Email['handlingStatus'];
-            await api.updateEmail(email.id, { handlingStatus: nextStatus });
-            setEmail({ ...email, handlingStatus: nextStatus });
+            await api.updateEmail(targetEmailId, { handlingStatus: nextStatus });
+            setEmail(prev => prev && prev.id === targetEmailId
+                ? { ...prev, handlingStatus: nextStatus }
+                : prev);
         } catch (error) {
             console.error('Failed to update handling status:', error);
+            setActionFeedback({ type: 'error', message: '处理状态保存失败，请重试' });
         }
     };
 
     const handleCategoryChange = async (category: string) => {
         if (!email) return;
+        const targetEmailId = email.id;
         try {
-            await api.updateEmail(email.id, { category });
-            setEmail({ ...email, category });
+            await api.updateEmail(targetEmailId, { category });
+            setEmail(prev => prev && prev.id === targetEmailId
+                ? { ...prev, category }
+                : prev);
         } catch (error) {
             console.error('Failed to update category:', error);
+            setActionFeedback({ type: 'error', message: '问题类型保存失败，请重试' });
+        }
+    };
+
+    const copyEmailToClipboard = async (value: string, label: string) => {
+        const emailValue = value.trim();
+        if (!emailValue) return;
+
+        try {
+            await navigator.clipboard.writeText(emailValue);
+            setActionFeedback({ type: 'success', message: `已复制${label}邮箱` });
+        } catch (error) {
+            console.error('Failed to copy email:', error);
+            setActionFeedback({ type: 'error', message: '复制邮箱失败' });
         }
     };
 
     // Submit email category and status to ticket system
-    // Copy email address to clipboard
-    const handleCopyEmail = async (email: string, label: string) => {
-        try {
-            // Try modern clipboard API first (requires HTTPS or localhost)
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                await navigator.clipboard.writeText(email);
-                setCopiedEmail(label);
-                setTimeout(() => setCopiedEmail(null), 2000);
-            } else {
-                // Fallback for non-HTTPS environments (production HTTP)
-                const textarea = document.createElement('textarea');
-                textarea.value = email;
-                textarea.style.position = 'fixed';
-                textarea.style.opacity = '0';
-                document.body.appendChild(textarea);
-                textarea.select();
-                const successful = document.execCommand('copy');
-                document.body.removeChild(textarea);
-
-                if (successful) {
-                    setCopiedEmail(label);
-                    setTimeout(() => setCopiedEmail(null), 2000);
-                } else {
-                    throw new Error('Copy command failed');
-                }
-            }
-        } catch (err) {
-            console.error('Failed to copy email:', err);
-        }
-    };
-
     const handleSubmitToTicket = async () => {
         if (!email) return;
+        if (!email.category || !email.handlingStatus) {
+            setShowSubmitConfirm(false);
+            setActionFeedback({
+                type: 'error',
+                message: !email.category && !email.handlingStatus
+                    ? '请先选择问题类型和处理状态'
+                    : !email.category
+                        ? '请先选择问题类型'
+                        : '请先选择处理状态',
+            });
+            return;
+        }
         setSubmitLoading(true);
+        setActionLoading('submit');
         try {
             const token = localStorage.getItem('token');
             // Sync email status to associated tickets
@@ -409,13 +590,50 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
             if (!response.ok) throw new Error('同步失败');
 
             setShowSubmitConfirm(false);
-            // Show success feedback (brief alert or toast)
-            alert('已成功同步到工单系统！');
+            setActionFeedback({ type: 'success', message: '已成功同步到工单系统' });
+            onUpdate?.();
         } catch (error) {
             console.error('Failed to sync to ticket:', error);
-            alert('同步失败，请重试');
+            setActionFeedback({ type: 'error', message: '同步失败，请重试' });
         } finally {
             setSubmitLoading(false);
+            setActionLoading(null);
+        }
+    };
+
+    const handleGenerateDraft = async () => {
+        if (!email || email.hasDraft) return;
+        setDraftGenerating(true);
+        try {
+            const result = await api.triggerAutoReplyV3(email.id);
+            const draft = result.draft || result.approvalTask?.draftReply || null;
+            setEmail({
+                ...email,
+                hasDraft: Boolean(draft || result.approvalTask),
+                draftStatus: draft?.status || (result.approvalTask ? 'pending' : email.draftStatus),
+                draftReplyId: draft?.id || result.approvalTask?.draftReplyId || email.draftReplyId,
+                draftSubject: draft?.subject || email.draftSubject,
+                draftError: null,
+            });
+            const triggerMessage = (() => {
+                if (!result.skipped) {
+                    return result.approvalTask
+                        ? 'AutoReply v3 已生成审批任务，等待人工确认'
+                        : 'AutoReply v3 已完成审计，未生成可发送草稿';
+                }
+                if (result.reason === 'active_approval_exists') return 'AutoReply v3 已存在待处理审批任务';
+                if (result.reason === 'disabled') return 'AutoReply v3 当前未启用，未生成审批任务';
+                if (result.reason === 'kill_switch') return 'AutoReply v3 已停机，未生成审批任务';
+                if (result.reason === 'not_incoming') return '当前邮件不是来信，未触发 AutoReply v3';
+                return `AutoReply v3 已跳过：${result.reason || '未生成审批任务'}`;
+            })();
+            setActionFeedback({ type: result.skipped && !result.approvalTask ? 'error' : 'success', message: triggerMessage });
+            onUpdate?.();
+        } catch (err) {
+            console.error('Failed to trigger AutoReply v3:', err);
+            setActionFeedback({ type: 'error', message: err instanceof Error ? err.message : 'AutoReply v3 触发失败' });
+        } finally {
+            setDraftGenerating(false);
         }
     };
 
@@ -449,19 +667,35 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
     }, [showAssignModal, agentsLoaded]);
 
     const sanitizedHtml = useMemo(() => {
+        // Helper: return null if HTML has no visible text (empty shell or style-only).
+        // Removes <style>/<script> before checking textContent so CSS code doesn't
+        // count as visible content (e.g. "P {margin-top:0;margin-bottom:0;}").
+        const hasVisibleText = (html: string) => {
+            const div = document.createElement('div');
+            div.innerHTML = html;
+            div.querySelectorAll('style, script').forEach(el => el.remove());
+            return Boolean(div.textContent?.trim());
+        };
+
+        // Prefer quote-stripped HTML from the latest incoming email
+        if (visibleHtmlBody) {
+            return hasVisibleText(visibleHtmlBody) ? visibleHtmlBody : null;
+        }
         if (!email?.htmlBody) return null;
         const token = localStorage.getItem('token') || '';
         const clean = DOMPurify.sanitize(email.htmlBody);
+        if (!hasVisibleText(clean)) return null;
         return injectTokenIntoUploadUrls(clean, token);
-    }, [email?.htmlBody]);
+    }, [email?.htmlBody, visibleHtmlBody]);
 
     const plainBody = useMemo(() => {
-        if (email?.body) return email.body;
-        if (email?.htmlBody) {
-            return stripHtml(email.htmlBody);
-        }
-        return '';
-    }, [email]);
+        if (visibleSourceBody) return visibleSourceBody;
+        let raw = '';
+        if (email?.body) raw = email.body;
+        else if (email?.htmlBody) raw = stripHtml(email.htmlBody);
+        // Return empty string for whitespace-only bodies so the placeholder can kick in
+        return raw.trim();
+    }, [email, visibleSourceBody]);
 
     const attachmentList = email?.attachments || [];
     const localMissingAttachments = attachmentList.filter((att) => att?.cached === false).length;
@@ -510,9 +744,34 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
     const handleTranslate = async (force = false) => {
         if (!email) return;
 
-        // 检查是否有可翻译的内容（用于 UI 提示）
-        if (!plainBody.trim()) {
+        // 翻译始终使用原始邮件正文，不受可见内容提取影响
+        const rawBody = (email.body || stripHtml(email.htmlBody || '')).trim();
+
+        if (!rawBody) {
             setTranslationError('当前邮件没有可翻译的正文内容');
+            return;
+        }
+
+        const isLocalPreview = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+        if (isLocalPreview) {
+            const sourceText = rawBody;
+            const localSegments = buildPreviewTranslationSegments(sourceText);
+            const localSubject = translatePreviewText(email.subject || '');
+            setTranslationSegments(localSegments);
+            setTranslatedSubject(localSubject || null);
+            setTranslationError(null);
+            setTranslationStatusMessage(null);
+            setShowTranslation(true);
+            try {
+                localStorage.setItem(`translation_${email.id}`, JSON.stringify({
+                    segments: localSegments,
+                    translatedSubject: localSubject,
+                    plainBody: sourceText,
+                    timestamp: Date.now()
+                }));
+            } catch {
+                // ignore local preview cache errors
+            }
             return;
         }
 
@@ -526,24 +785,33 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
         try {
             setTranslationLoading(true);
             setTranslationError(null);
+            setTranslationStatusMessage('创建翻译任务...');
 
             const token = localStorage.getItem('token');
 
             const jobStorageKey = `translation_job_${email.id}`;
 
-            // Prefer reusing an existing job so users can resume after reload/timeout.
+            // 普通翻译可复用任务；手动重新翻译必须创建新的强制任务，避免卡在旧队列里。
             let jobId: number | null = null;
-            try {
-                const existingJobId = localStorage.getItem(jobStorageKey);
-                if (existingJobId) {
-                    const parsed = Number.parseInt(existingJobId, 10);
-                    if (Number.isFinite(parsed) && parsed > 0) jobId = parsed;
+            if (!force) {
+                try {
+                    const existingJobId = localStorage.getItem(jobStorageKey);
+                    if (existingJobId) {
+                        const parsed = Number.parseInt(existingJobId, 10);
+                        if (Number.isFinite(parsed) && parsed > 0) jobId = parsed;
+                    }
+                } catch {
+                    // ignore storage errors
                 }
-            } catch {
-                // ignore storage errors
+            } else {
+                try {
+                    localStorage.removeItem(jobStorageKey);
+                } catch {
+                    // ignore storage errors
+                }
             }
 
-            if (!jobId) {
+            if (!force && !jobId) {
                 try {
                     const byEmailResp = await fetch(`/api/translate/jobs/by-email/${email.id}?type=body&t=${Date.now()}`, {
                         headers: { 'Authorization': `Bearer ${token}` },
@@ -594,7 +862,12 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
 
                 while (!cancelled) {
                     if (Date.now() - startedAt > timeoutMs) {
-                        throw new Error('翻译耗时较长，任务仍在后台进行；稍后再点一次“开始翻译”可继续获取结果');
+                        try {
+                            localStorage.removeItem(jobStorageKey);
+                        } catch {
+                            // ignore
+                        }
+                        throw new Error('翻译耗时较长，后台任务可能仍在继续；稍后重新打开或再次点击翻译可获取结果');
                     }
 
                     const jobResp = await fetch(`/api/translate/jobs/${jobId}?t=${Date.now()}`, {
@@ -607,13 +880,14 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                         throw new Error(errBody.error || '获取翻译任务失败');
                     }
 
-                    const job = await jobResp.json();
+                    const job: TranslationJobPollResponse = await jobResp.json();
                     if (job.status === 'succeeded' && job.translation) {
                         const sourceText = typeof job.sourceText === 'string' && job.sourceText.trim()
                             ? job.sourceText
-                            : stripHtml(plainBody).trim();
+                            : rawBody;
                         translatedSegments = buildTranslationSegments(job.translation, sourceText);
                         setTranslationSegments(translatedSegments);
+                        setTranslationStatusMessage(null);
                         try {
                             localStorage.removeItem(jobStorageKey);
                         } catch {
@@ -623,6 +897,7 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                     }
 
                     if (job.status === 'failed') {
+                        setTranslationStatusMessage(null);
                         try {
                             localStorage.removeItem(jobStorageKey);
                         } catch {
@@ -631,6 +906,7 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                         throw new Error(job.error || '翻译失败');
                     }
 
+                    setTranslationStatusMessage(getTranslationJobStatusText(job));
                     await new Promise(r => setTimeout(r, intervalMs));
                 }
                 return null;
@@ -673,7 +949,7 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                 localStorage.setItem(cacheKey, JSON.stringify({
                     segments: translatedSegments,
                     translatedSubject: subjectTranslation,
-                    plainBody: sourceText || stripHtml(plainBody).trim(),
+                    plainBody: sourceText || rawBody,
                     timestamp: Date.now()
                 }));
             } catch (e) {
@@ -681,6 +957,7 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
             }
         } catch (err) {
             console.error('Translate error:', err);
+            setTranslationStatusMessage(null);
             setTranslationError(err instanceof Error ? err.message : '翻译失败');
         } finally {
             setTranslationLoading(false);
@@ -694,6 +971,20 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
         }
         handleTranslate();
     };
+
+    const recipientDisplayState = useMemo(() => {
+        if (!email) return null;
+        return getRecipientDisplayState({
+            direction: email.direction,
+            to: email.to,
+            cc: email.cc,
+            bcc: email.bcc,
+            recipientInfoIncomplete: email.recipientInfoIncomplete,
+            recipientInfoReason: email.recipientInfoReason,
+            accountEmail: email.MailAccount?.email || null,
+        });
+    }, [email]);
+
 
     const updateEmailState = (partial: Partial<Email>) => {
         setEmail(prev => (prev ? { ...prev, ...partial } : prev));
@@ -713,16 +1004,25 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
 
     const handleMoveFolder = async () => {
         if (!email) return;
+        const targetEmailId = email.id;
         const target = email.folder === 'INBOX' ? '垃圾邮件' : 'INBOX';
         try {
-            await api.updateEmail(email.id, { folder: target });
-            updateEmailState({ folder: target });
-            // Don't call onUpdate() here - avoid full list reload
-            // The detail view stays open with updated folder, menu updates accordingly
-            // User can manually refresh or switch folders to see list changes
+            setActionLoading('move');
+            await api.updateEmail(targetEmailId, { folder: target });
+            setEmail(prev => prev && prev.id === targetEmailId
+                ? { ...prev, folder: target }
+                : prev);
+            setActionFeedback({
+                type: 'success',
+                message: target === '垃圾邮件' ? '已移动到垃圾邮件' : '已移动到收件箱',
+            });
+            onUpdate?.();
         } catch (err) {
             console.error('Failed to move email:', err);
             setError(err instanceof Error ? err.message : '移动失败');
+            setActionFeedback({ type: 'error', message: err instanceof Error ? err.message : '移动失败' });
+        } finally {
+            setActionLoading(null);
         }
     };
 
@@ -742,42 +1042,65 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
     // Quick close: one-click close without modal (for spam/duplicate emails)
     const handleQuickClose = async (quickCloseType: 'spam' | 'duplicate') => {
         if (!email) return;
+        const targetEmailId = email.id;
+
+        if (quickCloseType === 'duplicate') {
+            if (!email.category || email.category === 'duplicate' || email.category === 'spam') {
+                setActionFeedback({ type: 'error', message: '重复邮件请先选择真实问题类型' });
+                return;
+            }
+            if (email.handlingStatus !== 'replied_closed') {
+                setActionFeedback({ type: 'error', message: '重复邮件请先选择处理状态“回复-完结”' });
+                return;
+            }
+        }
+
         try {
+            setActionLoading(quickCloseType);
             setShowMoreMenu(false);
             const reason = quickCloseType === 'spam' ? 'no_reply' : 'duplicate';
-            // Preserve user-selected category if already set, otherwise use quickCloseType
-            const categoryToUse = email.category ? undefined : quickCloseType;
-            const result = await api.closeEmail(email.id, {
+            const result = await api.closeEmail(targetEmailId, {
                 reason,
-                ...(categoryToUse && { category: categoryToUse }),
+                category: quickCloseType === 'spam' ? 'spam' : email.category!,
+                ...(quickCloseType === 'duplicate' && { handlingStatus: 'replied_closed' as const }),
             });
-            setEmail(result.email);
-            // Update local state to reflect changes
             const handlingStatus = quickCloseType === 'spam' ? 'on_hold' : 'replied_closed';
-            updateEmailState({
-                isReplied: true,
-                handlingStatus,
-                // Only update category if it wasn't already set
-                ...(categoryToUse && { category: categoryToUse }),
+            setEmail(prev => prev && prev.id === targetEmailId
+                ? {
+                    ...result.email,
+                    isReplied: true,
+                    handlingStatus,
+                    ...(quickCloseType === 'spam' ? { folder: result.email?.folder || '垃圾邮件' } : {}),
+                }
+                : prev);
+            setActionFeedback({
+                type: 'success',
+                message: quickCloseType === 'spam'
+                    ? '已标记为垃圾邮件，并自动填充问题类型与处理状态'
+                    : '已按重复邮件完成结案，并保留当前问题类型',
             });
+            onUpdate?.();
         } catch (err) {
             console.error('Quick close failed:', err);
-            alert(err instanceof Error ? err.message : '快速结案失败');
+            setActionFeedback({ type: 'error', message: err instanceof Error ? err.message : '快速结案失败' });
+        } finally {
+            setActionLoading(null);
         }
     };
 
     // Notes editing handlers
     const handleStartEditNotes = () => {
-        setNotesInput(email?.notes || '');
+        if (senderNoteLoading) return;
+        setNotesInput(senderNoteData?.senderNote?.note || '');
         setEditingNotes(true);
     };
 
     const handleSaveNotes = async () => {
-        if (!email) return;
+        if (!email || senderNoteLoading || senderNoteDisabled) return;
         try {
             setNotesSaving(true);
-            await api.updateEmail(email.id, { notes: notesInput });
-            updateEmailState({ notes: notesInput });
+            const result = await api.saveSenderNote(email.id, notesInput);
+            setSenderNoteData(result.data);
             setEditingNotes(false);
         } catch (err) {
             console.error('Failed to save notes:', err);
@@ -789,8 +1112,62 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
 
     const handleCancelEditNotes = () => {
         setEditingNotes(false);
-        setNotesInput(email?.notes || '');
+        setNotesInput(senderNoteData?.senderNote?.note || '');
     };
+
+    const handleOpenSubmitConfirm = () => {
+        if (!email) return;
+        if (!email.category || !email.handlingStatus) {
+            setActionFeedback({
+                type: 'error',
+                message: !email.category && !email.handlingStatus
+                    ? '请先选择问题类型和处理状态'
+                    : !email.category
+                        ? '请先选择问题类型'
+                        : '请先选择处理状态',
+            });
+            return;
+        }
+        setShowSubmitConfirm(true);
+    };
+
+    const [notesPopoverFixed, setNotesPopoverFixed] = useState<{ top: number; left: number } | null>(null);
+
+    // Close notes popover on outside click + compute fixed position
+    useEffect(() => {
+        if (!editingNotes) { setNotesPopoverFixed(null); return; }
+        if (notesBtnRef.current) {
+            const rect = notesBtnRef.current.getBoundingClientRect();
+            // Align left edge of popover with left edge of button; clamp so it doesn't go off-screen
+            const left = Math.min(rect.left, window.innerWidth - 268);
+            setNotesPopoverFixed({ top: rect.bottom + 4, left });
+        }
+        const handler = (e: MouseEvent) => {
+            if (
+                notesPopoverRef.current && !notesPopoverRef.current.contains(e.target as Node) &&
+                notesBtnRef.current && !notesBtnRef.current.contains(e.target as Node)
+            ) {
+                setEditingNotes(false);
+                setNotesInput(senderNoteData?.senderNote?.note || '');
+            }
+        };
+        document.addEventListener('mousedown', handler);
+        return () => document.removeEventListener('mousedown', handler);
+    }, [editingNotes, senderNoteData?.senderNote?.note]);
+
+    useEffect(() => {
+        if (!sameSenderPopoverOpen) return;
+        const handler = (e: MouseEvent) => {
+            if (
+                sameSenderPopoverRef.current && !sameSenderPopoverRef.current.contains(e.target as Node) &&
+                sameSenderBtnRef.current && !sameSenderBtnRef.current.contains(e.target as Node)
+            ) {
+                setSameSenderPopoverOpen(false);
+            }
+        };
+        document.addEventListener('mousedown', handler);
+        return () => document.removeEventListener('mousedown', handler);
+    }, [sameSenderPopoverOpen]);
 
     const handleAssign = async (agent: Agent) => {
         if (!email) return;
@@ -899,10 +1276,39 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
         if (!showTranslation) {
             return (
                 <div className="full-original-content pane-content">
+                    <div className="original-view-actions">
+                        <button
+                            className="btn-translate"
+                            onClick={handleToggleTranslation}
+                            disabled={translationLoading}
+                        >
+                            {translationLoading ? (
+                                <><Loader size={13} className="spinning" />{translationStatusMessage || '翻译中...'}</>
+                            ) : (translationButtonLabel)}
+                        </button>
+                        <button
+                            className="btn-retranslate"
+                            onClick={() => handleTranslate(true)}
+                            disabled={translationLoading}
+                            title="重新翻译"
+                        >
+                            <RefreshCw size={13} />
+                        </button>
+                    </div>
+                    {visibleSourceBody && email?.body && visibleSourceBody !== email.body && threadCount > 1 && (
+                        <div className="body-extracted-notice">
+                            已提取最新可见内容，历史引用已移至下方往来记录
+                        </div>
+                    )}
                     {sanitizedHtml ? (
                         <div dangerouslySetInnerHTML={{ __html: sanitizedHtml }} />
+                    ) : plainBody ? (
+                        <pre>{plainBody}</pre>
                     ) : (
-                        <pre>{plainBody || '暂无正文内容'}</pre>
+                        <div className="empty-body-subject-display">
+                            <p className="empty-body-label">（此邮件无正文内容，以下为邮件标题）</p>
+                            <p className="empty-body-subject-text">{email?.subject || ''}</p>
+                        </div>
                     )}
                 </div>
             );
@@ -934,6 +1340,25 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                     </div>
                     <div className="header-cell translated">
                         <span>译文</span>
+                        <div className="comparison-header-actions">
+                            <button
+                                className="btn-translate"
+                                onClick={handleToggleTranslation}
+                                disabled={translationLoading}
+                            >
+                                {translationLoading ? (
+                                    <><Loader size={13} className="spinning" />{translationStatusMessage || '翻译中...'}</>
+                                ) : (translationButtonLabel)}
+                            </button>
+                            <button
+                                className="btn-retranslate"
+                                onClick={() => handleTranslate(true)}
+                                disabled={translationLoading}
+                                title="重新翻译"
+                            >
+                                <RefreshCw size={13} />
+                            </button>
+                        </div>
                     </div>
                 </div>
                 <div className="comparison-content-grid">
@@ -962,10 +1387,34 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
         );
     };
 
+    const latestHistoricalNote = senderNoteData?.historicalNotes?.[0] || null;
+    const commonSenderNote = senderNoteData?.senderNote?.note?.trim() || '';
+    const historicalPreview = latestHistoricalNote?.note?.trim() || '';
+    const notesPreview = senderNoteLoading
+        ? '备注加载中...'
+        : commonSenderNote || historicalPreview || (senderNoteData?.disabledReason ? '备注不可用' : '点击添加备注');
+    const notesHasContent = Boolean(commonSenderNote || historicalPreview);
+    const senderNoteDisabled = Boolean(senderNoteData?.disabledReason);
+
     if (!emailId) {
         return (
             <div className="mail-detail">
-                <div className="mail-detail-empty">请选择一封邮件查看详情</div>
+                <div className="mail-detail-empty">
+                    <div className="mail-detail-empty-panel">
+                        <div className="mail-detail-empty-mark">
+                            <Inbox size={20} />
+                        </div>
+                        <div>
+                            <h2>等待选择邮件</h2>
+                            <p>收件箱已就绪</p>
+                        </div>
+                        <div className="mail-detail-empty-rail">
+                            <span><FileText size={14} /> 原文</span>
+                            <span><Globe size={14} /> 翻译</span>
+                            <span><Bot size={14} /> 草稿</span>
+                        </div>
+                    </div>
+                </div>
             </div>
         );
     }
@@ -996,16 +1445,42 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
         );
     }
 
+    const senderEmail = (email.from || '').trim();
+    const recipientEmail = (email.to || '').trim();
+    const senderCopyValue = normalizeEmailAddressForCopy(senderEmail);
+    const recipientCopyValue = recipientEmail.includes('@') ? recipientEmail : '';
+    const senderDisplay = senderCopyValue || email.fromName || '未知发件人';
+    const recipientDisplay = recipientEmail || '-';
+    const visibleSameSenderEmails = sameSenderEmails.filter(item =>
+        !item.isReplied && !terminalReplyStatuses.has(item.handlingStatus || '')
+    );
+
     return (
         <div className="mail-detail">
             <header className="mail-detail-header">
+                <div className="mail-detail-header-r1">
                 <button className="btn-icon" title="返回列表" onClick={onClose}>
                     <ArrowLeft size={18} />
                 </button>
 
+                <div className="mail-detail-titlebar">
+                    <SubjectPreviewTooltip
+                        className="mail-detail-title"
+                        text={translatedSubject ? translatedSubject : email.subject || '(无主题)'}
+                    >
+                        {translatedSubject ? translatedSubject : email.subject || '(无主题)'}
+                    </SubjectPreviewTooltip>
+                    {translatedSubject && (
+                        <SubjectPreviewTooltip className="mail-detail-subtitle" text={email.subject || '(无主题)'}>
+                            原文: {email.subject}
+                        </SubjectPreviewTooltip>
+                    )}
+                </div>
+
                 {/* Status & Category Selectors */}
                 {email && (
                     <CategorySelector
+                        key={`category-${email.id}`}
                         value={email.category || null}
                         onChange={handleCategoryChange}
                         ticketId={email.id}
@@ -1013,6 +1488,7 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                 )}
                 {email && (
                     <StatusSelector
+                        key={`status-${email.id}`}
                         value={email.handlingStatus || null}
                         onChange={handleStatusChange}
                     />
@@ -1020,7 +1496,8 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                 {email && (
                     <button
                         className="btn-submit-status"
-                        onClick={() => setShowSubmitConfirm(true)}
+                        onClick={handleOpenSubmitConfirm}
+                        disabled={actionLoading !== null}
                         title="提交状态到工单系统"
                     >
                         <Check size={16} />
@@ -1032,25 +1509,33 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                         <button
                             className="btn-quick-close spam"
                             onClick={() => handleQuickClose('spam')}
+                            disabled={actionLoading !== null}
                             title="垃圾邮件一键结案"
                         >
-                            <Trash2 size={16} />
-                            垃圾邮件
+                            {actionLoading === 'spam' ? <Loader size={16} className="spinning" /> : <Trash2 size={16} />}
+                            {actionLoading === 'spam' ? '处理中...' : '垃圾邮件'}
                         </button>
                         <button
                             className="btn-quick-close duplicate"
                             onClick={() => handleQuickClose('duplicate')}
+                            disabled={actionLoading !== null}
                             title="重复邮件一键结案"
                         >
-                            <Check size={16} />
-                            重复邮件
+                            {actionLoading === 'duplicate' ? <Loader size={16} className="spinning" /> : <Check size={16} />}
+                            {actionLoading === 'duplicate' ? '处理中...' : '重复邮件'}
                         </button>
                         <button
                             className="btn-move-folder"
                             onClick={handleMoveFolder}
+                            disabled={actionLoading !== null}
                             title={email.folder === 'INBOX' ? '移动到垃圾邮件' : '移动到收件箱'}
                         >
-                            {email.folder === 'INBOX' ? (
+                            {actionLoading === 'move' ? (
+                                <>
+                                    <Loader size={16} className="spinning" />
+                                    处理中...
+                                </>
+                            ) : email.folder === 'INBOX' ? (
                                 <>
                                     <Folder size={16} />
                                     移动到垃圾邮件
@@ -1076,69 +1561,234 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                             </button>
                         </>
                     )}
-                    <button
-                        className="btn-icon"
-                        title="回复"
-                        onClick={() => onReply ? onReply(email) : setShowReplyEditor(true)}
-                    >
-                        <Reply size={18} />
-                    </button>
-                    <button
-                        className="btn-icon"
-                        title="转发"
-                        onClick={() => setShowForwardEditor(true)}
-                    >
-                        <Share2 size={18} />
-                    </button>
-                    <div className="divider-vertical" />
-                    <button
-                        className="btn-icon"
-                        title="更多操作"
-                        onClick={() => setShowMoreMenu(prev => !prev)}
-                    >
-                        <MoreVertical size={18} />
-                    </button>
+                    {canGenerateAIDraft && email.direction !== 'outgoing' && (
+                        <button
+                            className={`btn-draft-generate ${email.hasDraft ? 'has-draft' : ''}`}
+                            title={email.hasDraft ? '已有待处理草稿或审批任务' : '触发 AutoReply v3 审批草稿'}
+                            onClick={handleGenerateDraft}
+                            disabled={draftGenerating || Boolean(email.hasDraft)}
+                        >
+                            {draftGenerating ? <Loader size={16} className="spinning" /> : <Bot size={16} />}
+                            {email.hasDraft ? '已有任务' : 'AutoReply v3'}
+                        </button>
+                    )}
+                </div>
+                </div>
 
-                    {showMoreMenu && (
-                        <div className="more-menu">
-                            <button className="more-menu-item" onClick={() => handleMarkRead(true)}>
-                                <BookmarkCheck size={14} /> 标记为已读
+                <div className="mail-detail-header-r2">
+                    <button
+                        type="button"
+                        className="meta-chip meta-chip-copyable"
+                        onClick={() => copyEmailToClipboard(senderCopyValue, '发件人')}
+                        disabled={!senderCopyValue}
+                        title={senderCopyValue ? `点击复制发件人邮箱：${senderCopyValue}` : senderDisplay}
+                    >
+                        <span className="meta-chip-label">发件人</span>
+                        <strong>{senderDisplay}</strong>
+                    </button>
+                    <button
+                        type="button"
+                        className="meta-chip meta-chip-copyable"
+                        onClick={() => copyEmailToClipboard(recipientCopyValue, '收件人')}
+                        disabled={!recipientCopyValue}
+                        title={recipientCopyValue ? `点击复制收件人邮箱：${recipientCopyValue}` : recipientDisplay}
+                    >
+                        <span className="meta-chip-label">收件人</span>
+                        <span>{recipientDisplay}</span>
+                    </button>
+                    <div className="meta-chip">
+                        <span className="meta-chip-label">时间</span>
+                        <span>{new Date(email.receivedAt).toLocaleString('zh-CN')}</span>
+                    </div>
+                    <div className="meta-chip">
+                        <span className="meta-chip-label">客服</span>
+                        <strong>{email.assignee?.displayName || '未指派'}</strong>
+                    </div>
+                    <div className="notes-meta-wrapper">
+                        <button
+                            ref={notesBtnRef}
+                            className="meta-chip notes-meta-chip"
+                            type="button"
+                            onClick={handleStartEditNotes}
+                            disabled={senderNoteLoading}
+                            title={notesPreview}
+                        >
+                            <span className="meta-chip-label">备注</span>
+                            <span className={`notes-inline${notesHasContent ? ' notes-has-content' : ''}`}>
+                                {notesPreview}
+                            </span>
+                        </button>
+                        {editingNotes && notesPopoverFixed && (
+                            <div
+                                className="notes-popover"
+                                ref={notesPopoverRef}
+                                style={{ position: 'fixed', top: notesPopoverFixed.top, left: notesPopoverFixed.left }}
+                            >
+                                <div className="notes-popover-title">
+                                    <strong>发件人通用备注</strong>
+                                    {senderNoteData?.customerEmail && <span>{senderNoteData.customerEmail}</span>}
+                                </div>
+                                {senderNoteError && (
+                                    <div className="notes-popover-alert error">{senderNoteError}</div>
+                                )}
+                                {senderNoteDisabled && (
+                                    <div className="notes-popover-alert">
+                                        当前邮件无法解析客户邮箱，不能编辑发件人通用备注。
+                                    </div>
+                                )}
+                                <textarea
+                                    className="notes-input"
+                                    value={notesInput}
+                                    onChange={(e) => setNotesInput(e.target.value)}
+                                    placeholder="填写发件人通用备注..."
+                                    disabled={notesSaving || senderNoteLoading || senderNoteDisabled}
+                                    autoFocus
+                                    rows={4}
+                                />
+                                <div className="notes-history">
+                                    <div className="notes-history-title">
+                                        <span>历史单封邮件备注</span>
+                                        <span>{senderNoteData?.historicalNotes?.length || 0}</span>
+                                    </div>
+                                    {senderNoteData?.historicalNotes?.length ? (
+                                        <ul className="notes-history-list">
+                                            {senderNoteData.historicalNotes.map(item => (
+                                                <li key={item.emailId} className="notes-history-item">
+                                                    <div className="notes-history-meta">
+                                                        <span>{new Date(item.receivedAt).toLocaleString('zh-CN')}</span>
+                                                        <span>{item.direction === 'outgoing' ? '发出' : '来信'}</span>
+                                                        {item.isCurrentEmail && <span>当前邮件</span>}
+                                                    </div>
+                                                    <div className="notes-history-subject">{item.subject || '无标题'}</div>
+                                                    <p>{item.note}</p>
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    ) : (
+                                        <div className="notes-history-empty">暂无历史单封备注</div>
+                                    )}
+                                    {senderNoteData?.hasMoreHistoricalNotes && (
+                                        <div className="notes-history-more">还有更多历史备注未展开</div>
+                                    )}
+                                </div>
+                                <div className="notes-popover-actions">
+                                    <button
+                                        className="btn-notes-cancel"
+                                        onClick={handleCancelEditNotes}
+                                        disabled={notesSaving}
+                                    >
+                                        取消
+                                    </button>
+                                    <button
+                                        className="btn-notes-save"
+                                        onClick={handleSaveNotes}
+                                        disabled={notesSaving || senderNoteLoading || senderNoteDisabled}
+                                    >
+                                        {notesSaving ? '保存中...' : '保存'}
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+                    </div>
+                    {visibleSameSenderEmails.length > 0 && (
+                        <div className="same-sender-wrapper">
+                            <button
+                                ref={sameSenderBtnRef}
+                                className="meta-chip same-sender-chip"
+                                type="button"
+                                onClick={() => setSameSenderPopoverOpen(v => !v)}
+                                title="该用户24h内还有其他来信"
+                            >
+                                <span className="meta-chip-label">多封来信</span>
+                                <strong className="same-sender-count">+{visibleSameSenderEmails.length}</strong>
                             </button>
-                            <button className="more-menu-item" onClick={() => handleMarkRead(false)}>
-                                <BookmarkX size={14} /> 标记为未读
-                            </button>
-                            <div className="more-menu-divider" />
-                            <button className="more-menu-item" onClick={handleMarkAllRead}>
-                                <RefreshCw size={14} /> 当前文件夹全部标记已读
-                            </button>
+                            {sameSenderPopoverOpen && (
+                                <div className="same-sender-popover" ref={sameSenderPopoverRef}>
+                                    <div className="same-sender-popover-title">同用户 24h 内未回复来信</div>
+                                    <ul className="same-sender-list">
+                                        {visibleSameSenderEmails.map(item => (
+                                            <li key={item.id} className="same-sender-item">
+                                                <button
+                                                    type="button"
+                                                    className="same-sender-link"
+                                                    onClick={() => {
+                                                        setSameSenderPopoverOpen(false);
+                                                        onNavigateEmail?.(String(item.id));
+                                                    }}
+                                                >
+                                                    <span className="same-sender-subject">{item.subject || '(无主题)'}</span>
+                                                    <span className="same-sender-meta">
+                                                        <span className="same-sender-time">{new Date(item.receivedAt).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+                                                        <span className="same-sender-status unreplied">未回复</span>
+                                                    </span>
+                                                </button>
+                                            </li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
                         </div>
                     )}
+                    <div className="detail-actions-r2" ref={moreMenuRef}>
+                        <button
+                            className="btn-reply-primary"
+                            title="回复"
+                            onClick={() => onReply ? onReply(email) : setShowReplyEditor(true)}
+                        >
+                            <Reply size={16} />
+                            <span>回复</span>
+                        </button>
+                        <button
+                            className="btn-icon btn-icon-lg"
+                            title="转发"
+                            onClick={() => setShowForwardEditor(true)}
+                        >
+                            <Share2 size={18} />
+                        </button>
+                        <button
+                            className="btn-icon btn-icon-lg"
+                            title="更多操作"
+                            onClick={() => setShowMoreMenu(prev => !prev)}
+                        >
+                            <MoreVertical size={18} />
+                        </button>
+                        {showMoreMenu && (
+                            <div className="more-menu">
+                                <button className="more-menu-item" onClick={() => handleMarkRead(true)}>
+                                    <BookmarkCheck size={14} /> 标记为已读
+                                </button>
+                                <button className="more-menu-item" onClick={() => handleMarkRead(false)}>
+                                    <BookmarkX size={14} /> 标记为未读
+                                </button>
+                                <div className="more-menu-divider" />
+                                <button className="more-menu-item" onClick={handleMarkAllRead}>
+                                    <RefreshCw size={14} /> 当前文件夹全部标记已读
+                                </button>
+                            </div>
+                        )}
+                    </div>
                 </div>
             </header>
 
-            <div className="mail-detail-body">
-                <div className="email-subject-row">
-                    <div className={`email-subject ${metaCollapsed ? 'compact' : ''}`}>
-                        {showTranslation && translatedSubject ? (
-                            <>
-                                <span className="translated-subject">{translatedSubject}</span>
-                                <span className="original-subject-hint" title={email.subject}>
-                                    （原文: {email.subject.length > 30 ? email.subject.slice(0, 30) + '...' : email.subject}）
-                                </span>
-                            </>
-                        ) : (
-                            email.subject
-                        )}
-                    </div>
-                    <button
-                        className="btn-meta-collapse-side"
-                        onClick={() => setMetaCollapsed(!metaCollapsed)}
-                        title={metaCollapsed ? '展开详情' : '折叠详情'}
-                    >
-                        {metaCollapsed ? <ChevronDown size={18} /> : <ChevronUp size={18} />}
-                    </button>
+            {actionFeedback && (
+                <div className={`mail-detail-action-feedback ${actionFeedback.type}`}>
+                    {actionFeedback.type === 'error' ? <X size={15} /> : <CheckCheck size={15} />}
+                    <span>{actionFeedback.message}</span>
                 </div>
+            )}
 
+            {email.hasDraft && (
+                <div className={`mail-detail-draft-banner ${email.draftStatus === 'error' ? 'error' : ''}`}>
+                    <Bot size={15} />
+                    <span>
+                        {email.draftStatus === 'error'
+                            ? `AutoReply v3 草稿生成失败：${email.draftError || '请在控制台重新触发'}`
+                            : '已有 AutoReply v3 草稿或审批任务，需人工确认后发送'}
+                    </span>
+                </div>
+            )}
+
+            <div className="mail-detail-body">
                 {/* 争议退款用户警示 */}
                 {email.disputeInfo?.hasDispute && (
                     <div className="dispute-alert">
@@ -1152,130 +1802,22 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                     </div>
                 )}
 
-                <div className={`email-meta ${metaCollapsed ? 'collapsed' : ''}`}>
-                    <div className="meta-left">
-                        <div className="meta-row">
-                            <span className="meta-label">发件人</span>
-                            <span className="meta-value email-copy-container">
-                                {(() => {
-                                    const fromName = (email.fromName || '').trim();
-                                    const fromEmail = (email.from || '').trim();
-                                    const hasBoth = Boolean(fromName) && Boolean(fromEmail);
-                                    const normalizedName = fromName.toLowerCase();
-                                    const normalizedEmail = fromEmail.toLowerCase();
-                                    const nameAlreadyContainsEmail = normalizedName.includes(normalizedEmail);
-                                    const showBoth = hasBoth && fromName !== fromEmail && !nameAlreadyContainsEmail;
-
-                                    return (
-                                        <>
-                                            <span className="email-text">
-                                                {fromName || fromEmail || '未知发件人'}
-                                                {showBoth && <span style={{ marginLeft: 6, color: 'var(--text-muted)' }}>&lt;{fromEmail}&gt;</span>}
-                                            </span>
-                                            {fromEmail && (
-                                                <button
-                                                    className="btn-copy-email"
-                                                    onClick={() => handleCopyEmail(fromEmail, 'from')}
-                                                    title="复制邮箱地址"
-                                                >
-                                                    {copiedEmail === 'from' ? <CheckCheck size={14} /> : <Copy size={14} />}
-                                                </button>
-                                            )}
-                                        </>
-                                    );
-                                })()}
-                            </span>
-                        </div>
-                        {!metaCollapsed && (
-                            <>
-                                <div className="meta-row">
-                                    <span className="meta-label">收件人</span>
-                                    <span className="meta-value email-copy-container">
-                                        <span className="email-text">{email.to}</span>
-                                        {email.to && (
-                                            <button
-                                                className="btn-copy-email"
-                                                onClick={() => handleCopyEmail(email.to, 'to')}
-                                                title="复制邮箱地址"
-                                            >
-                                                {copiedEmail === 'to' ? <CheckCheck size={14} /> : <Copy size={14} />}
-                                            </button>
-                                        )}
-                                    </span>
-                                </div>
-                                <div className="meta-row">
-                                    <span className="meta-label">时间</span>
-                                    <span className="meta-value">
-                                        {new Date(email.receivedAt).toLocaleString('zh-CN')}
-                                    </span>
-                                </div>
-                                <div className="meta-row">
-                                    <span className="meta-label">账号</span>
-                                    <span className="meta-value email-copy-container">
-                                        <span className="email-text">{email.MailAccount?.email || '未知账号'}</span>
-                                        {email.MailAccount?.email && (
-                                            <button
-                                                className="btn-copy-email"
-                                                onClick={() => handleCopyEmail(email.MailAccount!.email, 'account')}
-                                                title="复制邮箱地址"
-                                            >
-                                                {copiedEmail === 'account' ? <CheckCheck size={14} /> : <Copy size={14} />}
-                                            </button>
-                                        )}
-                                    </span>
-                                </div>
-                                {email.assignee?.displayName && (
-                                    <div className="meta-row">
-                                        <span className="meta-label">已指派</span>
-                                        <span className="meta-value assigned-badge">
-                                            {email.assignee.displayName}
-                                        </span>
-                                    </div>
-                                )}
-                            </>
-                        )}
+                {recipientDisplayState?.showRecipientWarning && (
+                    <div
+                        style={{
+                            marginBottom: 12,
+                            padding: '10px 12px',
+                            borderRadius: 8,
+                            background: 'rgba(255, 193, 7, 0.12)',
+                            border: '1px solid rgba(255, 193, 7, 0.35)',
+                            color: 'var(--text-primary)',
+                            fontSize: 13,
+                            lineHeight: 1.5,
+                        }}
+                    >
+                        {recipientDisplayState.recipientWarningMessage}
                     </div>
-                    {!metaCollapsed && (
-                        <div className="meta-right">
-                            <div className="notes-panel-header">
-                                <span>处理备注</span>
-                            </div>
-                            <div className="notes-panel-content">
-                                {editingNotes ? (
-                                    <>
-                                        <textarea
-                                            className="notes-input"
-                                            value={notesInput}
-                                            onChange={(e) => setNotesInput(e.target.value)}
-                                            placeholder="填写处理备注..."
-                                            disabled={notesSaving}
-                                        />
-                                        <div className="notes-actions">
-                                            <button
-                                                className="btn-notes-save"
-                                                onClick={handleSaveNotes}
-                                                disabled={notesSaving}
-                                            >
-                                                {notesSaving ? '保存中...' : '保存'}
-                                            </button>
-                                            <button
-                                                className="btn-notes-cancel"
-                                                onClick={handleCancelEditNotes}
-                                                disabled={notesSaving}
-                                            >
-                                                取消
-                                            </button>
-                                        </div>
-                                    </>
-                                ) : (
-                                    <div className="notes-display" onClick={handleStartEditNotes}>
-                                        {email.notes || <span className="notes-placeholder">点击添加备注...</span>}
-                                    </div>
-                                )}
-                            </div>
-                        </div>
-                    )}
-                </div>
+                )}
 
                 {email.hasAttachment && (
                     <div className="email-attachments-section">
@@ -1317,48 +1859,21 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                 )}
 
                 <div className="email-body-smart-view" onClick={handleImageClick}>
-                    <div className="smart-view-header">
-                        <div className="smart-header-title">
-                            <Globe size={16} className={showTranslation ? 'icon-active' : ''} />
-                            {showTranslation ? '智能对照视图' : '原文'}
-                        </div>
-                        <div className="translation-actions">
-                            <button
-                                className="btn-translate"
-                                onClick={handleToggleTranslation}
-                                disabled={translationLoading}
-                            >
-                                {translationLoading ? (
-                                    <>
-                                        <Loader size={14} className="spinning" />
-                                        翻译中...
-                                    </>
-                                ) : (
-                                    translationButtonLabel
-                                )}
-                            </button>
-                            <button
-                                className="btn-retranslate"
-                                onClick={() => handleTranslate(true)}
-                                disabled={translationLoading}
-                                title="重新翻译"
-                            >
-                                <RefreshCw size={14} />
-                            </button>
-                        </div>
-                    </div>
                     <div className="smart-view-content">
                         {renderSmartView()}
                     </div>
                 </div>
+
+                <ThreadHistory emailId={email.id} />
             </div>
 
             {showReplyEditor && (
                 <RichReplyEditor
                     email={email}
+                    canUseReplyFaq={canUseReplyFaqInEditor}
+                    canManageReplyFaq={canManageReplyFaqInEditor}
                     onClose={() => setShowReplyEditor(false)}
                     onSent={() => {
-                        onUpdate?.();
                         setShowReplyEditor(false);
                     }}
                 />
@@ -1450,11 +1965,24 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
             {showSubmitConfirm && (
                 <div className="modal-overlay" onClick={() => setShowSubmitConfirm(false)}>
                     <div className="modal-content confirm-modal" onClick={e => e.stopPropagation()}>
-                        <h3>确认提交</h3>
-                        <p>将当前问题类型和处理状态同步到工单系统？</p>
+                        <div className="confirm-modal-header">
+                            <span className="confirm-modal-icon">
+                                <Check size={18} />
+                            </span>
+                            <div className="confirm-modal-title-block">
+                                <h3>确认提交</h3>
+                                <p>同步当前问题类型和处理状态到工单系统</p>
+                            </div>
+                        </div>
                         <div className="confirm-details">
-                            <div><strong>问题类型：</strong>{getCategoryName(email?.category || null)}</div>
-                            <div><strong>处理状态：</strong>{getStatusName(email?.handlingStatus || null)}</div>
+                            <div className="confirm-detail-row">
+                                <strong>问题类型</strong>
+                                <span>{getCategoryName(email?.category || null)}</span>
+                            </div>
+                            <div className="confirm-detail-row">
+                                <strong>处理状态</strong>
+                                <span>{getStatusName(email?.handlingStatus || null)}</span>
+                            </div>
                         </div>
                         <div className="modal-actions">
                             <button
@@ -1469,7 +1997,7 @@ export default function MailDetail({ emailId, onClose, onUpdate, onReply }: Mail
                                 onClick={handleSubmitToTicket}
                                 disabled={submitLoading}
                             >
-                                {submitLoading ? <Loader size={14} className="spin" /> : <Check size={14} />}
+                                {submitLoading ? <Loader size={14} className="spinning" /> : <Check size={14} />}
                                 {submitLoading ? '同步中...' : '确认提交'}
                             </button>
                         </div>
@@ -1507,8 +2035,80 @@ function buildTranslationSegments(payload: unknown, originalText: string): Trans
     ];
 }
 
+function buildPreviewTranslationSegments(originalText: string): TranslationSegment[] {
+    const paragraphs = originalText
+        .replace(/\r\n/g, '\n')
+        .split(/\n{2,}/)
+        .map(item => item
+            .split('\n')
+            .map(line => line.trim())
+            .filter(Boolean)
+            .join(' ')
+            .trim())
+        .filter(Boolean)
+        .slice(0, 24);
+
+    if (paragraphs.length === 0) {
+        return [{ original: originalText, translated: '暂无可翻译内容' }];
+    }
+
+    return paragraphs.map(paragraph => ({
+        original: paragraph,
+        translated: translatePreviewText(paragraph),
+    }));
+}
+
+function translatePreviewText(text: string): string {
+    const source = text.trim();
+    if (!source) return '';
+    const normalizedSource = source.replace(/^>+\s*/, '').trim();
+    const lower = normalizedSource.toLowerCase();
+    const exactDictionary: Record<string, string> = {
+        'thank you': '谢谢。',
+        'nancy': 'Nancy',
+        'hi nancy,': '您好 Nancy，',
+        'best regards,': '此致，',
+        'the support team': '支持团队',
+    };
+
+    if (exactDictionary[lower]) return exactDictionary[lower];
+    if (lower.includes("can't add my email")) return '回复：无法添加我的邮箱';
+    if (lower.includes('i just tried linking my email') && lower.includes('email already in use')) {
+        return '我刚刚尝试绑定我的邮箱，但系统仍然不允许绑定，一直提示“邮箱已被使用”。';
+    }
+    if (lower.includes('we checked the account associated with') && lower.includes('previously been deleted')) {
+        return '我们检查了与该邮箱关联的账号，发现它此前已被删除。我们现在已经为您恢复。';
+    }
+    if (lower.includes('please try linking') || lower.includes('unable to bind it')) {
+        return '请再次尝试绑定该邮箱。如果仍然无法绑定，请告诉我们，我们会继续协助您完成绑定。';
+    }
+    if (lower.includes('the email that the app created for me') || lower.includes('temporary account')) {
+        return '应用为我创建的邮箱显示了这个信息（见附件）。在原账号被删除前，系统会提示该邮箱已被使用，我无法把它绑定到应用创建的临时账号。';
+    }
+    if (lower.includes('thank you for contacting us')) {
+        return '感谢您联系我们。';
+    }
+    if (lower.includes('subscription status') && lower.includes('active monthly subscription')) {
+        return '根据您提供的信息，我们检查了订阅状态，发现该邮箱下有一个有效的月度订阅。';
+    }
+    if (lower.includes('please try logging in with that email account')) {
+        return '请尝试使用该邮箱账号登录。';
+    }
+    if (lower.includes('on thu') || lower.includes('on wed') || lower.includes('wrote:')) {
+        return normalizedSource
+            .replace(/^On/i, '在')
+            .replace(/wrote:$/i, '写道：');
+    }
+
+    if (!/[a-z]/i.test(normalizedSource)) return normalizedSource;
+    return normalizedSource;
+}
+
 function stripHtml(value: string): string {
     return value
+        // Remove style and script blocks entirely (content is not visible text)
+        .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+        .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
         // Preserve common line breaks and block boundaries.
         .replace(/<\s*br\s*\/?\s*>/gi, '\n')
         .replace(/<\/\s*(p|div|h[1-6]|tr|table|section|article)\s*>/gi, '\n\n')

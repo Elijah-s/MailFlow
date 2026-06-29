@@ -1,16 +1,87 @@
 const express = require('express');
-const { Email, MailAccount, User, EmailTicket, EmailTicketAssignment, sequelize } = require('../models');
+const { Email, MailAccount, User, EmailTicket, EmailTicketAssignment, DraftReply, AutoReplyApprovalTask, sequelize } = require('../models');
 const { Op } = require('sequelize');
 const imapSync = require('../services/imapSync');
+
 const imapIdleService = require('../services/imapIdleService');
 const { authMiddleware } = require('../middleware/auth');
 const { requirePermission, PERMISSIONS } = require('../middleware/permissions');
-const { assertSafeHost } = require('../utils/ssrfGuard');
+const { assertSafeHost, getSafeAllowLoopback } = require('../utils/ssrfGuard');
+const { buildReplyProcessWhere, deriveIsRepliedFromHandlingStatus, isTerminalReplyProcessStatus } = require('../utils/replyProcessing');
+const { resolveWorkflowSearchDateRange } = require('../utils/workflowCutover');
+const { PROCESSING_EVENT_TYPES, recordProcessingEvents } = require('../utils/processingEvents');
+const { buildIncomingDirectionWhere, shouldRestrictSearchToIncoming } = require('../utils/emailSearchScope');
+const { buildManualOutgoingRecipientFields } = require('../utils/outgoingRecipients');
+const { resolveCloseEmailWorkflow, SPAM_CATEGORY } = require('../utils/closeEmailWorkflow');
+const { sendReplyAndPersist } = require('../services/replyService');
+const { getEmailThread } = require('../services/emailThreadService');
+const {
+    DISABLED_REASONS,
+    getSenderNoteResponse,
+    upsertSenderNoteForEmail,
+} = require('../services/senderNoteService');
+const {
+    loadAnnouncement,
+    saveAnnouncement,
+} = require('../services/announcementConfig');
+const {
+    buildAccountExternalCode,
+    buildApiKeyPrefix,
+    deriveExternalCodeFromEmail,
+    getLegacyExternalCodeByAccountId,
+    normalizeExternalCode,
+} = require('../utils/externalAccounts');
 const fs = require('fs');
 const path = require('path');
 const router = express.Router();
 
 const UPLOADS_DIR = path.join(__dirname, '../uploads');
+
+const EMAIL_LIST_ATTRIBUTES = [
+    'id',
+    'messageId',
+    'accountId',
+    'folder',
+    'from',
+    'fromName',
+    'subject',
+    'preview',
+    'receivedAt',
+    'isRead',
+    'hasAttachment',
+    'status',
+    'direction',
+    'category',
+    'assignedTo',
+    'isReplied',
+    'handlingStatus',
+    'isForwarded',
+    'disputeInfo',
+    'notes',
+    'createdAt',
+    'updatedAt',
+];
+
+async function buildAccountExternalCodeMetadata(accounts) {
+    const { ExternalApiKey, ExternalApiLog } = require('../models');
+
+    return Promise.all(accounts.map(async (account) => {
+        const legacyExternalCode = getLegacyExternalCodeByAccountId(account.id);
+        const [apiKeyCount, apiLogCount] = await Promise.all([
+            ExternalApiKey.count({ where: { accountId: account.id } }),
+            ExternalApiLog.count({ where: { accountId: account.id } }),
+        ]);
+
+        const externalCodeLocked = Boolean(legacyExternalCode) || apiKeyCount > 0 || apiLogCount > 0;
+
+        return {
+            ...account.toJSON(),
+            externalCode: account.externalCode || legacyExternalCode || deriveExternalCodeFromEmail(account.email),
+            externalCodeLocked,
+            externalCodeLegacy: Boolean(legacyExternalCode),
+        };
+    }));
+}
 
 function appendTicketNote(existing, line) {
     const prev = String(existing || '').trim();
@@ -53,6 +124,46 @@ function serializeEmailWithAttachmentCacheStatus(emailInstance) {
     };
 }
 
+function resolveSpamFolderForAccount(account) {
+    const folders = Array.isArray(account?.folders) ? account.folders : [];
+    const spamFolder = folders.find((folderName) => {
+        const lower = String(folderName || '').toLowerCase();
+        return lower.includes('spam') || lower.includes('junk') || lower.includes('垃圾');
+    });
+    return spamFolder || '垃圾邮件';
+}
+
+async function recordManualHandlingEventForEmail({
+    email,
+    actorUserId,
+    handlingStatus,
+    category,
+    source,
+} = {}) {
+    if (!email?.id || !isTerminalReplyProcessStatus(handlingStatus)) return [];
+
+    const tickets = await EmailTicket.findAll({
+        where: { emailId: email.id },
+        attributes: ['id'],
+        raw: true,
+    });
+    const ticketIds = tickets.map(ticket => Number(ticket.id)).filter(Number.isFinite);
+    if (ticketIds.length === 0) return [];
+
+    return recordProcessingEvents({
+        emailId: email.id,
+        ticketIds,
+        actorUserId: Number.isFinite(Number(actorUserId)) ? Number(actorUserId) : null,
+        eventType: PROCESSING_EVENT_TYPES.HANDLED_INFERRED,
+        eventAt: new Date(),
+        metadata: {
+            source,
+            handlingStatus,
+            category: category ?? email.category ?? null,
+        },
+    });
+}
+
 /**
  * Strip HTML tags and decode common HTML entities for preview text
  * @param {string} html - Raw HTML string
@@ -72,11 +183,46 @@ function stripHtmlTags(html) {
         .trim();
 }
 
+async function getLatestAutoReplyV3DraftSummary(emailId) {
+    return DraftReply.findOne({
+        where: {
+            emailId,
+            status: 'pending',
+            triggerType: 'auto_reply_v3',
+        },
+        attributes: ['id', 'status', 'subject', 'updatedAt', 'error', 'triggerType'],
+        order: [['updatedAt', 'DESC'], ['id', 'DESC']],
+    });
+}
+
+async function getLatestAutoReplyV3ApprovalSummary(emailId) {
+    return AutoReplyApprovalTask.findOne({
+        where: {
+            emailId,
+            status: { [Op.in]: ['pending', 'sending', 'error'] },
+        },
+        attributes: ['id', 'status', 'draftReplyId', 'updatedAt'],
+        order: [['updatedAt', 'DESC'], ['id', 'DESC']],
+    });
+}
+
+async function getLatestLegacyDraftSummary(emailId) {
+    return DraftReply.findOne({
+        where: {
+            emailId,
+            status: { [Op.in]: ['pending', 'approved', 'edited_approved', 'error'] },
+            triggerType: { [Op.ne]: 'auto_reply_v3' },
+        },
+        attributes: ['id', 'status', 'subject', 'updatedAt', 'error', 'triggerType'],
+        order: [['updatedAt', 'DESC'], ['id', 'DESC']],
+    });
+}
+
 // Search emails with various filters
 router.get('/emails/search', authMiddleware, async (req, res) => {
     try {
         const {
-            q,           // General search query (searches subject, from, fromName, body)
+            q,           // General search query (searches subject, from, fromName, to, cc, bcc, body, preview, notes)
             subject,     // Search in subject only
             from,        // Search in sender email or name
             to,          // Search in recipient
@@ -89,6 +235,7 @@ router.get('/emails/search', authMiddleware, async (req, res) => {
             limit = 50,  // Max results
             assignedTo,  // Filter by assigned agent
             isReplied,   // Filter by replied status
+            handlingStatus, // Filter by handling status
         } = req.query;
 
         const where = {};
@@ -105,6 +252,9 @@ router.get('/emails/search', authMiddleware, async (req, res) => {
                     { to: { [Op.iLike]: searchTerm } },
                     { body: { [Op.iLike]: searchTerm } },
                     { preview: { [Op.iLike]: searchTerm } },
+                    { cc:    { [Op.iLike]: searchTerm } },
+                    { bcc:   { [Op.iLike]: searchTerm } },
+                    { notes: { [Op.iLike]: searchTerm } },
                 ]
             });
         }
@@ -150,25 +300,54 @@ router.get('/emails/search', authMiddleware, async (req, res) => {
             where.accountId = parseInt(accountId);
         }
 
+        const normalizedLimit = Math.min(Math.max(1, parseInt(limit, 10) || 100), 1000);
+        const normalizedOffset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+        const hasWorkflowFilters = isReplied !== undefined || Boolean(handlingStatus && handlingStatus.trim()) || Boolean(assignedTo);
+        const workflowDateRange = resolveWorkflowSearchDateRange({
+            dateFrom,
+            dateTo,
+            hasWorkflowFilters,
+            cutoverDateValue: process.env.WORKLOAD_STATS_CUTOVER_DATE,
+        });
+
+        if (shouldRestrictSearchToIncoming({ folder, hasWorkflowFilters })) {
+            where.direction = buildIncomingDirectionWhere(Op);
+        }
+
+        if (workflowDateRange.emptyResult) {
+            return res.json({
+                results: [],
+                count: 0,
+                limit: normalizedLimit,
+                offset: normalizedOffset,
+                query: { q, subject, from, to, hasAttachment, isRead, folder, accountId, dateFrom, dateTo, assignedTo, isReplied, handlingStatus }
+            });
+        }
+
         // Date range filter
-        if (dateFrom || dateTo) {
+        if (workflowDateRange.effectiveDateFrom || workflowDateRange.effectiveDateTo) {
             where.receivedAt = {};
-            if (dateFrom) {
-                const startDate = new Date(dateFrom);
-                startDate.setHours(0, 0, 0, 0);
-                where.receivedAt[Op.gte] = startDate;
+            if (workflowDateRange.effectiveDateFrom) {
+                where.receivedAt[Op.gte] = workflowDateRange.effectiveDateFrom;
             }
-            if (dateTo) {
-                // Include the entire end date
-                const endDate = new Date(dateTo);
-                endDate.setHours(23, 59, 59, 999);
-                where.receivedAt[Op.lte] = endDate;
+            if (workflowDateRange.effectiveDateTo) {
+                where.receivedAt[Op.lte] = workflowDateRange.effectiveDateTo;
             }
         }
 
-        // Replied status filter
+        // Reply/process status filter
         if (isReplied !== undefined) {
-            where.isReplied = isReplied === 'true' || isReplied === true;
+            conditions.push(
+                buildReplyProcessWhere({
+                    handled: isReplied === 'true' || isReplied === true,
+                    Op,
+                })
+            );
+        }
+
+        // Handling status filter
+        if (handlingStatus && handlingStatus.trim()) {
+            where.handlingStatus = handlingStatus.trim();
         }
 
         // Assigned to filter
@@ -185,10 +364,10 @@ router.get('/emails/search', authMiddleware, async (req, res) => {
 
         // Combine all conditions
         if (conditions.length > 0) {
-            where[Op.and] = conditions;
+            where[Op.and] = [...(where[Op.and] || []), ...conditions];
         }
 
-        const emails = await Email.findAll({
+        const { count, rows } = await Email.findAndCountAll({
             where,
             include: [
                 {
@@ -202,13 +381,16 @@ router.get('/emails/search', authMiddleware, async (req, res) => {
                 },
             ],
             order: [['receivedAt', 'DESC']],
-            limit: Math.min(parseInt(limit) || 50, 1000), // Max 1000 results
+            limit: normalizedLimit,
+            offset: normalizedOffset,
         });
 
         res.json({
-            results: emails,
-            count: emails.length,
-            query: { q, subject, from, to, hasAttachment, isRead, folder, accountId, dateFrom, dateTo }
+            results: rows,
+            count,
+            limit: normalizedLimit,
+            offset: normalizedOffset,
+            query: { q, subject, from, to, hasAttachment, isRead, folder, accountId, dateFrom, dateTo, assignedTo, isReplied, handlingStatus }
         });
     } catch (error) {
         console.error('[API] Search emails error:', error);
@@ -230,7 +412,7 @@ router.get('/emails/my-tasks', authMiddleware, async (req, res) => {
             include: [
                 {
                     model: MailAccount,
-                    attributes: ['email'],
+                    attributes: ['email', 'externalCode'],
                 },
             ],
             order: [
@@ -262,7 +444,7 @@ router.get('/emails/my-processed', authMiddleware, async (req, res) => {
             include: [
                 {
                     model: MailAccount,
-                    attributes: ['email'],
+                    attributes: ['email', 'externalCode'],
                 },
             ],
             order: [
@@ -311,6 +493,7 @@ router.get('/emails', authMiddleware, async (req, res) => {
             Email.count({ where }),
             Email.findAll({
                 where,
+                attributes: EMAIL_LIST_ATTRIBUTES,
                 include: [
                     {
                         model: MailAccount,
@@ -340,6 +523,65 @@ router.get('/emails', authMiddleware, async (req, res) => {
     }
 });
 
+// Get email conversation thread by RFC headers and local reply relation (two-round expansion)
+router.get('/emails/:id/thread', authMiddleware, async (req, res) => {
+    try {
+        const thread = await getEmailThread(req.params.id);
+        if (!thread) {
+            return res.status(404).json({ error: 'Email not found' });
+        }
+
+        res.json({
+            emailId: thread.seed.id,
+            count: thread.emails.length,
+            results: thread.emails.map(serializeEmailWithAttachmentCacheStatus),
+        });
+    } catch (error) {
+        console.error('[API] Get email thread error:', error);
+        res.status(500).json({ error: 'Failed to fetch email thread' });
+    }
+});
+
+// Get sender-level customer note and read-only historical per-email notes
+router.get('/emails/:id/sender-note', authMiddleware, async (req, res) => {
+    try {
+        const response = await getSenderNoteResponse(req.params.id);
+        if (!response) {
+            return res.status(404).json({ error: 'Email not found' });
+        }
+        res.json(response);
+    } catch (error) {
+        console.error('[API] Get sender note error:', error);
+        res.status(500).json({ error: 'Failed to fetch sender note' });
+    }
+});
+
+// Upsert sender-level customer note; existing per-email Email.notes remains unchanged
+router.put('/emails/:id/sender-note', authMiddleware, requirePermission(PERMISSIONS.EMAIL_WRITE), async (req, res) => {
+    try {
+        const saved = await upsertSenderNoteForEmail(req.params.id, req.body?.note, req.user?.id);
+        if (!saved) {
+            return res.status(404).json({ error: 'Email not found' });
+        }
+
+        const response = await getSenderNoteResponse(req.params.id);
+        res.json({
+            success: true,
+            senderNote: response.senderNote,
+            data: response,
+        });
+    } catch (error) {
+        if (error?.code === DISABLED_REASONS.UNRESOLVED_CUSTOMER_EMAIL) {
+            return res.status(400).json({
+                error: 'Unable to resolve customer email',
+                disabledReason: DISABLED_REASONS.UNRESOLVED_CUSTOMER_EMAIL,
+            });
+        }
+        console.error('[API] Upsert sender note error:', error);
+        res.status(500).json({ error: 'Failed to save sender note' });
+    }
+});
+
 // Get single email by ID
 router.get('/emails/:id', authMiddleware, async (req, res) => {
     try {
@@ -363,7 +605,7 @@ router.get('/emails/:id', authMiddleware, async (req, res) => {
 
         // Some IMAP servers/timeouts may result in header-only inserts (empty body/htmlBody).
         // IMPORTANT: never block this HTTP request on IMAP; enqueue backfill asynchronously to avoid UI "infinite loading".
-        if (!String(email.body || '').trim() && !String(email.htmlBody || '').trim() && Number.isFinite(email.imapUid)) {
+        if (!String(email.body || '').trim() && !String(email.htmlBody || '').trim()) {
             try {
                 imapSync.queueBodyFetch(email.id, { reason: 'api_get_email', source: 'api' });
             } catch (err) {
@@ -376,15 +618,72 @@ router.get('/emails/:id', authMiddleware, async (req, res) => {
             await email.update({ isRead: true });
         }
 
-        res.json(serializeEmailWithAttachmentCacheStatus(email));
+        const [latestDraft, latestApprovalTask, latestLegacyDraft] = await Promise.all([
+            getLatestAutoReplyV3DraftSummary(email.id),
+            getLatestAutoReplyV3ApprovalSummary(email.id),
+            getLatestLegacyDraftSummary(email.id),
+        ]);
+        const hasV3Task = Boolean(latestDraft || latestApprovalTask);
+        res.json({
+            ...serializeEmailWithAttachmentCacheStatus(email),
+            hasDraft: hasV3Task,
+            draftStatus: latestApprovalTask?.status || latestDraft?.status || null,
+            draftReplyId: latestDraft?.id || latestApprovalTask?.draftReplyId || null,
+            draftSubject: latestDraft?.subject || null,
+            draftError: latestDraft?.error || null,
+            autoReplyV3ApprovalTaskId: latestApprovalTask?.id || null,
+            legacyDraftStatus: latestLegacyDraft?.status || null,
+            legacyDraftReplyId: latestLegacyDraft?.id || null,
+        });
     } catch (error) {
         console.error('[API] Get email error:', error);
         res.status(500).json({ error: 'Failed to fetch email' });
     }
 });
 
+// Get same-sender emails within 24h window
+router.get('/emails/:id/same-sender', authMiddleware, async (req, res) => {
+    try {
+        const email = await Email.findByPk(req.params.id, {
+            attributes: ['id', 'from', 'receivedAt', 'accountId'],
+        });
+        if (!email) {
+            return res.status(404).json({ error: 'Email not found' });
+        }
+
+        const windowMs = 24 * 60 * 60 * 1000;
+        const receivedAt = new Date(email.receivedAt);
+        const windowStart = new Date(receivedAt.getTime() - windowMs);
+        const windowEnd = new Date(receivedAt.getTime() + windowMs);
+
+        const others = await Email.findAll({
+            where: {
+                id: { [Op.ne]: email.id },
+                direction: 'incoming',
+                accountId: email.accountId,
+                receivedAt: { [Op.between]: [windowStart, windowEnd] },
+                [Op.and]: [
+                    sequelize.where(
+                        sequelize.fn('lower', sequelize.col('from')),
+                        String(email.from || '').trim().toLowerCase()
+                    ),
+                    buildReplyProcessWhere({ handled: false, Op }),
+                ],
+            },
+            attributes: ['id', 'subject', 'receivedAt', 'handlingStatus', 'isReplied'],
+            order: [['receivedAt', 'DESC']],
+            limit: 20,
+        });
+
+        res.json({ count: others.length, emails: others });
+    } catch (error) {
+        console.error('[API] Same-sender query error:', error);
+        res.status(500).json({ error: 'Failed to query same-sender emails' });
+    }
+});
+
 // Fetch attachments for a single email from source mailbox (without full resync)
-router.post('/emails/:id/fetch-attachments', authMiddleware, async (req, res) => {
+router.post('/emails/:id/fetch-attachments', authMiddleware, requirePermission(PERMISSIONS.EMAIL_WRITE), async (req, res) => {
     try {
         const force = Boolean(req.body?.force);
         const email = await Email.findByPk(req.params.id, {
@@ -429,9 +728,8 @@ router.post('/emails/:id/assign', authMiddleware, requirePermission(PERMISSIONS.
         });
 
         const assignedAt = new Date();
-        const toUpdateIds = tickets
-            .filter(t => t.assignedTo !== agentId)
-            .map(t => t.id);
+        const updatedTickets = tickets.filter(t => t.assignedTo !== agentId);
+        const toUpdateIds = updatedTickets.map(t => t.id);
 
         if (toUpdateIds.length > 0) {
             await EmailTicket.update(
@@ -440,7 +738,7 @@ router.post('/emails/:id/assign', authMiddleware, requirePermission(PERMISSIONS.
             );
         }
 
-        if (agentId !== null && agentId !== undefined && toUpdateIds.length > 0) {
+        if (toUpdateIds.length > 0 && agentId !== null && agentId !== undefined) {
             try {
                 await EmailTicketAssignment.bulkCreate(
                     toUpdateIds.map(ticketId => ({
@@ -450,8 +748,55 @@ router.post('/emails/:id/assign', authMiddleware, requirePermission(PERMISSIONS.
                         assignedAt,
                     }))
                 );
+                const assignedTicketIds = updatedTickets.filter(ticket => !ticket.assignedTo).map(ticket => ticket.id);
+                const reassignedTicketIds = updatedTickets.filter(ticket => ticket.assignedTo).map(ticket => ticket.id);
+
+                if (assignedTicketIds.length > 0) {
+                    await recordProcessingEvents({
+                        emailId: email.id,
+                        ticketIds: assignedTicketIds,
+                        actorUserId: req.user?.id ?? null,
+                        eventType: PROCESSING_EVENT_TYPES.ASSIGNED,
+                        eventAt: assignedAt,
+                        metadata: {
+                            assigneeId: agentId,
+                            source: 'email_assign',
+                        },
+                    });
+                }
+
+                if (reassignedTicketIds.length > 0) {
+                    await recordProcessingEvents({
+                        emailId: email.id,
+                        ticketIds: reassignedTicketIds,
+                        actorUserId: req.user?.id ?? null,
+                        eventType: PROCESSING_EVENT_TYPES.REASSIGNED,
+                        eventAt: assignedAt,
+                        metadata: {
+                            assigneeId: agentId,
+                            source: 'email_assign',
+                        },
+                    });
+                }
             } catch (err) {
                 console.error('[API] Failed to record assignment events:', err);
+            }
+        }
+
+        if (toUpdateIds.length > 0 && (agentId === null || agentId === undefined)) {
+            try {
+                await recordProcessingEvents({
+                    emailId: email.id,
+                    ticketIds: toUpdateIds,
+                    actorUserId: req.user?.id ?? null,
+                    eventType: PROCESSING_EVENT_TYPES.UNASSIGNED,
+                    eventAt: assignedAt,
+                    metadata: {
+                        source: 'email_assign',
+                    },
+                });
+            } catch (err) {
+                console.error('[API] Failed to record unassign events:', err);
             }
         }
 
@@ -465,7 +810,7 @@ router.post('/emails/:id/assign', authMiddleware, requirePermission(PERMISSIONS.
 });
 
 // Sync email category and status to associated tickets
-router.post('/emails/:id/sync-to-tickets', authMiddleware, async (req, res) => {
+router.post('/emails/:id/sync-to-tickets', authMiddleware, requirePermission(PERMISSIONS.EMAIL_WRITE), async (req, res) => {
     try {
         const { category, status } = req.body;
         const email = await Email.findByPk(req.params.id);
@@ -478,11 +823,11 @@ router.post('/emails/:id/sync-to-tickets', authMiddleware, async (req, res) => {
         const emailUpdateData = {};
         if (category !== undefined) emailUpdateData.category = category;
         if (status !== undefined) emailUpdateData.handlingStatus = status;
+        if (status !== undefined) emailUpdateData.isReplied = deriveIsRepliedFromHandlingStatus(status);
 
         // If a terminal handling status is set, also mark the email as resolved/replied
-        if (status === 'on_hold' || status === 'replied_closed' || status === 'replied_followup') {
+        if (isTerminalReplyProcessStatus(status)) {
             emailUpdateData.status = 'resolved';
-            emailUpdateData.isReplied = true;
         }
 
         if (Object.keys(emailUpdateData).length > 0) {
@@ -520,6 +865,18 @@ router.post('/emails/:id/sync-to-tickets', authMiddleware, async (req, res) => {
             }
         } catch (err) {
             console.error('[API] Failed to align ticket workflow for email:', err?.message || err);
+        }
+
+        try {
+            await recordManualHandlingEventForEmail({
+                email,
+                actorUserId: req.user?.id,
+                handlingStatus: status,
+                category,
+                source: 'manual_status_sync',
+            });
+        } catch (err) {
+            console.error('[API] Failed to record manual handling event:', err?.message || err);
         }
 
         console.log(`[API] Synced category/status to ${affectedRows} tickets for email #${email.id}`);
@@ -572,7 +929,7 @@ router.get('/handlers', authMiddleware, async (req, res) => {
 });
 
 // Delete email (local database only, does not delete from email server)
-router.delete('/emails/:id', authMiddleware, async (req, res) => {
+router.delete('/emails/:id', authMiddleware, requirePermission(PERMISSIONS.EMAIL_DELETE), async (req, res) => {
     try {
         const email = await Email.findByPk(req.params.id);
 
@@ -597,7 +954,7 @@ router.delete('/emails/:id', authMiddleware, async (req, res) => {
 });
 
 // Update email (PATCH - partial update)
-router.patch('/emails/:id', authMiddleware, async (req, res) => {
+router.patch('/emails/:id', authMiddleware, requirePermission(PERMISSIONS.EMAIL_WRITE), async (req, res) => {
     try {
         const email = await Email.findByPk(req.params.id);
 
@@ -621,6 +978,10 @@ router.patch('/emails/:id', authMiddleware, async (req, res) => {
             }
         }
 
+        if (Object.prototype.hasOwnProperty.call(updates, 'handlingStatus')) {
+            updates.isReplied = deriveIsRepliedFromHandlingStatus(updates.handlingStatus);
+        }
+
         // Update local database first
         await email.update(updates);
 
@@ -632,6 +993,20 @@ router.patch('/emails/:id', authMiddleware, async (req, res) => {
                 { category: updates.category },
                 { where: { emailId: email.id } }
             );
+        }
+
+        if (Object.prototype.hasOwnProperty.call(updates, 'handlingStatus')) {
+            try {
+                await recordManualHandlingEventForEmail({
+                    email,
+                    actorUserId: req.user?.id,
+                    handlingStatus: updates.handlingStatus,
+                    category: updates.category,
+                    source: 'manual_email_patch',
+                });
+            } catch (err) {
+                console.error('[API] Failed to record manual patch handling event:', err?.message || err);
+            }
         }
 
         // Sync to IMAP server (async, don't wait for completion to not block response)
@@ -680,14 +1055,15 @@ router.patch('/emails/:id', authMiddleware, async (req, res) => {
  * keeping consistency across inbox, tickets, and dashboards.
  *
  * POST /api/emails/:id/close
- * body: { 
- *   reason: "duplicate" | "no_reply", 
- *   canonicalEmailId?: number, 
+ * body: {
+ *   reason: "duplicate" | "no_reply",
+ *   canonicalEmailId?: number,
  *   note?: string,
- *   category?: string  // Optional: set email category (e.g. 'spam')
+ *   category?: string,        // spam for spam close, real business category for duplicate close
+ *   handlingStatus?: string   // duplicate close must be replied_closed
  * }
  */
-router.post('/emails/:id/close', authMiddleware, async (req, res) => {
+router.post('/emails/:id/close', authMiddleware, requirePermission(PERMISSIONS.EMAIL_WRITE), async (req, res) => {
     try {
         const emailId = Number(req.params.id);
         if (!Number.isFinite(emailId)) {
@@ -701,6 +1077,7 @@ router.post('/emails/:id/close', authMiddleware, async (req, res) => {
             : Number(canonicalEmailIdRaw);
         const note = String(req.body?.note || '').trim();
         const category = req.body?.category ? String(req.body.category).trim() : null;
+        const requestedHandlingStatus = req.body?.handlingStatus ? String(req.body.handlingStatus).trim() : null;
 
         if (reason !== 'duplicate' && reason !== 'no_reply') {
             return res.status(400).json({ error: 'Invalid reason. Use "duplicate" or "no_reply".' });
@@ -709,24 +1086,36 @@ router.post('/emails/:id/close', authMiddleware, async (req, res) => {
             return res.status(400).json({ error: 'canonicalEmailId must be a number' });
         }
 
-        const email = await Email.findByPk(emailId);
+        const email = await Email.findByPk(emailId, {
+            include: [{ model: MailAccount }],
+        });
         if (!email) {
             return res.status(404).json({ error: 'Email not found' });
         }
 
-        // Determine handling status based on category
-        // For spam emails, use 'on_hold'; otherwise use 'replied_closed'
-        const handlingStatus = category === 'spam' ? 'on_hold' : 'replied_closed';
+        const workflow = resolveCloseEmailWorkflow({
+            reason,
+            category,
+            handlingStatus: requestedHandlingStatus,
+            existingCategory: email.category,
+            existingHandlingStatus: email.handlingStatus,
+        });
+        if (!workflow.ok) {
+            return res.status(400).json({ error: workflow.error });
+        }
 
         // Update Email to keep inbox + agent views consistent.
         const emailUpdates = {
             isReplied: true,
-            handlingStatus,
+            handlingStatus: workflow.handlingStatus,
             status: 'resolved',
         };
-        // If category is provided, update it too
-        if (category) {
-            emailUpdates.category = category;
+        if (workflow.category) {
+            emailUpdates.category = workflow.category;
+        }
+        const originalFolder = email.folder;
+        if (workflow.shouldMoveToSpam) {
+            emailUpdates.folder = resolveSpamFolderForAccount(email.MailAccount);
         }
         await email.update(emailUpdates);
 
@@ -734,7 +1123,7 @@ router.post('/emails/:id/close', authMiddleware, async (req, res) => {
         const tickets = await EmailTicket.findAll({ where: { emailId: email.id } });
         const now = new Date();
         const reasonText = reason === 'duplicate' ? '重复邮件' : '无需回复';
-        const categoryText = category ? `，分类=${category}` : '';
+        const categoryText = workflow.category ? `，分类=${workflow.category}` : '';
         const canonicalText = canonicalEmailId ? `，关联邮件ID=${canonicalEmailId}` : '';
         const userNoteText = note ? `\n备注：${note}` : '';
         const operatorName = req.user?.displayName || req.user?.username || '未知';
@@ -748,7 +1137,7 @@ router.post('/emails/:id/close', authMiddleware, async (req, res) => {
             if (ticket.status !== 'closed') updates.status = 'closed';
             if (!ticket.closedAt) updates.closedAt = now;
             // Also update ticket category if provided
-            if (category && ticket.category !== category) updates.category = category;
+            if (workflow.category && ticket.category !== workflow.category) updates.category = workflow.category;
             // Set assignedTo to the operator if not already assigned
             if (!ticket.assignedTo && operatorId) {
                 updates.assignedTo = operatorId;
@@ -769,10 +1158,54 @@ router.post('/emails/:id/close', authMiddleware, async (req, res) => {
                         assignedByUserId: operatorId,
                         assignedAt: now,
                     });
+                    await recordProcessingEvents({
+                        emailId: email.id,
+                        ticketIds: [ticket.id],
+                        actorUserId: operatorId,
+                        eventType: PROCESSING_EVENT_TYPES.ASSIGNED,
+                        eventAt: now,
+                        metadata: {
+                            assigneeId: operatorId,
+                            source: 'close_auto_assign',
+                        },
+                    });
                 } catch (err) {
                     console.error('[API] Failed to record close assignment event:', err.message);
                 }
             }
+        }
+
+        try {
+            const eventType = workflow.category === SPAM_CATEGORY
+                ? PROCESSING_EVENT_TYPES.MARKED_SPAM
+                : (reason === 'duplicate' ? PROCESSING_EVENT_TYPES.CLOSED_DUPLICATE : PROCESSING_EVENT_TYPES.CLOSED_NO_REPLY);
+
+            await recordProcessingEvents({
+                emailId: email.id,
+                ticketIds: tickets.map(ticket => ticket.id),
+                actorUserId: operatorId || null,
+                eventType,
+                eventAt: now,
+                metadata: {
+                    reason,
+                    category: workflow.category || null,
+                    canonicalEmailId,
+                    source: 'close_api',
+                },
+            });
+        } catch (err) {
+            console.error('[API] Failed to record close processing event:', err.message);
+        }
+
+        if (emailUpdates.folder && emailUpdates.folder !== originalFolder) {
+            setImmediate(async () => {
+                try {
+                    const emailWithOriginalFolder = { ...email.dataValues, folder: originalFolder };
+                    await imapSync.moveEmailOnServer(emailWithOriginalFolder, emailUpdates.folder);
+                } catch (err) {
+                    console.error('[API] Failed to sync spam close move to server:', err.message);
+                }
+            });
         }
 
         res.json({
@@ -787,7 +1220,7 @@ router.post('/emails/:id/close', authMiddleware, async (req, res) => {
 });
 
 // Mark all emails in a folder as read
-router.post('/emails/mark-all-read', authMiddleware, async (req, res) => {
+router.post('/emails/mark-all-read', authMiddleware, requirePermission(PERMISSIONS.EMAIL_WRITE), async (req, res) => {
     try {
         const { folder, accountId } = req.body;
 
@@ -834,10 +1267,11 @@ router.post('/emails/mark-all-read', authMiddleware, async (req, res) => {
 router.get('/accounts', authMiddleware, async (req, res) => {
     try {
         const accounts = await MailAccount.findAll({
-            attributes: ['id', 'email', 'imapHost', 'imapPort', 'smtpHost', 'smtpPort', 'username', 'isActive', 'folders'],
+            attributes: ['id', 'email', 'imapHost', 'imapPort', 'smtpHost', 'smtpPort', 'username', 'isActive', 'folders', 'externalCode'],
             order: [['createdAt', 'DESC']],
         });
-        res.json(accounts);
+        const hydratedAccounts = await buildAccountExternalCodeMetadata(accounts);
+        res.json(hydratedAccounts);
     } catch (error) {
         console.error('[API] Get accounts error:', error);
         res.status(500).json({ error: 'Failed to fetch accounts' });
@@ -847,23 +1281,44 @@ router.get('/accounts', authMiddleware, async (req, res) => {
 // Add new mail account (Admin only)
 router.post('/accounts', authMiddleware, requirePermission(PERMISSIONS.SYSTEM_CONFIG), async (req, res) => {
     try {
-        const { email, imapHost, imapPort, smtpHost, smtpPort, username, password, isActive } = req.body;
+        const { email, imapHost, imapPort, smtpHost, smtpPort, username, password, isActive, externalCode } = req.body;
 
-        const account = await MailAccount.create({
-            email,
-            imapHost,
-            imapPort: imapPort || 993,
-            smtpHost,
-            smtpPort: smtpPort || 465,
-            username,
-            password, // Encrypted by model setter (AES-256-GCM)
-            isActive: isActive !== undefined ? isActive : true,
+        const account = await sequelize.transaction(async (transaction) => {
+            const createdAccount = await MailAccount.create({
+                email,
+                imapHost,
+                imapPort: imapPort || 993,
+                smtpHost,
+                smtpPort: smtpPort || 465,
+                username,
+                password, // Encrypted by model setter (AES-256-GCM)
+                isActive: isActive !== undefined ? isActive : true,
+            }, { transaction });
+
+            const resolvedExternalCode = await buildAccountExternalCode({
+                accountId: createdAccount.id,
+                email,
+                requestedCode: externalCode,
+                excludeAccountId: createdAccount.id,
+                findAccountByCode: (candidate) => MailAccount.findOne({
+                    where: { externalCode: candidate },
+                    transaction,
+                }),
+            });
+
+            await createdAccount.update({ externalCode: resolvedExternalCode }, { transaction });
+            return createdAccount;
         });
+
+        await imapIdleService.syncAccount(account);
 
         console.log(`[API] Created mail account: ${email}`);
         res.json({ success: true, account });
     } catch (error) {
         console.error('[API] Create account error:', error);
+        if (error?.message?.includes('externalCode')) {
+            return res.status(400).json({ error: error.message });
+        }
         res.status(500).json({ error: 'Failed to create account' });
     }
 });
@@ -871,7 +1326,8 @@ router.post('/accounts', authMiddleware, requirePermission(PERMISSIONS.SYSTEM_CO
 // Update mail account (Admin only)
 router.put('/accounts/:id', authMiddleware, requirePermission(PERMISSIONS.SYSTEM_CONFIG), async (req, res) => {
     try {
-        const { email, imapHost, imapPort, smtpHost, smtpPort, username, password, isActive } = req.body;
+        const { ExternalApiKey, ExternalApiLog } = require('../models');
+        const { email, imapHost, imapPort, smtpHost, smtpPort, username, password, isActive, externalCode } = req.body;
         const account = await MailAccount.findByPk(req.params.id);
 
         if (!account) {
@@ -893,12 +1349,48 @@ router.put('/accounts/:id', authMiddleware, requirePermission(PERMISSIONS.SYSTEM
             updateData.password = password;
         }
 
+        const legacyExternalCode = getLegacyExternalCodeByAccountId(account.id);
+        const requestedExternalCode = normalizeExternalCode(externalCode);
+        const currentExternalCode = account.externalCode || legacyExternalCode || deriveExternalCodeFromEmail(account.email);
+
+        if (legacyExternalCode) {
+            updateData.externalCode = legacyExternalCode;
+            if (requestedExternalCode && requestedExternalCode !== legacyExternalCode) {
+                return res.status(400).json({ error: `Legacy account externalCode is fixed to ${legacyExternalCode}` });
+            }
+        } else {
+            const nextExternalCode = await buildAccountExternalCode({
+                accountId: account.id,
+                email: email || account.email,
+                requestedCode: requestedExternalCode || currentExternalCode,
+                excludeAccountId: account.id,
+                findAccountByCode: (candidate) => MailAccount.findOne({ where: { externalCode: candidate } }),
+            });
+
+            if (nextExternalCode !== currentExternalCode) {
+                const [apiKeyCount, apiLogCount] = await Promise.all([
+                    ExternalApiKey.count({ where: { accountId: account.id } }),
+                    ExternalApiLog.count({ where: { accountId: account.id } }),
+                ]);
+
+                if (apiKeyCount > 0 || apiLogCount > 0) {
+                    return res.status(400).json({ error: 'externalCode is locked after external API usage' });
+                }
+            }
+
+            updateData.externalCode = nextExternalCode;
+        }
+
         await account.update(updateData);
+        await imapIdleService.syncAccount(account);
 
         console.log(`[API] Updated mail account: ${email}`);
         res.json({ success: true, account });
     } catch (error) {
         console.error('[API] Update account error:', error);
+        if (error?.message?.includes('externalCode')) {
+            return res.status(400).json({ error: error.message });
+        }
         res.status(500).json({ error: 'Failed to update account' });
     }
 });
@@ -907,7 +1399,7 @@ router.put('/accounts/:id', authMiddleware, requirePermission(PERMISSIONS.SYSTEM
 router.post('/accounts/test', authMiddleware, requirePermission(PERMISSIONS.SYSTEM_CONFIG), async (req, res) => {
     try {
         const isProduction = process.env.NODE_ENV === 'production';
-        const allowLoopback = process.env.SSRF_ALLOW_LOOPBACK === 'true';
+        const allowLoopback = getSafeAllowLoopback();
         const { accountId, imapHost, imapPort, smtpHost, smtpPort, username, password } = req.body;
 
         let testImapHost = imapHost;
@@ -1070,6 +1562,7 @@ router.delete('/accounts/:id', authMiddleware, requirePermission(PERMISSIONS.SYS
             return res.status(404).json({ error: 'Account not found' });
         }
 
+        imapIdleService.removeAccount(account.id);
         await account.destroy();
 
         console.log(`[API] Deleted mail account: ${account.email}`);
@@ -1095,7 +1588,7 @@ router.get('/users/agents', authMiddleware, async (req, res) => {
 });
 
 // Reply to email
-router.post('/emails/:id/reply', authMiddleware, async (req, res) => {
+router.post('/emails/:id/reply', authMiddleware, requirePermission(PERMISSIONS.EMAIL_WRITE), async (req, res) => {
     try {
         const { content, isHtml = false, attachments = [], bcc = [], subject } = req.body;
         const emailId = req.params.id;
@@ -1115,81 +1608,17 @@ router.post('/emails/:id/reply', authMiddleware, async (req, res) => {
             return res.status(404).json({ error: 'Mail account not found' });
         }
 
-        // Send email using email sender service
-        const emailSender = require('../services/emailSender');
-        const sendResult = await emailSender.sendReply({
+        const { sendResult, sentEmail } = await sendReplyAndPersist({
             account,
             originalEmail,
             content,
             isHtml,
             attachments,
             bcc,
-            subject, // Pass custom subject
+            subject,
+            actorUserId: req.user?.id || null,
+            source: 'reply_api',
         });
-
-        // Save sent email to database
-        const sentEmail = await Email.create({
-            messageId: sendResult.messageId,
-            accountId: account.id,
-            folder: '已发送', // Sent folder
-            from: account.email,
-            fromName: account.email.split('@')[0],
-            to: originalEmail.from,
-            bcc: bcc.join(','),
-            subject: subject || (originalEmail.subject.startsWith('Re:')
-                ? originalEmail.subject
-                : `Re: ${originalEmail.subject}`),
-            body: content,
-            htmlBody: isHtml ? content : null,
-            preview: stripHtmlTags(content).substring(0, 200),
-            receivedAt: new Date(),
-            sentAt: new Date(),
-            isRead: true,
-            hasAttachment: false,
-            status: 'resolved',
-            direction: 'outgoing',
-            replyTo: originalEmail.id,
-            sentBy: req.user?.id || null, // Use authenticated user
-        });
-
-        // Update original email status and mark as replied.
-        // NOTE: Historically, handlingStatus might be unset for replied emails, causing UI/statistics to show "未处理".
-        // Default to "replied_closed" when reply is sent, but do not overwrite an existing status.
-        const originalEmailUpdates = { status: 'resolved', isReplied: true };
-        if (!originalEmail.handlingStatus) {
-            originalEmailUpdates.handlingStatus = 'replied_closed';
-        }
-        await originalEmail.update(originalEmailUpdates);
-
-        // Sync ticket status with email reply for consistency across "邮件工单" / dashboards.
-        // (Close-without-reply is handled by /emails/:id/close)
-        try {
-            const resolvedAt = sentEmail.sentAt || sentEmail.receivedAt || new Date();
-            const tickets = await EmailTicket.findAll({ where: { emailId: originalEmail.id } });
-
-            for (const ticket of tickets) {
-                if (ticket.status === 'closed') continue;
-
-                const updates = {};
-                if (!ticket.receivedAt) updates.receivedAt = originalEmail.receivedAt;
-                if (ticket.status !== 'resolved') updates.status = 'resolved';
-                if (!ticket.resolvedAt) updates.resolvedAt = resolvedAt;
-
-                const receivedAt = updates.receivedAt || ticket.receivedAt;
-                const finalResolvedAt = updates.resolvedAt || ticket.resolvedAt || resolvedAt;
-
-                if (!ticket.resolutionTime && receivedAt && finalResolvedAt) {
-                    const minutes = Math.max(0, Math.round((new Date(finalResolvedAt) - new Date(receivedAt)) / 60000));
-                    updates.resolutionTime = minutes;
-                }
-
-                if (Object.keys(updates).length > 0) {
-                    await ticket.update(updates);
-                }
-            }
-        } catch (err) {
-            console.error('[API] Failed to sync reply to tickets:', err?.message || err);
-        }
 
         console.log('[API] ✅ Reply sent successfully:', sendResult.messageId);
 
@@ -1231,7 +1660,7 @@ router.get('/addresses/search', authMiddleware, async (req, res) => {
 });
 
 // Forward email
-router.post('/emails/:id/forward', authMiddleware, async (req, res) => {
+router.post('/emails/:id/forward', authMiddleware, requirePermission(PERMISSIONS.EMAIL_WRITE), async (req, res) => {
     try {
         const { to, message = '' } = req.body;
         const emailId = req.params.id;
@@ -1272,7 +1701,7 @@ router.post('/emails/:id/forward', authMiddleware, async (req, res) => {
             folder: '已发送', // Sent folder
             from: account.email,
             fromName: account.email.split('@')[0],
-            to: to.trim(),
+            ...buildManualOutgoingRecipientFields({ to: to.trim() }),
             subject: originalEmail.subject.startsWith('Fwd:')
                 ? originalEmail.subject
                 : `Fwd: ${originalEmail.subject}`,
@@ -1291,6 +1720,31 @@ router.post('/emails/:id/forward', authMiddleware, async (req, res) => {
         // Mark original email as forwarded
         await originalEmail.update({ isForwarded: true });
 
+        try {
+            const tickets = await EmailTicket.findAll({
+                where: { emailId: originalEmail.id },
+                attributes: ['id'],
+                raw: true,
+            });
+
+            if (tickets.length > 0) {
+                await recordProcessingEvents({
+                    emailId: originalEmail.id,
+                    ticketIds: tickets.map(ticket => ticket.id),
+                    actorUserId: req.user?.id ?? null,
+                    eventType: PROCESSING_EVENT_TYPES.FORWARD_SENT,
+                    eventAt: forwardedEmail.sentAt || forwardedEmail.receivedAt || new Date(),
+                    metadata: {
+                        outgoingEmailId: forwardedEmail.id,
+                        messageId: forwardedEmail.messageId,
+                        source: 'forward_api',
+                    },
+                });
+            }
+        } catch (err) {
+            console.error('[API] Failed to record forward processing event:', err.message);
+        }
+
         console.log('[API] ✅ Email forwarded successfully:', sendResult.messageId);
 
         res.json({
@@ -1305,54 +1759,17 @@ router.post('/emails/:id/forward', authMiddleware, async (req, res) => {
 });
 
 // ===== Announcement API =====
-const ANNOUNCEMENT_FILE = require('path').join(__dirname, '../announcement.json');
-
-// Load announcement from JSON file
-function loadAnnouncement() {
-    try {
-        if (require('fs').existsSync(ANNOUNCEMENT_FILE)) {
-            const data = require('fs').readFileSync(ANNOUNCEMENT_FILE, 'utf8');
-            return JSON.parse(data);
-        }
-    } catch (error) {
-        console.error('[Announcement] Error loading:', error);
-    }
-    return { enabled: false, title: '', sections: [], updatedAt: null };
-}
-
-// Save announcement to JSON file
-function saveAnnouncement(data) {
-    try {
-        data.updatedAt = new Date().toISOString();
-        require('fs').writeFileSync(ANNOUNCEMENT_FILE, JSON.stringify(data, null, 2), 'utf8');
-        return true;
-    } catch (error) {
-        console.error('[Announcement] Error saving:', error);
-        return false;
-    }
-}
-
 // GET /api/announcement - Read announcement (public)
 router.get('/announcement', (req, res) => {
     res.json(loadAnnouncement());
 });
 
 // PUT /api/announcement - Update announcement (admin only)
-router.put('/announcement', authMiddleware, async (req, res) => {
+router.put('/announcement', authMiddleware, requirePermission(PERMISSIONS.ANNOUNCEMENT_MANAGE), async (req, res) => {
     try {
-        // Only admin/superadmin can update
-        if (req.user.role !== 'superadmin' && req.user.role !== 'admin') {
-            return res.status(403).json({ error: 'Admin access required' });
-        }
-
         const { enabled, title, popupRule, startDate, endDate, sections } = req.body;
         const data = { enabled, title, popupRule, startDate, endDate, sections };
-
-        if (saveAnnouncement(data)) {
-            res.json({ success: true, data: loadAnnouncement() });
-        } else {
-            res.status(500).json({ error: 'Failed to save announcement' });
-        }
+        res.json({ success: true, data: saveAnnouncement(data) });
     } catch (error) {
         console.error('[API] Update announcement error:', error);
         res.status(500).json({ error: 'Failed to update announcement' });
@@ -1388,7 +1805,7 @@ router.get('/dispute-logs', authMiddleware, async (req, res) => {
             where.senderEmail = { [Op.iLike]: `%${req.query.senderEmail}%` };
         }
 
-        // 按邮箱账户（accountId）过滤
+        // 按业务线（accountId）过滤
         const accountId = req.query.accountId ? parseInt(req.query.accountId) : null;
         const emailWhere = accountId ? { accountId } : {};
 
@@ -1484,12 +1901,8 @@ const crypto = require('crypto');
  * 生成 API Key
  * 格式：{prefix}-{32字节随机hex}
  */
-function generateApiKey(prefix = 'mail') {
+function generateApiKey(prefix = 'account') {
     return `${prefix}-` + crypto.randomBytes(16).toString('hex');
-}
-
-function getApiKeyPrefixByAccountId(accountId) {
-    return `acct${accountId}`;
 }
 
 /**
@@ -1516,7 +1929,7 @@ router.get('/external-api-keys', authMiddleware, requirePermission(PERMISSIONS.S
             }, {
                 model: MailAccount,
                 as: 'account',
-                attributes: ['id', 'email'],
+                attributes: ['id', 'email', 'externalCode'],
             }],
             attributes: ['id', 'name', 'keyPrefix', 'accountId', 'isActive', 'lastUsedAt', 'usageCount', 'createdAt'],
         });
@@ -1542,17 +1955,17 @@ router.post('/external-api-keys', authMiddleware, requirePermission(PERMISSIONS.
         }
         const accountIdNum = Number(accountId);
         if (!Number.isFinite(accountIdNum)) {
-            return res.status(400).json({ error: '邮箱账户不能为空' });
+            return res.status(400).json({ error: '业务线不能为空' });
         }
         const account = await MailAccount.findByPk(accountIdNum);
         if (!account) {
-            return res.status(400).json({ error: '邮箱账户不存在' });
+            return res.status(400).json({ error: '业务线不存在' });
         }
 
-        // 生成新的 API Key（按账户前缀）
-        const rawKey = generateApiKey(getApiKeyPrefixByAccountId(accountIdNum));
+        // 生成新的 API Key（按业务线前缀）
+        const rawKey = generateApiKey(buildApiKeyPrefix(accountIdNum, account.externalCode));
         const keyHash = hashApiKey(rawKey);
-        // 提取前缀用于展示识别（包含账户前缀和部分随机字符）
+        // 提取前缀用于展示识别（包含业务线前缀和部分随机字符）
         const keyPrefix = rawKey.substring(0, 12);
 
         // 保存到数据库
@@ -1644,7 +2057,7 @@ router.get('/external-api-logs', authMiddleware, requirePermission(PERMISSIONS.S
             }, {
                 model: MailAccount,
                 as: 'account',
-                attributes: ['id', 'email'],
+                attributes: ['id', 'email', 'externalCode'],
             }],
         });
 
@@ -1704,3 +2117,8 @@ router.get('/imap-idle/status', authMiddleware, requirePermission(PERMISSIONS.SY
 });
 
 module.exports = router;
+module.exports._internal = {
+    getLatestAutoReplyV3ApprovalSummary,
+    getLatestAutoReplyV3DraftSummary,
+    getLatestLegacyDraftSummary,
+};

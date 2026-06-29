@@ -6,7 +6,9 @@
     "scripts": {
         "start": "node index.js",
         "dev": "nodemon index.js",
-        "test": "node --test --test-force-exit tests/*.test.js"
+        "test": "node --test --test-force-exit tests/*.test.js",
+        "migrate": "node scripts/migrate.js",
+        "preload-thread-summaries": "node scripts/preload-thread-summaries.js"
     },
     "dependencies": {
         "axios": "^1.13.5",

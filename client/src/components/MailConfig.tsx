@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Plus, Edit2, Trash2, RefreshCw, CheckCircle, XCircle, Loader } from 'lucide-react';
 import AnnouncementConfig from './AnnouncementConfig';
+import { suggestExternalCodeFromEmail } from '../utils/apiInfoContext';
 import './MailConfig.css';
 
 interface MailAccount {
@@ -12,6 +13,9 @@ interface MailAccount {
     smtpPort: number;
     username: string;
     isActive: boolean;
+    externalCode: string;
+    externalCodeLocked?: boolean;
+    externalCodeLegacy?: boolean;
 }
 
 interface MailConfigProps {
@@ -59,6 +63,7 @@ export default function MailConfig({ onAccountsChange }: MailConfigProps) {
             smtpPort: 465,
             username: '',
             isActive: true,
+            externalCode: '',
         });
         setShowAddModal(true);
     };
@@ -181,9 +186,9 @@ export default function MailConfig({ onAccountsChange }: MailConfigProps) {
                             accounts.map(account => (
                                 <div key={account.id} className="account-card">
                                     <div className="account-main">
-                                        <div className="account-info">
-                                            <div className="account-email">
-                                                {account.email}
+                                        <div className="account-topline">
+                                            <div className="account-email" title={account.email}>
+                                                <span className="account-email-text">{account.email}</span>
                                                 {account.isActive ? (
                                                     <span className="status-badge active">
                                                         <CheckCircle size={12} />
@@ -196,46 +201,53 @@ export default function MailConfig({ onAccountsChange }: MailConfigProps) {
                                                     </span>
                                                 )}
                                             </div>
-                                            <div className="account-details">
-                                                <div className="detail-row">
-                                                    <span className="detail-label">IMAP:</span>
-                                                    <span className="detail-value">{account.imapHost}:{account.imapPort}</span>
-                                                </div>
-                                                <div className="detail-row">
-                                                    <span className="detail-label">SMTP:</span>
-                                                    <span className="detail-value">{account.smtpHost}:{account.smtpPort}</span>
-                                                </div>
-                                                <div className="detail-row">
-                                                    <span className="detail-label">用户名:</span>
-                                                    <span className="detail-value">{account.username}</span>
-                                                </div>
+
+                                            <div className="account-actions">
+                                                <button
+                                                    className="btn-action"
+                                                    onClick={() => handleSyncAccount(account.id)}
+                                                    disabled={syncing !== null}
+                                                    title="同步邮件"
+                                                >
+                                                    <RefreshCw size={14} className={syncing === account.id ? 'spinning' : ''} />
+                                                    {syncing === account.id ? '同步中' : '同步'}
+                                                </button>
+                                                <button
+                                                    className="btn-action"
+                                                    onClick={() => handleEditAccount(account)}
+                                                    title="编辑"
+                                                >
+                                                    <Edit2 size={14} />
+                                                </button>
+                                                <button
+                                                    className="btn-action danger"
+                                                    onClick={() => handleDeleteAccount(account.id)}
+                                                    title="删除"
+                                                >
+                                                    <Trash2 size={14} />
+                                                </button>
                                             </div>
                                         </div>
 
-                                        <div className="account-actions">
-                                            <button
-                                                className="btn-action"
-                                                onClick={() => handleSyncAccount(account.id)}
-                                                disabled={syncing !== null}
-                                                title="同步邮件"
-                                            >
-                                                <RefreshCw size={14} className={syncing === account.id ? 'spinning' : ''} />
-                                                {syncing === account.id ? '同步中' : '同步'}
-                                            </button>
-                                            <button
-                                                className="btn-action"
-                                                onClick={() => handleEditAccount(account)}
-                                                title="编辑"
-                                            >
-                                                <Edit2 size={14} />
-                                            </button>
-                                            <button
-                                                className="btn-action danger"
-                                                onClick={() => handleDeleteAccount(account.id)}
-                                                title="删除"
-                                            >
-                                                <Trash2 size={14} />
-                                            </button>
+                                        <div className="account-details">
+                                            <div className="detail-row">
+                                                <span className="detail-label">IMAP</span>
+                                                <span className="detail-value" title={`${account.imapHost}:${account.imapPort}`}>
+                                                    {account.imapHost}:{account.imapPort}
+                                                </span>
+                                            </div>
+                                            <div className="detail-row">
+                                                <span className="detail-label">SMTP</span>
+                                                <span className="detail-value" title={`${account.smtpHost}:${account.smtpPort}`}>
+                                                    {account.smtpHost}:{account.smtpPort}
+                                                </span>
+                                            </div>
+                                            <div className="detail-row">
+                                                <span className="detail-label">用户名</span>
+                                                <span className="detail-value" title={account.username}>
+                                                    {account.username}
+                                                </span>
+                                            </div>
                                         </div>
                                     </div>
                                 </div>
@@ -283,6 +295,17 @@ function AccountFormModal({ account, onClose, onSave }: AccountFormModalProps) {
     const [saving, setSaving] = useState(false);
     const [testing, setTesting] = useState(false);
     const [testResult, setTestResult] = useState<'success' | 'error' | null>(null);
+    const externalCodeLocked = Boolean(formData.externalCodeLocked);
+
+    const updateEmail = (email: string) => {
+        setFormData((prev) => {
+            const nextData = { ...prev, email };
+            if (!prev.id && !prev.externalCode) {
+                nextData.externalCode = suggestExternalCodeFromEmail(email);
+            }
+            return nextData;
+        });
+    };
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -412,7 +435,7 @@ function AccountFormModal({ account, onClose, onSave }: AccountFormModalProps) {
                             <input
                                 type="email"
                                 value={formData.email}
-                                onChange={(e) => setFormData({ ...formData, email: e.target.value })}
+                                onChange={(e) => updateEmail(e.target.value)}
                                 placeholder="support@example.com"
                                 required
                             />
@@ -441,6 +464,25 @@ function AccountFormModal({ account, onClose, onSave }: AccountFormModalProps) {
                         />
                         <span className="form-hint">
                             Gmail 需要使用应用专用密码
+                        </span>
+                    </div>
+
+                    <div className="form-group">
+                        <label>外部查询代码 *</label>
+                        <input
+                            type="text"
+                            value={formData.externalCode}
+                            onChange={(e) => setFormData({ ...formData, externalCode: e.target.value.toUpperCase() })}
+                            placeholder="如：SUPPORT / SALES"
+                            disabled={externalCodeLocked}
+                            required
+                        />
+                        <span className="form-hint">
+                            {formData.externalCodeLegacy
+                                ? 'Legacy 业务线代码固定，不允许修改'
+                                : externalCodeLocked
+                                    ? '该账户已有外部 API Key 或调用日志，外部查询代码已锁定'
+                                    : '用于 /api/email-check 的 businessLine 参数，建议保持稳定'}
                         </span>
                     </div>
 

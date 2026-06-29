@@ -11,7 +11,15 @@ const express = require('express');
 const { Email, EmailCategory, MailAccount, AnalyticsReport, sequelize } = require('../models');
 const { Op } = require('sequelize');
 const { authMiddleware } = require('../middleware/auth');
+const { requirePermission, PERMISSIONS } = require('../middleware/permissions');
+const {
+    loadAiConfigForAnalytics,
+    getCustomPrompt,
+    updateCustomPrompt,
+} = require('../services/analyticsPromptConfig');
+const workloadScheduler = require('../services/workloadScheduler');
 const { buildIncomingInboxEmailWhere } = require('../utils/inScope');
+const { assertSafeHttpUrl, getSafeAllowLoopback } = require('../utils/ssrfGuard');
 const {
     buildFallbackSnapshotMeta,
     buildReportSnapshot,
@@ -22,6 +30,187 @@ const crypto = require('crypto');
 
 const router = express.Router();
 const HIDDEN_SYSTEM_CATEGORIES = ['duplicate', 'uncategorized', 'spam'];
+const ANALYSIS_REPORT_SECTION_TITLES = Object.freeze([
+    '1. 数据总览',
+    '2. 重点变化',
+    '3. 问题类型拆解',
+    '4. 产品/运营风险',
+    '5. 建议动作',
+]);
+
+function buildAnalysisReportTitle(accountLabel) {
+    return `# ${accountLabel} 项目周度用户反馈分析报告`;
+}
+
+function sendBusyJson(res, err) {
+    return res.status(503).json({
+        error: err?.message || 'AI provider is busy',
+        code: 'AI_PROVIDER_BUSY',
+        retryable: true,
+    });
+}
+
+async function generateAnalysisAiResponse({
+    candidates,
+    aiPrompt,
+    accountLabel,
+    periodLabel,
+    currentTotal,
+    previousTotal,
+    changeRateStr,
+    categoryList,
+    reportSnapshot,
+    snapshotMeta,
+    runFeature = workloadScheduler.runFeature,
+    fetchImpl = fetch,
+    assertSafeHttpUrlImpl = assertSafeHttpUrl,
+    allowLoopback = getSafeAllowLoopback(),
+    resolveBaseUrlImpl = baseUrl => {
+        if (!baseUrl) return baseUrl;
+        if (process.env.NODE_ENV !== 'production') {
+            return baseUrl.replace(/host\.docker\.internal/g, 'localhost');
+        }
+        return baseUrl;
+    },
+}) {
+    const AI_TIMEOUT_MS = 300000;
+    const MAX_RETRIES = 2;
+
+    try {
+        const generated = await runFeature('analytics_report', {
+            candidates,
+            run: async ({ provider, model }) => {
+                const baseUrl = resolveBaseUrlImpl(provider.baseUrl);
+                const endpoint = baseUrl.includes('/chat/completions') ? baseUrl :
+                    (baseUrl.includes('/v1') ? `${baseUrl.replace(/\/$/, '')}/chat/completions` : `${baseUrl.replace(/\/$/, '')}/v1/chat/completions`);
+                await assertSafeHttpUrlImpl(endpoint, { allowLoopback });
+
+                let lastError = null;
+                let analysisText = '';
+
+                for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+                    try {
+                        if (attempt > 0) {
+                            console.log(`[Analytics] Retrying AI request (attempt ${attempt + 1}/${MAX_RETRIES + 1})...`);
+                        }
+
+                        const controller = new AbortController();
+                        const timeoutId = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
+                        let response;
+                        try {
+                            response = await fetchImpl(endpoint, {
+                                method: 'POST',
+                                headers: {
+                                    'Content-Type': 'application/json',
+                                    'Authorization': `Bearer ${provider.apiKey}`
+                                },
+                                body: JSON.stringify({
+                                    model: model || provider.models?.[0] || 'gpt-3.5-turbo',
+                                    messages: [
+                                    { role: 'system', content: '你是一个专业的产品问题分析师，擅长从用户反馈数据中提取洞察。你正在分析一款面向全球用户的产品或服务的用户反馈数据。' },
+                                        { role: 'user', content: aiPrompt }
+                                    ],
+                                    max_tokens: 2000,
+                                    temperature: 0.7,
+                                    stream: true
+                                }),
+                                signal: controller.signal
+                            });
+                        } finally {
+                            clearTimeout(timeoutId);
+                        }
+
+                        if (!response.ok) {
+                            const errorText = await response.text();
+                            console.error('[Analytics] AI API error:', response.status, errorText);
+                            lastError = new Error(`AI API error: ${response.status}`);
+                            continue;
+                        }
+
+                        analysisText = '';
+                        let responseModel = model;
+                        const reader = response.body;
+                        const decoder = new TextDecoder();
+                        let buffer = '';
+
+                        for await (const chunk of reader) {
+                            buffer += decoder.decode(chunk, { stream: true });
+                            const lines = buffer.split('\n');
+                            buffer = lines.pop() || '';
+
+                            for (const line of lines) {
+                                const trimmed = line.trim();
+                                if (!trimmed || !trimmed.startsWith('data: ')) continue;
+                                const data = trimmed.slice(6);
+                                if (data === '[DONE]') break;
+
+                                try {
+                                    const parsed = JSON.parse(data);
+                                    const content = parsed.choices?.[0]?.delta?.content || '';
+                                    if (content) analysisText += content;
+                                    if (parsed.model && !responseModel) responseModel = parsed.model;
+                                } catch (_parseErr) {
+                                    // Skip malformed SSE payloads
+                                }
+                            }
+                        }
+
+                        if (analysisText) {
+                            console.log(`[Analytics] ✅ 流式生成报告成功，模型: ${responseModel}，长度: ${analysisText.length} 字符`);
+                            return {
+                                analysis: analysisText,
+                                model: responseModel || model,
+                            };
+                        }
+
+                        lastError = new Error('AI 返回内容为空');
+                    } catch (err) {
+                        lastError = err;
+                        console.error(`[Analytics] AI request error (attempt ${attempt + 1}):`, err.message);
+                        if (attempt < MAX_RETRIES) {
+                            await new Promise(resolve => setTimeout(resolve, 1000));
+                        }
+                    }
+                }
+
+                throw lastError || new Error('AI 服务暂时不可用');
+            },
+        });
+
+        return {
+            analysis: generated.analysis,
+            aiGenerated: true,
+            model: generated.model,
+            generatedAt: new Date().toISOString(),
+            reportSnapshot,
+            snapshotMeta,
+        };
+    } catch (err) {
+        if (workloadScheduler.isBusyError(err)) {
+            throw err;
+        }
+
+        console.error('[Analytics] All AI retries failed:', err?.message);
+        return {
+            analysis: generatePlaceholderAnalysis(accountLabel, periodLabel, currentTotal, previousTotal, changeRateStr, categoryList),
+            aiGenerated: false,
+            reportSnapshot,
+            snapshotMeta,
+            error: `AI 服务暂时不可用：${err?.message || '请稍后重试'}`,
+        };
+    }
+}
+
+function buildAnalysisReportStructureGuide() {
+    return [
+        `${buildAnalysisReportTitle('${accountLabel}')}`,
+        ...ANALYSIS_REPORT_SECTION_TITLES.map(title => `## ${title}`),
+    ].join('\n');
+}
+
+function selectAnalysisPromptTemplate(aiConfig, accountId, account) {
+    return aiConfig?.customPrompts?.[accountId] || getDefaultAnalysisPrompt(account);
+}
 
 /**
  * Helper: Get Monday of the week containing the given date
@@ -88,31 +277,31 @@ function calcChangeRate(current, previous) {
 }
 
 /**
- * Helper: Get account label from email
+ * Helper: Get account label from the public account code, falling back to email.
  */
-function getAccountLabel(email) {
+function getAccountLabel(account) {
+    const externalCode = String(account?.externalCode || '').trim();
+    if (externalCode) return externalCode.substring(0, 12).toUpperCase();
+
+    const email = String(account?.email || '').trim();
     if (!email) return 'Unknown';
-    const domain = String(email).split('@')[1] || '';
-    const primaryPart = domain.split('.')[0] || String(email).split('@')[0] || '';
-    const normalized = primaryPart.replace(/[^a-zA-Z0-9]/g, '');
-    if (!normalized) return 'ACCOUNT';
-    return normalized.slice(0, 8).toUpperCase();
+    const domainPart = email.split('@')[1]?.split('.')[0] || '';
+    return domainPart.substring(0, 12).toUpperCase() || email.split('@')[0]?.substring(0, 12)?.toUpperCase() || 'OTHER';
 }
 
 function getAnalysisPromptContext(account) {
-    const email = String(account?.email || '');
-    const accountLabel = getAccountLabel(email);
-    const productName = accountLabel === 'Unknown' ? 'Mail Workspace' : accountLabel;
+    const accountLabel = getAccountLabel(account);
+
     return {
         accountLabel,
-        productName,
-        productAlias: productName,
-        description: `${productName} 邮箱账户的用户反馈分析报告。`,
+        productName: accountLabel,
+        productAlias: accountLabel,
+        description: `${accountLabel} 项目的用户反馈分析。`,
         features: [
-            '邮件收发与会话处理',
-            '问题分类与标签管理',
-            '团队协作与处理流转',
-            '统计分析与趋势追踪'
+            '核心产品功能与使用体验',
+            '账号、登录、订阅或付费相关流程',
+            '服务稳定性与交付质量',
+            '客服响应与问题处理体验'
         ]
     };
 }
@@ -232,30 +421,25 @@ async function getReportStaleness(report) {
     });
 }
 
-function getDisputeKeywords() {
-    const fromEnv = String(process.env.DISPUTE_KEYWORDS || '')
-        .split(',')
-        .map(item => item.trim().toLowerCase())
-        .filter(Boolean);
-
-    if (fromEnv.length > 0) {
-        return fromEnv;
-    }
-
-    return [
-        'chargeback',
-        'dispute',
-        'refund dispute',
-        'bank dispute',
-        'contact bank',
-        'paypal dispute',
-        '拒付',
-        '争议退款',
-        '联系银行',
-    ];
-}
-
-const DISPUTE_KEYWORDS = getDisputeKeywords();
+/**
+ * 争议关键词 - 全球化
+ * 用于检测用户是否表达了发起争议退款的意图
+ */
+const DISPUTE_KEYWORDS = [
+    // 中文
+    '联系银行', '银行争议', '发卡行', '信用卡拒付', '争议退款',
+    '发起争议', '申请拒付', '拒付', '强制退款',
+    // English
+    'chargeback', 'dispute', 'contact bank', 'contact my bank',
+    'card issuer', 'credit card dispute', 'file a dispute',
+    'open a dispute', 'paypal claim', 'paypal dispute', 'bank dispute',
+    // 日本語
+    'チャージバック', '銀行に連絡', 'カード会社',
+    // 한국어
+    '분쟁', '차지백', '카드사',
+    // Español / Deutsch / Français
+    'disputa', 'contracargo', 'rückbuchung', 'litige', 'rétrofacturation',
+];
 
 /**
  * Helper: 检查文本是否包含争议关键词
@@ -438,7 +622,7 @@ router.get('/weekly-report', authMiddleware, async (req, res) => {
 
         // Get account info
         const account = await MailAccount.findByPk(accountIdNum);
-        const accountLabel = account ? getAccountLabel(account.email) : 'Unknown';
+        const accountLabel = account ? getAccountLabel(account) : 'Unknown';
 
         // ========================================
         // Module 1: Weekly Summary Statistics
@@ -804,9 +988,6 @@ router.get('/weekly-report', authMiddleware, async (req, res) => {
 // Custom Prompt Management
 // ========================================
 
-const fs = require('fs');
-const path = require('path');
-
 /**
  * GET /api/analytics/custom-prompt
  * 获取账户的自定义提示词
@@ -818,14 +999,7 @@ router.get('/custom-prompt', authMiddleware, async (req, res) => {
             return res.status(400).json({ error: 'accountId is required' });
         }
 
-        const configPath = path.join(__dirname, '../ai-config.json');
-        let aiConfig = { providers: [], featureAssignment: {}, customPrompts: {} };
-
-        if (fs.existsSync(configPath)) {
-            aiConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-        }
-
-        const customPrompt = aiConfig.customPrompts?.[accountId] || null;
+        const customPrompt = getCustomPrompt(accountId);
 
         res.json({
             prompt: customPrompt,
@@ -841,35 +1015,14 @@ router.get('/custom-prompt', authMiddleware, async (req, res) => {
  * POST /api/analytics/custom-prompt
  * 保存账户的自定义提示词
  */
-router.post('/custom-prompt', authMiddleware, async (req, res) => {
+router.post('/custom-prompt', authMiddleware, requirePermission(PERMISSIONS.RUNTIME_CONFIG_MANAGE), async (req, res) => {
     try {
         const { accountId, prompt } = req.body;
         if (!accountId) {
             return res.status(400).json({ error: 'accountId is required' });
         }
 
-        const configPath = path.join(__dirname, '../ai-config.json');
-        let aiConfig = { providers: [], featureAssignment: {}, customPrompts: {} };
-
-        if (fs.existsSync(configPath)) {
-            aiConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-        }
-
-        // 初始化 customPrompts 对象（如果不存在）
-        if (!aiConfig.customPrompts) {
-            aiConfig.customPrompts = {};
-        }
-
-        // 保存或删除自定义提示词
-        if (prompt && prompt.trim()) {
-            aiConfig.customPrompts[accountId] = prompt.trim();
-        } else {
-            // 空 prompt 表示恢复默认
-            delete aiConfig.customPrompts[accountId];
-        }
-
-        // 写回配置文件
-        fs.writeFileSync(configPath, JSON.stringify(aiConfig, null, 2), 'utf8');
+        updateCustomPrompt(accountId, prompt);
 
         res.json({
             success: true,
@@ -905,12 +1058,13 @@ router.get('/default-prompt', authMiddleware, async (req, res) => {
 function getDefaultAnalysisPrompt(account = null) {
     const context = getAnalysisPromptContext(account);
     const featuresText = context.features.map(feature => `- ${feature}`).join('\n');
+    const reportStructure = buildAnalysisReportStructureGuide();
 
     return `你是一个专业的产品问题分析师。请根据以下用户反馈邮件数据，生成详细的周度问题分析报告。
 
 【重要说明】
 这是 **${context.productAlias}** 的用户反馈分析。${context.description}
-请确保分析内容严格针对当前邮箱账户对应的产品上下文，不要混淆为其他项目。
+请确保分析内容严格针对当前业务线，不要混淆为其他项目。
 同一统计周期内，如果同一个发件人在同一个问题类型下多次来信，必须识别为“同一用户对同一问题的重复跟进”，不要误判为多个独立用户。
 
 【产品背景】
@@ -933,27 +1087,32 @@ ${featuresText}
 
 ---
 
-请基于以上邮件内容进行深度分析，生成报告包含：
+请严格使用以下 Markdown 顶级结构输出，不要新增、删除或重命名顶级章节：
 
-1. **总量变化分析**
-   - 本周邮件量变化原因（节假日、版本更新、活动等）
-   - 与上周对比的显著变化
+${reportStructure}
 
-2. **问题分类详细分析**（重点）
+各章节要求：
+
+1. **数据总览**
+   - 写清统计周期、本期总量、对比期总量、环比变化
+   - 明确邮件量和按发件人去重后的用户量差异
+
+2. **重点变化**
+   - 提炼本期最值得关注的上升/下降问题
+   - 当重复来信占比较高时，说明增长中有多少来自同一用户重复跟进
+
+3. **问题类型拆解**（重点）
    - 对每个主要问题类型进行细分（根据邮件内容归纳子类型）
    - 统计每个子类型的大概数量，并同时区分“邮件量”和“去重用户量”
-   - 识别具体的用户痛点和诉求
-   - 分析问题的根本原因
+   - 识别具体的用户痛点、诉求和可能根因
 
-3. **产品问题洞察**
-   - 基于邮件内容，识别当前产品可能存在的问题
-   - 用户最常遇到的障碍是什么
-   - 哪些功能或流程需要优化
+4. **产品/运营风险**
+   - 基于邮件内容，识别当前业务线产品或运营流程的风险
+   - 说明哪些功能、支付、订阅、生成效果或客服流程需要关注
 
-4. **建议与行动项**
-   - 本周需要重点关注的问题
-   - 产品改进建议
-   - 客服话术建议
+5. **建议动作**
+   - 给出本周需要重点关注的问题
+   - 给出产品改进建议、运营处理建议和客服话术建议
 
 注意：地区分析仅在发现某地区问题量异常集中时才需提及，否则不必分析地区分布。
 注意：当重复来信占比较高时，必须明确指出“总量增长中有多少来自同一用户重复跟进”，避免把重复跟进误写成新问题暴增。
@@ -971,7 +1130,7 @@ ${featuresText}
  * POST /api/analytics/generate-analysis
  * Generate AI analysis report for the specified date range
  */
-router.post('/generate-analysis', authMiddleware, async (req, res) => {
+router.post('/generate-analysis', authMiddleware, requirePermission(PERMISSIONS.ANALYTICS_MANAGE), async (req, res) => {
     try {
         const { weekStart: weekStartParam, weekEnd: weekEndParam, accountId, threshold = 10, model: requestedModel, providerId: requestedProviderId } = req.body;
 
@@ -992,7 +1151,7 @@ router.post('/generate-analysis', authMiddleware, async (req, res) => {
 
         // Get account info
         const account = await MailAccount.findByPk(accountIdNum);
-        const accountLabel = account ? getAccountLabel(account.email) : 'Unknown';
+        const accountLabel = account ? getAccountLabel(account) : 'Unknown';
 
         // Get totals (excluding hidden categories)
         const currentTotal = await Email.count({
@@ -1249,18 +1408,10 @@ router.post('/generate-analysis', authMiddleware, async (req, res) => {
         }
 
         // Load custom prompt if exists, otherwise use default
-        const configPath = path.join(__dirname, '../ai-config.json');
-        let aiConfig = { providers: [], featureAssignment: {}, customPrompts: {} };
-        try {
-            if (fs.existsSync(configPath)) {
-                aiConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-            }
-        } catch (e) {
-            console.error('[Analytics] Failed to load AI config for prompt:', e);
-        }
+        const aiConfig = loadAiConfigForAnalytics();
 
         // 获取自定义或默认提示词模板
-        let promptTemplate = aiConfig.customPrompts?.[accountId] || getDefaultAnalysisPrompt(account);
+        let promptTemplate = selectAnalysisPromptTemplate(aiConfig, accountId, account);
 
         // 替换模板变量
         const aiPrompt = promptTemplate
@@ -1273,45 +1424,21 @@ router.post('/generate-analysis', authMiddleware, async (req, res) => {
             .replace(/\$\{emailContentText\}/g, emailContentText || '(无邮件样本)');
 
 
-        // aiConfig already loaded above for custom prompt
-        // Now find analysis provider
-
-        // Find analysis provider
-        // Priority: 
-        // 1. Explicitly requested provider (if valid)
-        // 2. Provider supporting requested model
-        // 3. Provider supporting default analysis model (gemini-3-pro-preview)
-        // 4. Any active provider
-
-        const DEFAULT_ANALYSIS_MODEL = 'gemini-3-pro-high';
-        let provider = null;
-        let selectedModel = requestedModel;
-
-        // 1. Try requested provider ID
-        if (requestedProviderId) {
-            provider = aiConfig.providers.find(p => p.id === requestedProviderId && p.isActive);
+        let candidates;
+        try {
+            candidates = workloadScheduler.resolveAnalyticsCandidates(aiConfig, {
+                requestedProviderId,
+                requestedModel,
+            });
+        } catch (selectionError) {
+            const statusCode = Number(selectionError.statusCode) || 400;
+            return res.status(statusCode).json({
+                error: selectionError.message || '分析模型选择无效',
+                code: selectionError.code || 'AI_PROVIDER_NOT_ALLOWED',
+            });
         }
 
-        // 2. If valid provider not found yet, try finding one for requested model
-        if (!provider && requestedModel) {
-            provider = aiConfig.providers.find(p => p.isActive && p.models && p.models.includes(requestedModel));
-        }
-
-        // 3. If still no provider, try finding one for default model
-        if (!provider && !requestedModel) {
-            selectedModel = DEFAULT_ANALYSIS_MODEL;
-            provider = aiConfig.providers.find(p => p.isActive && p.models && p.models.includes(DEFAULT_ANALYSIS_MODEL));
-        }
-
-        // 4. Fallback to any active provider
-        if (!provider) {
-            provider = aiConfig.providers.find(p => p.isActive);
-        }
-
-        // Finalize model choice
-        const model = selectedModel || (provider?.models && provider.models.includes(DEFAULT_ANALYSIS_MODEL) ? DEFAULT_ANALYSIS_MODEL : (provider?.models?.[0] || 'gpt-3.5-turbo'));
-
-        if (!provider || !provider.apiKey) {
+        if (!candidates.length) {
             // Return a placeholder analysis if no AI is configured
             return res.json({
                 analysis: generatePlaceholderAnalysis(accountLabel, periodLabel, currentTotal, previousTotal, changeRateStr, categoryList),
@@ -1335,117 +1462,31 @@ router.post('/generate-analysis', authMiddleware, async (req, res) => {
 
         // 使用流式（streaming）调用 AI API，避免代理层 Nginx 网关超时（504）
         // 流式请求下有持续数据流回，不会触发 proxy_read_timeout
-        const baseUrl = resolveBaseUrl(provider.baseUrl);
-        const endpoint = baseUrl.includes('/chat/completions') ? baseUrl :
-            (baseUrl.includes('/v1') ? `${baseUrl.replace(/\/$/, '')}/chat/completions` : `${baseUrl.replace(/\/$/, '')}/v1/chat/completions`);
-
-        const AI_TIMEOUT_MS = 300000; // 300 秒总超时
-        const MAX_RETRIES = 2;
-
-        let lastError = null;
-        let analysisText = '';
-
-        for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-            try {
-                if (attempt > 0) {
-                    console.log(`[Analytics] Retrying AI request (attempt ${attempt + 1}/${MAX_RETRIES + 1})...`);
-                }
-
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
-
-                const response = await fetch(endpoint, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Authorization': `Bearer ${provider.apiKey}`
-                    },
-                    body: JSON.stringify({
-                        model: model || provider.models?.[0] || 'gpt-3.5-turbo',
-                        messages: [
-                            { role: 'system', content: '你是一个专业的产品问题分析师，擅长从用户反馈数据中提取洞察。你正在分析一款面向全球海外用户的音乐AI创作工具的用户反馈数据。' },
-                            { role: 'user', content: aiPrompt }
-                        ],
-                        max_tokens: 2000,
-                        temperature: 0.7,
-                        stream: true
-                    }),
-                    signal: controller.signal
-                });
-                clearTimeout(timeoutId);
-
-                if (!response.ok) {
-                    const errorText = await response.text();
-                    console.error('[Analytics] AI API error:', response.status, errorText);
-                    lastError = new Error(`AI API error: ${response.status}`);
-                    continue;
-                }
-
-                // 流式解析：逐行读取 SSE 数据，拼接 delta.content
-                analysisText = '';
-                let responseModel = model;
-                const reader = response.body;
-                const decoder = new TextDecoder();
-                let buffer = '';
-
-                for await (const chunk of reader) {
-                    buffer += decoder.decode(chunk, { stream: true });
-                    const lines = buffer.split('\n');
-                    // 保留最后一个可能不完整的行
-                    buffer = lines.pop() || '';
-
-                    for (const line of lines) {
-                        const trimmed = line.trim();
-                        if (!trimmed || !trimmed.startsWith('data: ')) continue;
-                        const data = trimmed.slice(6); // 去掉 'data: ' 前缀
-                        if (data === '[DONE]') break;
-
-                        try {
-                            const parsed = JSON.parse(data);
-                            const content = parsed.choices?.[0]?.delta?.content || '';
-                            if (content) analysisText += content;
-                            // 记录模型名（取第一次返回的）
-                            if (parsed.model && !responseModel) responseModel = parsed.model;
-                        } catch (parseErr) {
-                            // 跳过无法解析的行（如心跳等）
-                        }
-                    }
-                }
-
-                if (analysisText) {
-                    console.log(`[Analytics] ✅ 流式生成报告成功，模型: ${responseModel}，长度: ${analysisText.length} 字符`);
-
-                    return res.json({
-                        analysis: analysisText,
-                        aiGenerated: true,
-                        model: responseModel || model,
-                        generatedAt: new Date().toISOString(),
-                        reportSnapshot,
-                        snapshotMeta,
-                    });
-                }
-
-                lastError = new Error('AI 返回内容为空');
-            } catch (err) {
-                lastError = err;
-                console.error(`[Analytics] AI request error (attempt ${attempt + 1}):`, err.message);
-                if (attempt < MAX_RETRIES) {
-                    await new Promise(resolve => setTimeout(resolve, 1000));
-                }
+        try {
+            const payload = await generateAnalysisAiResponse({
+                candidates,
+                aiPrompt,
+                accountLabel,
+                periodLabel,
+                currentTotal,
+                previousTotal,
+                changeRateStr,
+                categoryList,
+                reportSnapshot,
+                snapshotMeta,
+            });
+            return res.json(payload);
+        } catch (err) {
+            if (workloadScheduler.isBusyError(err)) {
+                return sendBusyJson(res, err);
             }
+            throw err;
         }
 
-        // All retries failed
-        console.error('[Analytics] All AI retries failed:', lastError?.message);
-        return res.json({
-            analysis: generatePlaceholderAnalysis(accountLabel, periodLabel, currentTotal, previousTotal, changeRateStr, categoryList),
-            aiGenerated: false,
-            reportSnapshot,
-            snapshotMeta,
-            error: `AI 服务暂时不可用：${lastError?.message || '请稍后重试'}`
-        });
-
     } catch (error) {
+        if (workloadScheduler.isBusyError(error)) {
+            return sendBusyJson(res, error);
+        }
         console.error('[Analytics] Generate analysis error:', error);
         res.status(500).json({ error: '生成分析报告失败' });
     }
@@ -1456,16 +1497,20 @@ router.post('/generate-analysis', authMiddleware, async (req, res) => {
  */
 function generatePlaceholderAnalysis(accountLabel, periodLabel, currentTotal, previousTotal, changeRateStr, categoryList) {
     const trend = currentTotal > previousTotal ? '上升' : (currentTotal < previousTotal ? '下降' : '持平');
-
-    let report = `## ${accountLabel} 邮件问题分析报告\n\n`;
-    report += `### 统计周期: ${periodLabel}\n\n`;
-    report += `### 一、总量变化\n`;
-    report += `本周邮件总量 ${currentTotal} 封，较上周${trend} (${changeRateStr})。\n\n`;
-
-    report += `### 二、问题类型分布\n\n`;
-
     const increased = categoryList.filter(c => c.current > c.previous).slice(0, 5);
     const decreased = categoryList.filter(c => c.current < c.previous).slice(0, 5);
+
+    let report = `${buildAnalysisReportTitle(accountLabel)}\n\n`;
+    report += `## ${ANALYSIS_REPORT_SECTION_TITLES[0]}\n\n`;
+    report += `- 统计周期：${periodLabel}\n`;
+    report += `- 本期邮件总量：${currentTotal} 封\n`;
+    report += `- 对比期邮件总量：${previousTotal} 封\n`;
+    report += `- 环比变化：${changeRateStr}，整体${trend}\n\n`;
+
+    report += `## ${ANALYSIS_REPORT_SECTION_TITLES[1]}\n\n`;
+    if (increased.length === 0 && decreased.length === 0) {
+        report += `- 暂无明显上升或下降的问题类型。\n\n`;
+    }
 
     if (increased.length > 0) {
         report += `**上升的问题类型:**\n`;
@@ -1483,8 +1528,21 @@ function generatePlaceholderAnalysis(accountLabel, periodLabel, currentTotal, pr
         report += `\n`;
     }
 
-    report += `### 三、待完善\n`;
-    report += `此报告为基础统计版本，AI 分析功能需配置 AI 服务后可用。\n`;
+    report += `## ${ANALYSIS_REPORT_SECTION_TITLES[2]}\n\n`;
+    if (categoryList.length > 0) {
+        categoryList.slice(0, 8).forEach(c => {
+            report += `- ${c.displayName}: ${c.current} 封（${c.arrow}${c.change}%）\n`;
+        });
+    } else {
+        report += `- 暂无可分析的问题类型数据。\n`;
+    }
+    report += `\n`;
+
+    report += `## ${ANALYSIS_REPORT_SECTION_TITLES[3]}\n\n`;
+    report += `- 当前为基础统计版本，未调用 AI 深度分析，暂不输出产品/运营风险判断。\n\n`;
+
+    report += `## ${ANALYSIS_REPORT_SECTION_TITLES[4]}\n\n`;
+    report += `- 建议配置可用 AI 分析服务后重新生成，以获得问题根因、风险判断和客服话术建议。\n`;
 
     return report;
 }
@@ -1527,7 +1585,7 @@ router.get('/export', authMiddleware, async (req, res) => {
 
         // Get account info
         const account = await MailAccount.findByPk(accountIdNum);
-        const accountLabel = account ? getAccountLabel(account.email) : 'Unknown';
+        const accountLabel = account ? getAccountLabel(account) : 'Unknown';
 
         // Hidden system categories
         const hiddenSystemCategories = ['duplicate', 'uncategorized', 'spam'];
@@ -1721,7 +1779,7 @@ router.get('/export', authMiddleware, async (req, res) => {
  * POST /api/analytics/save-report
  * 保存分析报告并生成分享链接
  */
-router.post('/save-report', authMiddleware, async (req, res) => {
+router.post('/save-report', authMiddleware, requirePermission(PERMISSIONS.ANALYTICS_MANAGE), async (req, res) => {
     try {
         const { accountId, dateRangeStart, dateRangeEnd, reportData, snapshotMeta, analysis, model } = req.body;
         const userId = req.user?.id;
@@ -1804,7 +1862,7 @@ router.get('/saved-report', authMiddleware, async (req, res) => {
             include: [{
                 model: MailAccount,
                 as: 'account',
-                attributes: ['email'],
+                attributes: ['email', 'externalCode'],
             }],
         });
 
@@ -1813,7 +1871,7 @@ router.get('/saved-report', authMiddleware, async (req, res) => {
         }
 
         // 获取账户标签
-        const accountLabel = report.account ? getAccountLabel(report.account.email) : 'Unknown';
+        const accountLabel = report.account ? getAccountLabel(report.account) : 'Unknown';
         const staleness = await getReportStaleness(report);
 
         res.json({
@@ -1853,7 +1911,7 @@ router.get('/share/:token', authMiddleware, async (req, res) => {
             include: [{
                 model: MailAccount,
                 as: 'account',
-                attributes: ['id', 'email']
+                attributes: ['id', 'email', 'externalCode']
             }]
         });
 
@@ -1908,7 +1966,7 @@ router.get('/share/:token', authMiddleware, async (req, res) => {
         // 返回报告数据
         res.json({
             id: report.id,
-            accountLabel: report.account ? getAccountLabel(report.account.email) : 'Unknown',
+            accountLabel: report.account ? getAccountLabel(report.account) : 'Unknown',
             dateRangeStart: report.dateRangeStart,
             dateRangeEnd: report.dateRangeEnd,
             reportData: reportData,
@@ -1930,7 +1988,7 @@ router.get('/share/:token', authMiddleware, async (req, res) => {
  * PUT /api/analytics/report/:id
  * 更新报告内容（手动编辑）
  */
-router.put('/report/:id', authMiddleware, async (req, res) => {
+router.put('/report/:id', authMiddleware, requirePermission(PERMISSIONS.ANALYTICS_MANAGE), async (req, res) => {
     try {
         const { id } = req.params;
         const { editedAnalysis } = req.body;
@@ -1972,7 +2030,7 @@ router.get('/reports', authMiddleware, async (req, res) => {
             include: [{
                 model: MailAccount,
                 as: 'account',
-                attributes: ['email']
+                attributes: ['email', 'externalCode']
             }],
             order: [['createdAt', 'DESC']],
             limit: 50
@@ -1982,7 +2040,7 @@ router.get('/reports', authMiddleware, async (req, res) => {
         for (const report of reports) {
             result.push({
                 id: report.id,
-                accountLabel: report.account ? getAccountLabel(report.account.email) : 'Unknown',
+                accountLabel: report.account ? getAccountLabel(report.account) : 'Unknown',
                 dateRangeStart: report.dateRangeStart,
                 dateRangeEnd: report.dateRangeEnd,
                 shareToken: report.shareToken,
@@ -2007,7 +2065,7 @@ router.get('/reports', authMiddleware, async (req, res) => {
  * DELETE /api/analytics/report/:id
  * 删除报告
  */
-router.delete('/report/:id', authMiddleware, async (req, res) => {
+router.delete('/report/:id', authMiddleware, requirePermission(PERMISSIONS.ANALYTICS_MANAGE), async (req, res) => {
     try {
         const { id } = req.params;
 
@@ -2032,4 +2090,12 @@ module.exports._internal = {
     normalizeSender,
     buildCategoryDedupeMap,
     mergeCategoryDedupeStats,
+    ANALYSIS_REPORT_SECTION_TITLES,
+    buildAnalysisReportTitle,
+    getAccountLabel,
+    getAnalysisPromptContext,
+    getDefaultAnalysisPrompt,
+    generateAnalysisAiResponse,
+    generatePlaceholderAnalysis,
+    selectAnalysisPromptTemplate,
 };

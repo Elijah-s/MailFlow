@@ -51,6 +51,25 @@
         visibility 0.35s;
 }
 
+.reply-editor-modal.faq-enabled {
+    width: min(1280px, 94vw);
+    max-width: 94vw;
+    flex-direction: row;
+}
+
+.reply-editor-compose-pane {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.reply-editor-modal.faq-enabled .reply-editor-compose-pane {
+    flex: 1 1 860px;
+    min-width: 720px;
+}
+
 /* Modal minimized state - shrink and move to bottom right */
 .reply-editor-modal.modal-minimized {
     opacity: 0;
@@ -333,6 +352,21 @@
 }
 
 /* Editor Body - Tiptap specific */
+.reply-editor-main {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    min-height: 0;
+}
+
+.reply-editor-main-pane {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
 .reply-editor-body {
     flex: 1;
     overflow-y: auto;
@@ -474,17 +508,19 @@
 }
 
 .btn-send {
-    background: linear-gradient(135deg, var(--accent-gold) 0%, #D4AF37 100%);
-    border: 1px solid transparent;
-    color: #000;
-    box-shadow: 0 2px 8px rgba(212, 175, 55, 0.25);
+    background: var(--accent);
+    border: 1px solid var(--accent);
+    color: var(--accent-contrast);
+    box-shadow: 0 2px 8px oklch(52% 0.14 268 / 0.18);
     font-weight: 600;
 }
 
 
 .btn-send:hover:not(:disabled) {
     transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(212, 175, 55, 0.4);
+    background: var(--accent-deep);
+    border-color: var(--accent-deep);
+    box-shadow: 0 4px 12px oklch(52% 0.14 268 / 0.24);
 }
 
 .btn-send:disabled {
@@ -568,13 +604,16 @@
 
 /* AI Polish Features */
 .btn-ai-polish {
-    color: var(--accent-gold) !important;
+    color: var(--accent) !important;
     position: relative;
     overflow: hidden;
+    background: var(--accent-light) !important;
+    border-color: color-mix(in oklch, var(--accent) 22%, transparent) !important;
 }
 
 .btn-ai-polish:hover {
-    background: rgba(212, 175, 55, 0.15) !important;
+    background: color-mix(in oklch, var(--accent-light) 72%, var(--bg-hover)) !important;
+    border-color: color-mix(in oklch, var(--accent) 36%, transparent) !important;
 }
 
 /* Polish Dropdown */
@@ -678,16 +717,22 @@
 
 .comparison-actions {
     display: flex;
-    gap: 12px;
+    gap: 4px;
     justify-content: flex-end;
     flex-shrink: 0;
     align-items: center;
+    padding: 3px;
+    background: color-mix(in oklch, var(--bg-panel) 92%, var(--bg-sidebar));
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    box-shadow: inset 0 1px 0 color-mix(in oklch, white 42%, transparent);
 }
 
 .polish-comparison .comparison-actions button {
-    height: 36px;
-    padding: 0 16px;
-    border-radius: 8px;
+    height: 32px;
+    min-width: 82px;
+    padding: 0 14px;
+    border-radius: 9px;
     font-size: 13px;
     font-weight: 600;
     line-height: 1;
@@ -696,9 +741,12 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
+    gap: 7px;
     box-sizing: border-box;
-    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+    border: 1px solid transparent;
+    background: transparent;
+    box-shadow: none;
+    transition: background 0.18s ease, border-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
 }
 
 .polish-comparison .comparison-actions button svg {
@@ -706,33 +754,31 @@
 }
 
 .polish-comparison .comparison-actions button:hover:not(:disabled) {
-    transform: translateY(-1px);
+    transform: none;
 }
 
 .polish-comparison .comparison-actions button:disabled {
-    opacity: 0.6;
+    opacity: 0.72;
     cursor: not-allowed;
     transform: none;
 }
 
 .polish-comparison .comparison-actions .btn-repolish {
-    background: rgba(197, 160, 89, 0.10);
-    border: 1px solid rgba(197, 160, 89, 0.35);
-    color: var(--accent-gold);
-    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+    min-width: 108px;
+    background: var(--accent-light);
+    border-color: color-mix(in oklch, var(--accent) 24%, transparent);
+    color: var(--accent);
 }
 
 .polish-comparison .comparison-actions .btn-repolish:hover:not(:disabled) {
-    background: rgba(197, 160, 89, 0.16);
-    border-color: rgba(197, 160, 89, 0.55);
-    box-shadow: 0 6px 16px rgba(197, 160, 89, 0.18);
+    background: color-mix(in oklch, var(--accent-light) 70%, var(--bg-hover));
+    border-color: color-mix(in oklch, var(--accent) 38%, transparent);
 }
 
 .polish-comparison .comparison-actions .btn-cancel {
-    background: transparent;
-    border: 1px solid var(--border-subtle);
+    background: var(--bg-panel);
+    border-color: var(--border-subtle);
     color: var(--text-secondary);
-    box-shadow: none;
 }
 
 .polish-comparison .comparison-actions .btn-cancel:hover:not(:disabled) {
@@ -742,20 +788,23 @@
 }
 
 .polish-comparison .comparison-actions .btn-apply {
-    background: linear-gradient(135deg, var(--accent-gold) 0%, #B8860B 100%);
-    border: 1px solid transparent;
-    color: #000;
-    box-shadow: 0 4px 14px rgba(212, 175, 55, 0.22);
+    min-width: 104px;
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-contrast);
+    box-shadow: 0 2px 8px var(--accent-muted);
 }
 
 .polish-comparison .comparison-actions .btn-apply:hover:not(:disabled) {
-    box-shadow: 0 8px 22px rgba(212, 175, 55, 0.30);
-    filter: brightness(1.05);
+    background: var(--accent-deep);
+    border-color: var(--accent-deep);
+    box-shadow: 0 4px 12px var(--accent-muted);
+    filter: none;
 }
 
 .btn-apply {
-    background: linear-gradient(135deg, var(--accent-gold) 0%, #B8860B 100%);
-    color: #000;
+    background: linear-gradient(135deg, var(--accent) 0%, var(--accent-deep) 100%);
+    color: var(--accent-contrast);
     border: none;
     padding: 0 20px;
     border-radius: 6px;
@@ -770,13 +819,13 @@
     gap: 8px;
     height: 36px;
     transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-    box-shadow: 0 4px 6px rgba(0, 0, 0, 0.2);
+    box-shadow: 0 4px 14px var(--accent-muted);
 }
 
 .btn-apply:hover {
     transform: translateY(-1px);
-    box-shadow: 0 6px 15px rgba(212, 175, 55, 0.4);
-    filter: brightness(1.1);
+    box-shadow: 0 8px 22px var(--accent-muted);
+    filter: brightness(1.08);
 }
 
 /* ============================================
@@ -888,6 +937,18 @@
     max-width: 98vw;
 }
 
+@media (max-width: 1180px) {
+    .reply-editor-modal.faq-enabled {
+        width: 980px;
+        max-width: 96vw;
+        flex-direction: column;
+    }
+
+    .reply-editor-modal.faq-enabled .reply-editor-compose-pane {
+        min-width: 0;
+    }
+}
+
 /* Scrollbar Customization */
 .reply-editor-body::-webkit-scrollbar,
 .attachments-list::-webkit-scrollbar,
@@ -918,8 +979,9 @@
     left: 0;
     right: 0;
     bottom: 0;
-    background: rgba(0, 0, 0, 0.8);
-    backdrop-filter: blur(4px);
+    background: color-mix(in oklch, var(--text-primary) 38%, transparent);
+    backdrop-filter: blur(6px) saturate(0.92);
+    -webkit-backdrop-filter: blur(6px) saturate(0.92);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -929,24 +991,59 @@
 
 .confirm-dialog {
     background: var(--bg-panel);
-    border: 1px solid var(--border-subtle);
-    border-radius: 12px;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
-    width: 400px;
+    border: 1px solid var(--border-strong);
+    border-radius: 18px;
+    box-shadow: 0 24px 70px color-mix(in oklch, var(--text-primary) 22%, transparent);
+    width: 430px;
     max-width: 90%;
     animation: scaleIn 0.2s ease;
+    overflow: hidden;
 }
 
 .confirm-dialog-header {
-    padding: 16px 20px;
+    padding: 18px 20px 16px;
     border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background:
+        linear-gradient(135deg, var(--accent-light), transparent 62%),
+        var(--bg-panel);
+}
+
+.confirm-dialog-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    background: var(--accent-light);
+    color: var(--accent);
+    border: 1px solid color-mix(in oklch, var(--accent) 26%, transparent);
+}
+
+.confirm-dialog-title-block {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+}
+
+.confirm-dialog-title {
     font-size: 16px;
-    font-weight: 600;
+    font-weight: 700;
     color: var(--text-primary);
 }
 
+.confirm-dialog-subtitle {
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
 .confirm-dialog-body {
-    padding: 20px;
+    padding: 18px 20px 4px;
 }
 
 .confirm-dialog-body p {
@@ -956,50 +1053,71 @@
 }
 
 .confirm-dialog-info {
-    background: var(--bg-core);
+    background: color-mix(in oklch, var(--bg-core) 82%, var(--bg-panel));
     border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-    padding: 12px;
+    border-radius: 12px;
+    padding: 4px 12px;
     font-size: 13px;
     color: var(--text-secondary);
 }
 
-.confirm-dialog-info div {
-    padding: 4px 0;
+.confirm-dialog-row {
+    display: grid;
+    grid-template-columns: 68px minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border-subtle);
 }
 
-.confirm-dialog-info strong {
-    color: var(--text-tertiary);
-    margin-right: 8px;
+.confirm-dialog-row:last-child {
+    border-bottom: none;
+}
+
+.confirm-dialog-row strong {
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.confirm-dialog-row span {
+    min-width: 0;
+    color: var(--text-primary);
+    line-height: 1.5;
+    word-break: break-word;
 }
 
 .confirm-dialog-actions {
-    padding: 16px 20px;
-    border-top: 1px solid var(--border-subtle);
+    padding: 18px 20px 20px;
     display: flex;
     justify-content: flex-end;
-    gap: 12px;
+    gap: 10px;
 }
 
 .btn-confirm-send {
-    background: linear-gradient(135deg, #22c55e 0%, #16a34a 100%);
-    border: none;
-    color: white;
-    padding: 10px 20px;
-    border-radius: 6px;
+    height: 36px;
+    min-width: 108px;
+    background: var(--accent);
+    border: 1px solid var(--accent);
+    color: var(--accent-contrast);
+    padding: 0 18px;
+    border-radius: 9px;
     font-weight: 600;
-    font-size: 14px;
+    font-size: 13px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 8px;
-    transition: all 0.2s;
+    transition: background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
     white-space: nowrap;
+    box-shadow: 0 2px 8px var(--accent-muted);
 }
 
 .btn-confirm-send:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(34, 197, 94, 0.4);
+    background: var(--accent-deep);
+    border-color: var(--accent-deep);
+    box-shadow: 0 4px 12px var(--accent-muted);
 }
 
 @keyframes fadeIn {

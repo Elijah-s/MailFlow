@@ -30,7 +30,7 @@
     background: linear-gradient(135deg, var(--accent-gold), var(--accent-gold-dim));
     border: none;
     border-radius: 6px;
-    color: #000;
+    color: var(--accent-contrast);
     font-size: var(--font-sm);
     font-weight: 500;
     cursor: pointer;

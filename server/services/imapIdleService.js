@@ -19,13 +19,26 @@ const { MailAccount } = require('../models');
 const IDLE_REFRESH_INTERVAL_MS = 25 * 60 * 1000; // 25 minutes (RFC 2177: must be < 29 min)
 const RECONNECT_DELAY_MS = 30 * 1000; // 30 seconds
 const MAX_RECONNECT_ATTEMPTS = 5;
+const IDLE_SYNC_WINDOW_MESSAGES = 20;
 const ALLOW_SELF_SIGNED_CERTS = process.env.ALLOW_SELF_SIGNED_CERTS !== 'false';
+
+function readMailboxTotal(connection) {
+    const total = Number.parseInt(String(connection?.imap?.box?.messages?.total ?? ''), 10);
+    return Number.isFinite(total) && total >= 0 ? total : null;
+}
+
+function setKnownInboxTotal(state, connection) {
+    const total = readMailboxTotal(connection);
+    if (total !== null) state.knownInboxTotal = total;
+    return total;
+}
 
 class ImapIdleService {
     constructor() {
         this.connections = new Map(); // accountId -> ConnectionState
         this.isRunning = false;
         this.imapSyncService = null; // Will be set after initialization
+        this.imapConnect = imaps.connect;
     }
 
     /**
@@ -80,6 +93,32 @@ class ImapIdleService {
     }
 
     /**
+     * Reconcile a single account after create/update
+     */
+    async syncAccount(account) {
+        if (!this.isRunning || !account) return;
+
+        if (!account.isActive) {
+            this.removeAccount(account.id);
+            return;
+        }
+
+        await this.startIdleForAccount(account);
+    }
+
+    /**
+     * Remove a single account connection after delete/disable
+     */
+    removeAccount(accountId) {
+        const state = this.connections.get(accountId);
+        if (!state) return false;
+
+        this.cleanupConnection(state);
+        this.connections.delete(accountId);
+        return true;
+    }
+
+    /**
      * Start IDLE monitoring for a single account
      */
     async startIdleForAccount(account) {
@@ -95,10 +134,15 @@ class ImapIdleService {
             accountEmail: account.email,
             connection: null,
             idleRefreshTimer: null,
+            reconnectTimer: null,
+            initialMailEventTimer: null,
+            initialSyncTimer: null,
             reconnectAttempts: 0,
             isConnecting: false,
             lastActivity: Date.now(),
             initialMailEventReceived: false, // Skip first onmail event (returns total count)
+            suppressNextMailEvent: false,
+            knownInboxTotal: null,
         };
 
         this.connections.set(accountId, state);
@@ -140,7 +184,7 @@ class ImapIdleService {
         try {
             console.log(`[IMAP IDLE] Connecting to ${account.imapHost} for ${account.email}...`);
 
-            const connection = await imaps.connect(config);
+            const connection = await this.imapConnect(config);
 
             // Attach error handler to prevent uncaught exceptions
             connection.on('error', (err) => {
@@ -168,6 +212,7 @@ class ImapIdleService {
 
             // Open INBOX for IDLE monitoring
             await connection.openBox('INBOX');
+            setKnownInboxTotal(state, connection);
 
             state.connection = connection;
             state.isConnecting = false;
@@ -179,18 +224,21 @@ class ImapIdleService {
             // Mark that we've completed initial connection
             // The first onmail event returns total mailbox count, not new mail count
             // We skip it by setting this flag after a short delay
-            setTimeout(() => {
+            state.initialMailEventTimer = setTimeout(() => {
                 state.initialMailEventReceived = true;
             }, 2000);
 
             // Trigger an initial incremental sync after connection
             // This ensures we catch any emails that arrived while IDLE was not running
-            setTimeout(() => {
+            state.initialSyncTimer = setTimeout(() => {
                 if (this.imapSyncService && this.isRunning) {
-                    console.log(`[IMAP IDLE] ${account.email}: Triggering initial sync after connection...`);
-                    this.imapSyncService.enqueueSync(account, 5, {
-                        incrementalOnly: false, // Allow full incremental scan with overlap
+                    console.log(`[IMAP IDLE] ${account.email}: Triggering initial INBOX catch-up after connection...`);
+                    this.imapSyncService.enqueueSync(account, 8, {
+                        incrementalOnly: true,
+                        folders: ['INBOX'],
+                        maxNewMessages: IDLE_SYNC_WINDOW_MESSAGES,
                         skipOverlapScan: false,
+                        source: 'idle_initial',
                     });
                 }
             }, 5000); // Wait 5 seconds after connection before syncing
@@ -215,10 +263,22 @@ class ImapIdleService {
         // It returns the total mailbox count, not new mail count
         if (!state.initialMailEventReceived) {
             console.log(`[IMAP IDLE] ${account.email}: Skipping initial mail event (${numNewMail} total emails)`);
+            const total = Number.parseInt(String(numNewMail ?? ''), 10);
+            if (Number.isFinite(total) && total >= 0) state.knownInboxTotal = total;
             return;
         }
 
-        console.log(`[IMAP IDLE] 📬 ${account.email}: ${numNewMail} new mail(s) arrived`);
+        const reportedCount = Number.parseInt(String(numNewMail ?? ''), 10);
+        if (state.suppressNextMailEvent) {
+            state.suppressNextMailEvent = false;
+            const knownTotal = Number.isFinite(state.knownInboxTotal) ? state.knownInboxTotal : null;
+            if (knownTotal !== null && reportedCount === knownTotal) {
+                console.log(`[IMAP IDLE] ${account.email}: Ignoring post-refresh mailbox total event (${reportedCount})`);
+                return;
+            }
+        }
+
+        console.log(`[IMAP IDLE] 📬 ${account.email}: ${numNewMail} mail event received`);
 
         if (!this.imapSyncService) {
             console.warn('[IMAP IDLE] ImapSyncService not set, cannot fetch new mails');
@@ -227,17 +287,19 @@ class ImapIdleService {
 
         // Use sync queue with high priority (10) for IDLE-triggered syncs
         // This ensures new mail is synced even if a scheduled sync is in progress
-        // Skip overlap scan to avoid timeout - IDLE already notified us of new mail
+        // Fetch a bounded INBOX window; providers may report mailbox totals instead of exact deltas.
         const enqueued = this.imapSyncService.enqueueSync(account, 10, {
             incrementalOnly: true,
-            maxNewMessages: numNewMail, // Only fetch the new mails notified by IDLE
-            skipOverlapScan: true, // Skip overlap scan to avoid timeout on slow IMAP servers
+            folders: ['INBOX'],
+            maxNewMessages: IDLE_SYNC_WINDOW_MESSAGES,
+            skipOverlapScan: false,
+            source: 'idle',
         });
 
         if (enqueued) {
-            console.log(`[IMAP IDLE] ✓ ${account.email}: Sync request enqueued (${numNewMail} new mails, skip overlap)`);
+            console.log(`[IMAP IDLE] ✓ ${account.email}: INBOX sync request enqueued (window=${IDLE_SYNC_WINDOW_MESSAGES})`);
         } else {
-            console.log(`[IMAP IDLE] ${account.email}: Sync already queued or in progress`);
+            console.log(`[IMAP IDLE] ${account.email}: Sync already queued or in progress; existing request updated when possible`);
         }
     }
 
@@ -256,6 +318,8 @@ class ImapIdleService {
                 // Close and reopen the box to refresh IDLE
                 await state.connection.closeBox(false);
                 await state.connection.openBox('INBOX');
+                setKnownInboxTotal(state, state.connection);
+                state.suppressNextMailEvent = true;
                 state.lastActivity = Date.now();
                 console.log(`[IMAP IDLE] ${account.email}: IDLE refreshed`);
 
@@ -286,7 +350,7 @@ class ImapIdleService {
         const delay = RECONNECT_DELAY_MS * state.reconnectAttempts;
         console.log(`[IMAP IDLE] ${account.email}: Reconnecting in ${delay / 1000}s (attempt ${state.reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})`);
 
-        setTimeout(() => {
+        state.reconnectTimer = setTimeout(() => {
             if (this.isRunning) {
                 this.connect(account, state).catch(err => {
                     console.error(`[IMAP IDLE] ${account.email}: Reconnect failed:`, err.message);
@@ -300,6 +364,8 @@ class ImapIdleService {
      */
     cleanupConnection(state) {
         this.clearIdleRefreshTimer(state);
+        this.clearReconnectTimer(state);
+        this.clearInitialTimers(state);
 
         if (state.connection) {
             try {
@@ -318,6 +384,31 @@ class ImapIdleService {
         if (state.idleRefreshTimer) {
             clearTimeout(state.idleRefreshTimer);
             state.idleRefreshTimer = null;
+        }
+    }
+
+    /**
+     * Clear reconnect timer
+     */
+    clearReconnectTimer(state) {
+        if (state.reconnectTimer) {
+            clearTimeout(state.reconnectTimer);
+            state.reconnectTimer = null;
+        }
+    }
+
+    /**
+     * Clear initial connection timers
+     */
+    clearInitialTimers(state) {
+        if (state.initialMailEventTimer) {
+            clearTimeout(state.initialMailEventTimer);
+            state.initialMailEventTimer = null;
+        }
+
+        if (state.initialSyncTimer) {
+            clearTimeout(state.initialSyncTimer);
+            state.initialSyncTimer = null;
         }
     }
 
@@ -349,3 +440,8 @@ class ImapIdleService {
 const imapIdleService = new ImapIdleService();
 
 module.exports = imapIdleService;
+module.exports._internal = {
+    IDLE_SYNC_WINDOW_MESSAGES,
+    readMailboxTotal,
+    setKnownInboxTotal,
+};

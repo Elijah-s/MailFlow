@@ -1,14 +1,18 @@
-import { useMemo, useState, useEffect, useRef } from 'react';
-import { BarChart3, FileText, RefreshCw, Clock, CheckCircle, AlertCircle, Pause, User, Tag, ChevronDown, Check, Users, Activity, ArrowRight, RotateCw, AtSign, X, Copy, MessageCircle, Reply, StickyNote, Shield, PieChart as PieChartIcon, Loader, Info, AlertTriangle, Search, ChevronLeft, ChevronRight, Key, Trash2, Plus, Zap, Inbox } from 'lucide-react';
+import { useCallback, useMemo, useState, useEffect, useRef } from 'react';
+import { BarChart3, FileText, RefreshCw, Clock, CheckCircle, AlertCircle, Pause, User, Tag, ChevronDown, Check, Users, Activity, ArrowRight, RotateCw, AtSign, X, Copy, MessageCircle, Reply, StickyNote, Shield, PieChart as PieChartIcon, Loader, Info, AlertTriangle, Search, ChevronLeft, ChevronRight, Key, Trash2, Plus, Zap } from 'lucide-react';
 import { api } from '../api/client';
 import AnalyticsModule from './AnalyticsModule';
 import TokenUsageModule from './TokenUsageModule';
+import QualityReviewModule from './QualityReviewModule';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar, Cell, LineChart, Line, PieChart, Pie, Legend } from 'recharts';
 import DOMPurify from 'dompurify';
 import CategorySelector from './CategorySelector';
 import StatusSelector from './StatusSelector';
 import DateRangePicker from './DateRangePicker';
+import { buildApiInfoContext } from '../utils/apiInfoContext';
 import './Dashboard.css';
+
+const EXTERNAL_API_LOG_PAGE_SIZE = 20;
 
 // Types
 type HandlingStatus = 'replied_closed' | 'replied_followup' | 'pending_verification' | 'on_hold';
@@ -43,6 +47,11 @@ interface Ticket {
         id: number;
         displayName: string;
     };
+    handler?: {
+        id: number;
+        displayName: string;
+    } | null;
+    handlerSource?: 'reply' | 'assignment' | 'event' | null;
 }
 
 interface Category {
@@ -51,6 +60,11 @@ interface Category {
     displayName: string;
     color: string;
 }
+
+const isHandledByReplyProcess = (email?: { isReplied?: boolean; handlingStatus?: string | null } | null) => {
+    if (!email) return false;
+    return Boolean(email.isReplied) || ['replied_closed', 'replied_followup', 'on_hold'].includes(email.handlingStatus || '');
+};
 
 
 // Helper component for email copy functionality
@@ -106,7 +120,7 @@ const EmailCopyCell = ({ rawFrom }: { rawFrom: string | undefined }) => {
     );
 };
 
-type DashboardModule = 'overview' | 'tickets' | 'agent-stats' | 'analytics' | 'dispute-logs' | 'api-info' | 'token-usage' | 'chat';
+type DashboardModule = 'overview' | 'tickets' | 'agent-stats' | 'analytics' | 'quality-review' | 'dispute-logs' | 'api-info' | 'token-usage' | 'chat';
 
 const formatNumber = (num: number) => new Intl.NumberFormat('en-US').format(num);
 
@@ -115,8 +129,8 @@ function getShortLabelFromEmail(email: string): string {
     try {
         const domain = email.split('@')[1];
         if (!domain) return '??';
-        const mainPart = domain.split('.')[0].replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
-        return mainPart.slice(0, 8) || 'ACCOUNT';
+        const mainPart = domain.split('.')[0].toLowerCase();
+        return mainPart.slice(0, 3).toUpperCase();
     } catch {
         return '??';
     }
@@ -125,21 +139,25 @@ function getShortLabelFromEmail(email: string): string {
 interface MailAccount {
     id: number;
     email: string;
+    externalCode: string;
+    externalCodeLocked?: boolean;
+    externalCodeLegacy?: boolean;
 }
 
 interface DashboardProps {
     userRole?: 'superadmin' | 'admin' | 'agent';
     userDepartment?: string;
+    onOpenEmail?: (emailId: number, accountId: number) => void;
 }
 
-export default function Dashboard({ userRole = 'admin', userDepartment }: DashboardProps) {
+export default function Dashboard({ userRole = 'admin', userDepartment, onOpenEmail }: DashboardProps) {
     // superadmin、运营组、支持组都有管理权限（兼容旧 admin 角色）
     const isAdmin = userRole === 'superadmin' || userRole === 'admin' ||
         userDepartment === 'operations' || userDepartment === 'support';
+    const canAccessQualityReview = userRole === 'superadmin' || userDepartment === 'support';
     // Non-admin users default to tickets module, admin users default to overview
     const [activeModule, setActiveModule] = useState<DashboardModule>(isAdmin ? 'overview' : 'tickets');
     const [accounts, setAccounts] = useState<MailAccount[]>([]);
-    const [accountsLoaded, setAccountsLoaded] = useState(false);
     const [selectedAccountId, setSelectedAccountId] = useState<number | null>(null);
     const [isAccountDropdownOpen, setIsAccountDropdownOpen] = useState(false);
     const accountDropdownRef = useRef<HTMLDivElement>(null);
@@ -157,19 +175,22 @@ export default function Dashboard({ userRole = 'admin', userDepartment }: Dashbo
                     // Sort by ID ascending (account 1, 2, 3...)
                     const sortedData = data.sort((a: MailAccount, b: MailAccount) => a.id - b.id);
                     setAccounts(sortedData);
-                    // Default to the first configured account
+                    // Default to the first configured account.
                     if (sortedData.length > 0 && selectedAccountId === null) {
                         setSelectedAccountId(sortedData[0].id);
                     }
                 }
             } catch (error) {
                 console.error('Failed to load accounts:', error);
-            } finally {
-                setAccountsLoaded(true);
             }
         };
         loadAccounts();
     }, [selectedAccountId]);
+
+    const selectedAccount = useMemo(
+        () => accounts.find(account => account.id === selectedAccountId) ?? null,
+        [accounts, selectedAccountId]
+    );
 
     // Close dropdown when clicking outside
     useEffect(() => {
@@ -258,6 +279,16 @@ export default function Dashboard({ userRole = 'admin', userDepartment }: Dashbo
                             {activeModule === 'analytics' && <div className="active-indicator" />}
                         </button>
                     )}
+                    {canAccessQualityReview && (
+                        <button
+                            className={`nav-item ${activeModule === 'quality-review' ? 'active' : ''}`}
+                            onClick={() => setActiveModule('quality-review')}
+                        >
+                            <Shield size={18} />
+                            <span>质检队列</span>
+                            {activeModule === 'quality-review' && <div className="active-indicator" />}
+                        </button>
+                    )}
                     {/* 争议查询 - 所有人可见 */}
                     <button
                         className={`nav-item ${activeModule === 'dispute-logs' ? 'active' : ''}`}
@@ -304,26 +335,20 @@ export default function Dashboard({ userRole = 'admin', userDepartment }: Dashbo
             </aside>
 
             <main className="dashboard-main">
-                {accountsLoaded && accounts.length === 0 ? (
-                    <div className="empty-state" style={{ padding: '120px 40px' }}>
-                        <Inbox size={48} style={{ opacity: 0.3, marginBottom: '16px' }} />
-                        <h3 style={{ color: 'var(--text-secondary)', marginBottom: '8px' }}>暂无邮箱账户</h3>
-                        <p style={{ color: 'var(--text-muted)', fontSize: '14px' }}>
-                            请先在「邮箱配置」中添加至少一个邮箱账户
-                        </p>
-                    </div>
-                ) : (
-                    <>
-                        {activeModule === 'overview' && <OverviewModule accountId={selectedAccountId} />}
-                        {activeModule === 'tickets' && <TicketsModule accountId={selectedAccountId} userRole={userRole} userDepartment={userDepartment} />}
-                        {activeModule === 'agent-stats' && <AgentStatsModule accountId={selectedAccountId} />}
-                        {activeModule === 'analytics' && <AnalyticsModule accountId={selectedAccountId} />}
-                        {activeModule === 'dispute-logs' && <DisputeLogsModule accountId={selectedAccountId} />}
-                        {activeModule === 'api-info' && <ApiInfoModule accountId={selectedAccountId} accounts={accounts} />}
-                        {activeModule === 'token-usage' && <TokenUsageModule />}
-                        {activeModule === 'chat' && <ChatModule />}
-                    </>
+                {activeModule === 'overview' && <OverviewModule accountId={selectedAccountId} />}
+                {activeModule === 'tickets' && <TicketsModule accountId={selectedAccountId} userRole={userRole} userDepartment={userDepartment} />}
+                {activeModule === 'agent-stats' && <AgentStatsModule accountId={selectedAccountId} />}
+                {activeModule === 'analytics' && <AnalyticsModule accountId={selectedAccountId} />}
+                {activeModule === 'quality-review' && canAccessQualityReview && (
+                    <QualityReviewModule
+                        accountId={selectedAccountId}
+                        onOpenEmail={onOpenEmail || (() => {})}
+                    />
                 )}
+                {activeModule === 'dispute-logs' && <DisputeLogsModule accountId={selectedAccountId} />}
+                {activeModule === 'api-info' && <ApiInfoModule account={selectedAccount} accounts={accounts} />}
+                {activeModule === 'token-usage' && <TokenUsageModule />}
+                {activeModule === 'chat' && <ChatModule />}
             </main>
         </div>
     );
@@ -1179,10 +1204,10 @@ function StatusBarTooltip({ active, payload }: { active?: boolean; payload?: Arr
 
 // === Agent Stats Module (Placeholder) ===
 // 隐藏的客服人员名单（不显示在客服数据页面）
-const HIDDEN_STAFF_NAMES: string[] = []; // Add display names to hide from agent stats
+const HIDDEN_STAFF_NAMES = ['何丹丹', '杨明', '王奎', '鞠静'];
+const SPECIAL_REPLY_OWNED_USER_ID = 2;
 
 function AgentStatsModule({ accountId }: { accountId: number | null }) {
-    const [loading, setLoading] = useState(true);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [agents, setAgents] = useState<Array<{
@@ -1207,6 +1232,7 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
         ticketId: number;
         emailId: number;
         latestAssignedAt?: string | null;
+        handledAt?: string | null;
         email: {
             id: number;
             subject: string;
@@ -1384,7 +1410,7 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
             <div className="agent-stats-header">
                 <div className="header-left">
                     <h2 className="overview-title">客服数据</h2>
-                    <p className="agent-stats-subtitle">按指派时间统计客服工作量</p>
+                    <p className="agent-stats-subtitle">客服数据按当前筛选时间周期统计；指派表示该周期内归属并进入其工作量的邮件，处理量按真实处理动作归属统计</p>
                 </div>
 
                 <div className="agent-stats-controls">
@@ -1415,19 +1441,21 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
 
             {(() => {
                 // Calculate aggregate stats - split by department
-                // 注意：指派完成率只统计客服组，支持组不接收指派
+                // 注意：本页全部按当前筛选时间周期统计；支持组不参与指派口径。
                 const agentAssigned = agents.filter(a => a.department === 'agent').reduce((sum, a) => sum + (Number(a.assignedTicketCount) || 0), 0);
                 const totalAssigned = agents.reduce((sum, a) => sum + (Number(a.assignedTicketCount) || 0), 0);
                 const agentHandled = agents.filter(a => a.department === 'agent').reduce((sum, a) => sum + (Number(a.handledTicketCount) || 0), 0);
                 // 支持组处理量包括：支持组 + 管理员（superadmin/admin角色）
                 const supportHandled = agents.filter(a => a.department === 'support' || a.role === 'superadmin' || a.role === 'admin').reduce((sum, a) => sum + (Number(a.handledTicketCount) || 0), 0);
                 const totalHandled = agentHandled + supportHandled;
-                const completionRate = agentAssigned > 0 ? Math.round((agentHandled / agentAssigned) * 100) : 0;
-                const activeAgentsCount = agents.filter(a => (a.department === 'agent' || a.department === 'support') && (Number(a.handledTicketCount) || 0) > 0).length;
+                const completionRate = agentAssigned > 0
+                    ? Math.round((agentHandled / agentAssigned) * 100)
+                    : 0;
+                const activeAgentsCount = agents.filter(a => (a.department === 'agent' || a.department === 'support' || a.id === SPECIAL_REPLY_OWNED_USER_ID) && (Number(a.handledTicketCount) || 0) > 0).length;
 
                 // Prepare chart data (exclude hidden staff)
                 const chartData = agents
-                    .filter(a => a.department === 'agent' && !HIDDEN_STAFF_NAMES.includes(a.displayName)) // 只显示客服组人员
+                    .filter(a => a.department === 'agent' && !HIDDEN_STAFF_NAMES.includes(a.displayName))
                     .map(a => ({
                         name: a.displayName || a.username,
                         assigned: Number(a.assignedTicketCount) || 0,
@@ -1444,7 +1472,7 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
                                     <FileText size={24} />
                                 </div>
                                 <div className="stat-content">
-                                    <span className="stat-label">总指派工单</span>
+                                    <span className="stat-label">周期内指派工单</span>
                                     <span className="stat-value">{formatNumber(totalAssigned)}</span>
                                 </div>
                             </div>
@@ -1475,7 +1503,7 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
                                     <Activity size={24} />
                                 </div>
                                 <div className="stat-content">
-                                    <span className="stat-label">指派完成率</span>
+                                    <span className="stat-label">周期内处理率</span>
                                     <span className="stat-value">{completionRate}%</span>
                                 </div>
                             </div>
@@ -1498,9 +1526,9 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
                                 </div>
                                 <div className="chart-container">
                                     <ResponsiveContainer width="100%" height={300}>
-                                        <BarChart data={chartData} margin={{ top: 20, right: 30, left: 20, bottom: 5 }}>
+                                        <BarChart data={chartData} margin={{ top: 20, right: 30, left: 20, bottom: 60 }}>
                                             <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--border-subtle)" />
-                                            <XAxis dataKey="name" tick={{ fill: 'var(--text-secondary)', fontSize: 12 }} axisLine={false} tickLine={false} />
+                                            <XAxis dataKey="name" tick={{ fill: 'var(--text-secondary)', fontSize: 12 }} axisLine={false} tickLine={false} interval={0} angle={-35} textAnchor="end" />
                                             <YAxis tick={{ fill: 'var(--text-secondary)', fontSize: 12 }} axisLine={false} tickLine={false} />
                                             <Tooltip
                                                 contentStyle={{ backgroundColor: 'var(--bg-panel)', borderColor: 'var(--border-subtle)', borderRadius: '8px' }}
@@ -1560,18 +1588,20 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
                                             <tr>
                                                 <th>客服人员</th>
                                                 <th>角色</th>
-                                                <th>指派 / 已处理</th>
+                                                <th>周期内指派 / 已处理</th>
                                                 <th>进度</th>
                                                 <th>操作</th>
                                             </tr>
                                         </thead>
                                         <tbody>
                                             {agents
-                                                .filter(a => (a.department === 'agent' || a.department === 'support') && !HIDDEN_STAFF_NAMES.includes(a.displayName))
+                                                .filter(a => (a.department === 'agent' || a.department === 'support' || a.id === SPECIAL_REPLY_OWNED_USER_ID) && !HIDDEN_STAFF_NAMES.includes(a.displayName))
                                                 .sort((a, b) => {
                                                     // 1. 部门排序：客服组(agent)在前，支持组(support)在后
-                                                    if (a.department !== b.department) {
-                                                        return a.department === 'agent' ? -1 : 1;
+                                                    const aIsAgentLike = a.department === 'agent';
+                                                    const bIsAgentLike = b.department === 'agent';
+                                                    if (aIsAgentLike !== bIsAgentLike) {
+                                                        return aIsAgentLike ? -1 : 1;
                                                     }
                                                     // 2. 同部门内按处理量降序（或者是保持原后端排序）
                                                     // 这里保持原后端排序（role DESC, displayName ASC）
@@ -1580,9 +1610,10 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
                                                 .map(agent => {
                                                     const assigned = Number(agent.assignedTicketCount) || 0;
                                                     const handled = Number(agent.handledTicketCount) || 0;
-                                                    const isSupport = agent.department === 'support';
-                                                    // 支持组不接受指派，进度按处理量显示；客服组按指派完成率
-                                                    const progress = isSupport ? (handled > 0 ? 100 : 0) : (assigned > 0 ? Math.min(100, Math.round((handled / assigned) * 100)) : 0);
+                                                    const isSupport = agent.department === 'support' || agent.id === SPECIAL_REPLY_OWNED_USER_ID;
+                                                    const progress = !isSupport && assigned > 0
+                                                        ? Math.min(100, Math.round((handled / assigned) * 100))
+                                                        : 0;
 
                                                     return (
                                                         <tr key={agent.id} className="agent-list-row" onClick={() => openAgentDetail({ id: agent.id, displayName: agent.displayName })}>
@@ -1596,14 +1627,16 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
                                                             </td>
                                                             <td>
                                                                 <span className={`role-badge ${agent.department || 'agent'}`}>
-                                                                    {agent.department === 'support' ? '支持组' : '客服'}
+                                                                    {agent.id === SPECIAL_REPLY_OWNED_USER_ID ? '支持组' : agent.department === 'support' ? '支持组' : '客服'}
                                                                 </span>
                                                             </td>
                                                             <td>
                                                                 <div className="stats-numbers">
                                                                     {isSupport ? (
-                                                                        // 支持组只显示已处理量
-                                                                        <span className="highlight">{formatNumber(handled)}</span>
+                                                                        <>
+                                                                            <span className="limit">— / </span>
+                                                                            <span className="highlight">{formatNumber(handled)}</span>
+                                                                        </>
                                                                     ) : (
                                                                         // 客服组显示指派/已处理
                                                                         <>
@@ -1614,18 +1647,22 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
                                                                 </div>
                                                             </td>
                                                             <td style={{ width: '30%' }}>
-                                                                <div className="progress-bar-wrapper">
-                                                                    <div className="progress-bar-track">
-                                                                        <div
-                                                                            className="progress-bar-fill"
-                                                                            style={{
-                                                                                width: `${progress}%`,
-                                                                                backgroundColor: progress >= 100 ? '#10b981' : '#3b82f6'
-                                                                            }}
-                                                                        />
+                                                                {isSupport ? (
+                                                                    <span className="progress-text">仅统计已处理</span>
+                                                                ) : (
+                                                                    <div className="progress-bar-wrapper">
+                                                                        <div className="progress-bar-track">
+                                                                            <div
+                                                                                className="progress-bar-fill"
+                                                                                style={{
+                                                                                    width: `${progress}%`,
+                                                                                    backgroundColor: progress >= 100 ? '#10b981' : '#3b82f6'
+                                                                                }}
+                                                                            />
+                                                                        </div>
+                                                                        <span className="progress-text">{progress}%</span>
                                                                     </div>
-                                                                    <span className="progress-text">{progress}%</span>
-                                                                </div>
+                                                                )}
                                                             </td>
                                                             <td>
                                                                 <button className="view-detail-btn">
@@ -1677,11 +1714,11 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
                                 <div className="agent-detail-body">
                                     <div className="agent-detail-summary">
                                         <div className="summary-item">
-                                            <span className="label">指派（去重工单）</span>
+                                            <span className="label">周期内指派</span>
                                             <span className="value">{formatNumber(Number(detail.summary?.assignedTicketCount) || 0)}</span>
                                         </div>
                                         <div className="summary-item">
-                                            <span className="label">已处理（按邮件处理状态）</span>
+                                            <span className="label">已处理（按真实处理人）</span>
                                             <span className="value">{formatNumber(Number(detail.summary?.handledTicketCount) || 0)}</span>
                                         </div>
                                     </div>
@@ -1778,7 +1815,7 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
 
                                     <div className="glass-card chart-panel">
                                         <div className="panel-header">
-                                            <h3><FileText size={18} /> 指派工单明细</h3>
+                                            <h3><FileText size={18} /> 实际处理工单明细</h3>
                                             <span className="panel-subtitle">
                                                 共 {formatNumber(Number(detail.pagination?.total) || 0)} 条
                                             </span>
@@ -1790,7 +1827,7 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
                                                     <div className="agent-ticket-main">
                                                         <div className="agent-ticket-subject">
                                                             {t.email?.subject || '(无主题)'}
-                                                            {t.email?.isReplied && (t.email?.handlingStatus === 'replied_closed' || t.email?.handlingStatus === 'replied_followup') && (
+                                                            {!t.email?.isForwarded && ['replied_closed', 'replied_followup'].includes(t.email?.handlingStatus || '') && (
                                                                 <span className="replied-badge" title="已回复">
                                                                     <Reply size={11} /> 已回复
                                                                 </span>
@@ -1812,10 +1849,9 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
                                                                     ⏸ 搁置
                                                                 </span>
                                                             )}
-                                                            {/* 已结案: 只有 replied_closed/replied_followup 且不是已回复状态才显示 */}
-                                                            {!t.email?.isForwarded && !(t.email?.isReplied && (t.email?.handlingStatus === 'replied_closed' || t.email?.handlingStatus === 'replied_followup')) && ['replied_closed', 'replied_followup'].includes(t.email?.handlingStatus || '') && (
-                                                                <span className="closed-badge" title="已结案">
-                                                                    ✓ 已结案
+                                                            {!t.email?.isForwarded && !t.email?.handlingStatus && isHandledByReplyProcess(t.email) && (
+                                                                <span className="replied-badge" title="已处理">
+                                                                    <Reply size={11} /> 已处理
                                                                 </span>
                                                             )}
                                                             {t.email?.notes && (
@@ -1832,6 +1868,11 @@ function AgentStatsModule({ accountId }: { accountId: number | null }) {
                                                             <span className="meta-item">
                                                                 收件: {t.email?.receivedAt ? new Date(t.email.receivedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '-'}
                                                             </span>
+                                                            {t.handledAt && (
+                                                                <span className="meta-item assigned-time">
+                                                                    处理: {new Date(t.handledAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                                                                </span>
+                                                            )}
                                                             {t.latestAssignedAt && (
                                                                 <span className="meta-item assigned-time">
                                                                     指派: {new Date(t.latestAssignedAt).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
@@ -1934,7 +1975,6 @@ function TicketsModule({ accountId, userRole, userDepartment }: { accountId: num
     const [tickets, setTickets] = useState<Ticket[]>([]);
     const [categories, setCategories] = useState<Category[]>([]);
     const [loading, setLoading] = useState(true);
-    const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
 
     // Custom Dropdown State
@@ -1986,6 +2026,7 @@ function TicketsModule({ accountId, userRole, userDepartment }: { accountId: num
     const [dateToFilter, setDateToFilter] = useState<string>('');
     const [assignedToFilter, setAssignedToFilter] = useState<string>('');
     const [senderFilter, setSenderFilter] = useState<string>('');
+    const [contentFilter, setContentFilter] = useState<string>('');
     const [hasNotesFilter, setHasNotesFilter] = useState<string>(''); // '' = all, 'yes' = has notes, 'no' = no notes
 
     // Agents list for dropdown
@@ -2020,6 +2061,7 @@ function TicketsModule({ accountId, userRole, userDepartment }: { accountId: num
             if (dateToFilter) params.set('endDate', dateToFilter);
             if (assignedToFilter) params.set('assignedTo', assignedToFilter);
             if (senderFilter) params.set('from', senderFilter);
+            if (contentFilter) params.set('content', contentFilter);
             if (hasNotesFilter) params.set('hasNotes', hasNotesFilter);
             if (accountId !== null) params.set('accountId', String(accountId));
             params.set('page', String(page));
@@ -2080,7 +2122,7 @@ function TicketsModule({ accountId, userRole, userDepartment }: { accountId: num
     // Reset to page 1 when filters, pageSize, or accountId change
     useEffect(() => {
         setPage(1);
-    }, [categoryFilter, handlingStatusFilter, dateFromFilter, dateToFilter, assignedToFilter, senderFilter, hasNotesFilter, pageSize, accountId]);
+    }, [categoryFilter, handlingStatusFilter, dateFromFilter, dateToFilter, assignedToFilter, senderFilter, contentFilter, hasNotesFilter, pageSize, accountId]);
 
     // Fetch data when page, pageSize, filters, or accountId change
     useEffect(() => {
@@ -2088,7 +2130,7 @@ function TicketsModule({ accountId, userRole, userDepartment }: { accountId: num
             fetchTickets();
         }
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [page, pageSize, categoryFilter, handlingStatusFilter, dateFromFilter, dateToFilter, assignedToFilter, senderFilter, hasNotesFilter, accountId]);
+    }, [page, pageSize, categoryFilter, handlingStatusFilter, dateFromFilter, dateToFilter, assignedToFilter, senderFilter, contentFilter, hasNotesFilter, accountId]);
 
     const updateTicket = async (ticketId: number, payload: Record<string, string | number | boolean | null>) => {
         const token = localStorage.getItem('token');
@@ -2142,8 +2184,6 @@ function TicketsModule({ accountId, userRole, userDepartment }: { accountId: num
         };
         return value ? (map[value] || value) : '未设置';
     };
-
-
 
     const getCategoryName = (categoryName: string) => {
         const category = categories.find(c => c.name === categoryName);
@@ -2504,9 +2544,25 @@ function TicketsModule({ accountId, userRole, userDepartment }: { accountId: num
                     )}
                 </div>
 
+                {/* Content Filter (内容) */}
+                <div className="filter-group filter-input-group">
+                    <Search size={14} className="filter-icon" />
+                    <input
+                        type="text"
+                        className="filter-input"
+                        placeholder="搜索内容..."
+                        value={contentFilter}
+                        onChange={(e) => setContentFilter(e.target.value)}
+                    />
+                    {contentFilter && (
+                        <button className="filter-clear-btn" onClick={() => setContentFilter('')}>
+                            <X size={12} />
+                        </button>
+                    )}
+                </div>
+
                 {/* Date Range Filter (日期) */}
-                {/* Date Range Filter (日期) */}
-                <div className="filter-group filter-date-group" style={{ padding: 0, border: 'none', background: 'transparent' }}>
+                <div className="filter-group filter-date-group ticket-date-filter">
                     <DateRangePicker
                         startDate={dateFromFilter}
                         endDate={dateToFilter}
@@ -2514,6 +2570,8 @@ function TicketsModule({ accountId, userRole, userDepartment }: { accountId: num
                             setDateFromFilter(start);
                             setDateToFilter(end);
                         }}
+                        align="right"
+                        variant="compact"
                     />
                 </div>
 
@@ -2620,7 +2678,7 @@ function TicketsModule({ accountId, userRole, userDepartment }: { accountId: num
                                             onMouseLeave={handleSubjectMouseLeave}
                                         >
                                             <span>{ticket.email?.subject || '(No Subject)'}</span>
-                                            {ticket.email?.isReplied && (ticket.email?.handlingStatus === 'replied_closed' || ticket.email?.handlingStatus === 'replied_followup') && (
+                                            {!ticket.email?.isForwarded && ['replied_closed', 'replied_followup'].includes(ticket.email?.handlingStatus || '') && (
                                                 <span className="replied-badge">✓ 已回复</span>
                                             )}
                                             {ticket.email?.isForwarded && (
@@ -2634,9 +2692,8 @@ function TicketsModule({ accountId, userRole, userDepartment }: { accountId: num
                                             {!ticket.email?.isForwarded && ticket.email?.handlingStatus === 'on_hold' && (
                                                 <span className="onhold-badge">⏸ 搁置</span>
                                             )}
-                                            {/* 已结案: 只有 replied_closed/replied_followup 且不是已回复状态才显示 */}
-                                            {!ticket.email?.isForwarded && !(ticket.email?.isReplied && (ticket.email?.handlingStatus === 'replied_closed' || ticket.email?.handlingStatus === 'replied_followup')) && ['replied_closed', 'replied_followup'].includes(ticket.email?.handlingStatus || '') && (
-                                                <span className="closed-badge">✓ 已结案</span>
+                                            {!ticket.email?.isForwarded && !ticket.email?.handlingStatus && isHandledByReplyProcess(ticket.email) && (
+                                                <span className="replied-badge">✓ 已处理</span>
                                             )}
                                             {ticket.email?.notes && (
                                                 <span className="notes-badge">📝 已备注</span>
@@ -2661,13 +2718,9 @@ function TicketsModule({ accountId, userRole, userDepartment }: { accountId: num
                                         />
                                     </td>
                                     <td className="col-assignee">
-                                        {ticket.replier ? (
+                                        {ticket.handler ? (
                                             <span className="assignee-name">
-                                                {ticket.replier.displayName}
-                                            </span>
-                                        ) : ticket.assignee ? (
-                                            <span className="assignee-name">
-                                                {ticket.assignee.displayName}
+                                                {ticket.handler.displayName}
                                             </span>
                                         ) : (
                                             <span className="unassigned">未分配</span>
@@ -2836,6 +2889,14 @@ interface DisputeQueryLog {
     };
 }
 
+interface ManualDisputeCheckResult {
+    hasDispute?: boolean;
+    totalAmount?: string;
+    orderCount?: number;
+    latestDisputeAt?: string;
+    error?: string;
+}
+
 function DisputeLogsModule({ accountId }: { accountId: number | null }) {
     const [logs, setLogs] = useState<DisputeQueryLog[]>([]);
     const [loading, setLoading] = useState(true);
@@ -2850,10 +2911,10 @@ function DisputeLogsModule({ accountId }: { accountId: number | null }) {
     // Manual Check State
     const [manualEmail, setManualEmail] = useState('');
     const [manualChecking, setManualChecking] = useState(false);
-    const [manualResult, setManualResult] = useState<any>(null);
+    const [manualResult, setManualResult] = useState<ManualDisputeCheckResult | null>(null);
     const [showManualTool, setShowManualTool] = useState(false);
 
-    const fetchLogs = async () => {
+    const fetchLogs = useCallback(async () => {
         setLoading(true);
         setError(null);
         try {
@@ -2879,7 +2940,7 @@ function DisputeLogsModule({ accountId }: { accountId: number | null }) {
         } finally {
             setLoading(false);
         }
-    };
+    }, [accountId, filter, page, searchEmail]);
 
     const handleManualCheck = async () => {
         if (!manualEmail) return;
@@ -2889,7 +2950,7 @@ function DisputeLogsModule({ accountId }: { accountId: number | null }) {
             const res = await api.checkDispute(manualEmail);
             setManualResult(res);
             // Refresh logs if successful as manual check generates a log via service (if wired, but currently it's a dry run)
-            // Note: Manual check through API might NOT generate a log if checkDispute doesn't. 
+            // Note: Manual check through API might NOT generate a log if checkDispute doesn't.
             // In our implementation, checkDispute is pure query. checkAndUpdateDispute updates DB.
             // But we wanted manual check to facilitate troubleshooting.
         } catch (err) {
@@ -2901,7 +2962,7 @@ function DisputeLogsModule({ accountId }: { accountId: number | null }) {
 
     useEffect(() => {
         fetchLogs();
-    }, [page, filter, accountId]);
+    }, [fetchLogs]);
 
     const handleSearch = () => {
         setPage(1);
@@ -3187,40 +3248,21 @@ function DisputeLogsModule({ accountId }: { accountId: number | null }) {
 // =============================================
 
 import type { ExternalApiKey, ExternalApiLog, ImapIdleStatus } from '../api/client';
-
-function getApiScopeMeta(accountId: number) {
-    return {
-        code: `ACCOUNT_${accountId}`,
-        name: `账户 ${accountId}`,
-        description: '查询指定邮箱是否向当前选中的邮箱账户发送过邮件。',
-    };
-}
-
-function ApiInfoModule({ accountId, accounts }: { accountId: number | null; accounts: MailAccount[] }) {
-    const scopeMeta = accountId !== null ? getApiScopeMeta(accountId) : null;
-    if (!scopeMeta) {
-        return (
-            <div className="api-info-container fade-in">
-                <div className="empty-state" style={{ padding: '60px 20px', textAlign: 'center' }}>
-                    <Key size={48} style={{ opacity: 0.3, marginBottom: '16px' }} />
-                    <h3 style={{ color: 'var(--text-secondary)', marginBottom: '8px' }}>暂无接口信息</h3>
-                    <p style={{ color: 'var(--text-muted)', fontSize: '14px' }}>
-                        当前邮箱账户尚未配置接口信息
-                    </p>
-                </div>
-            </div>
-        );
-    }
-
+function ApiInfoModule({ account, accounts }: { account: MailAccount | null; accounts: MailAccount[] }) {
+    const apiInfoContext = buildApiInfoContext(account);
     const [apiKeys, setApiKeys] = useState<ExternalApiKey[]>([]);
     const [logs, setLogs] = useState<ExternalApiLog[]>([]);
+    const [logsPage, setLogsPage] = useState(1);
+    const [logsTotal, setLogsTotal] = useState(0);
+    const [logsTotalPages, setLogsTotalPages] = useState(1);
+    const [logsLoading, setLogsLoading] = useState(false);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
 
     // 新增对话框
     const [showNewKeyDialog, setShowNewKeyDialog] = useState(false);
     const [newKeyName, setNewKeyName] = useState('');
-    const [newKeyAccountId, setNewKeyAccountId] = useState<number | null>(accountId);
+    const [newKeyAccountId, setNewKeyAccountId] = useState<number | null>(account?.id ?? null);
     const [creating, setCreating] = useState(false);
 
     // 新创建的密钥（一次性展示）
@@ -3239,6 +3281,7 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
     // 自动刷新
     const [autoRefresh, setAutoRefresh] = useState(false);
     const autoRefreshIntervalRef = useRef<number | null>(null);
+    const idleRefreshIntervalRef = useRef<number | null>(null);
 
     // 清空日志确认
     const [showClearConfirm, setShowClearConfirm] = useState(false);
@@ -3247,32 +3290,63 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
     const [idleStatus, setIdleStatus] = useState<ImapIdleStatus | null>(null);
     const [idleLoading, setIdleLoading] = useState(false);
 
-    const fetchData = async (searchEmail?: string) => {
+    const applyLogsResponse = (logsRes: Awaited<ReturnType<typeof api.getExternalApiLogs>>) => {
+        const totalPages = Math.max(1, logsRes.pagination.totalPages || 1);
+        setLogs(logsRes.logs);
+        setLogsPage(Math.min(Math.max(logsRes.pagination.page || 1, 1), totalPages));
+        setLogsTotal(logsRes.pagination.total || 0);
+        setLogsTotalPages(totalPages);
+    };
+
+    const fetchLogsOnly = useCallback(async (pageToLoad = logsPage, searchEmail = logSearchEmail, silent = false) => {
+        if (!silent) setLogsLoading(true);
+        try {
+            const logsRes = await api.getExternalApiLogs({
+                page: pageToLoad,
+                limit: EXTERNAL_API_LOG_PAGE_SIZE,
+                queryEmail: searchEmail || undefined
+            });
+            const totalPages = Math.max(1, logsRes.pagination.totalPages || 1);
+            if (logsRes.pagination.total > 0 && pageToLoad > totalPages) {
+                const correctedLogsRes = await api.getExternalApiLogs({
+                    page: totalPages,
+                    limit: EXTERNAL_API_LOG_PAGE_SIZE,
+                    queryEmail: searchEmail || undefined
+                });
+                applyLogsResponse(correctedLogsRes);
+                return;
+            }
+            applyLogsResponse(logsRes);
+        } catch {
+            // 静默失败
+        } finally {
+            if (!silent) setLogsLoading(false);
+        }
+    }, [logSearchEmail, logsPage]);
+
+    const fetchData = useCallback(async (searchEmail?: string, pageToLoad = 1) => {
         setLoading(true);
+        setLogsLoading(true);
         setError(null);
+        const queryEmail = searchEmail ?? logSearchEmail;
         try {
             const [keysRes, logsRes] = await Promise.all([
                 api.getExternalApiKeys(),
-                api.getExternalApiLogs({ limit: 50, queryEmail: searchEmail || logSearchEmail || undefined })
+                api.getExternalApiLogs({
+                    page: pageToLoad,
+                    limit: EXTERNAL_API_LOG_PAGE_SIZE,
+                    queryEmail: queryEmail || undefined
+                })
             ]);
             setApiKeys(keysRes.keys);
-            setLogs(logsRes.logs);
+            applyLogsResponse(logsRes);
         } catch (err) {
             setError(err instanceof Error ? err.message : '加载失败');
         } finally {
+            setLogsLoading(false);
             setLoading(false);
         }
-    };
-
-    // 只刷新日志（用于自动刷新）
-    const fetchLogsOnly = async () => {
-        try {
-            const logsRes = await api.getExternalApiLogs({ limit: 50, queryEmail: logSearchEmail || undefined });
-            setLogs(logsRes.logs);
-        } catch {
-            // 静默失败
-        }
-    };
+    }, [logSearchEmail]);
 
     // 获取 IMAP IDLE 连接状态
     const fetchIdleStatus = async () => {
@@ -3290,17 +3364,30 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
     useEffect(() => {
         fetchData();
         fetchIdleStatus();
+    }, [fetchData]);
+
+    useEffect(() => {
+        idleRefreshIntervalRef.current = window.setInterval(() => {
+            fetchIdleStatus();
+        }, 10000);
+
+        return () => {
+            if (idleRefreshIntervalRef.current) {
+                clearInterval(idleRefreshIntervalRef.current);
+                idleRefreshIntervalRef.current = null;
+            }
+        };
     }, []);
 
     useEffect(() => {
-        setNewKeyAccountId(accountId);
-    }, [accountId]);
+        setNewKeyAccountId(account?.id ?? null);
+    }, [account?.id]);
 
     // 自动刷新
     useEffect(() => {
         if (autoRefresh) {
             autoRefreshIntervalRef.current = window.setInterval(() => {
-                fetchLogsOnly();
+                fetchLogsOnly(logsPage, logSearchEmail, true);
             }, 5000); // 每5秒刷新
         } else {
             if (autoRefreshIntervalRef.current) {
@@ -3313,11 +3400,20 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
                 clearInterval(autoRefreshIntervalRef.current);
             }
         };
-    }, [autoRefresh, logSearchEmail]);
+    }, [autoRefresh, fetchLogsOnly, logSearchEmail, logsPage]);
 
     const handleLogSearch = () => {
-        setLogSearchEmail(logSearchInput);
-        fetchData(logSearchInput);
+        const nextSearchEmail = logSearchInput.trim();
+        setLogSearchEmail(nextSearchEmail);
+        setLogsPage(1);
+        fetchData(nextSearchEmail, 1);
+    };
+
+    const handleLogsPageChange = (nextPage: number) => {
+        const boundedPage = Math.min(Math.max(nextPage, 1), logsTotalPages);
+        if (boundedPage === logsPage || logsLoading) return;
+        setLogsPage(boundedPage);
+        fetchLogsOnly(boundedPage);
     };
 
     const handleClearLogs = async () => {
@@ -3325,6 +3421,9 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
             await api.clearExternalApiLogs();
             setShowClearConfirm(false);
             setLogs([]);
+            setLogsPage(1);
+            setLogsTotal(0);
+            setLogsTotalPages(1);
         } catch (err) {
             alert(err instanceof Error ? err.message : '清空失败');
         }
@@ -3338,7 +3437,7 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
             setNewlyCreatedKey({ name: res.apiKey.name, rawKey: res.rawKey });
             setShowNewKeyDialog(false);
             setNewKeyName('');
-            fetchData(); // 刷新列表
+            fetchData(undefined, logsPage); // 刷新列表
         } catch (err) {
             alert(err instanceof Error ? err.message : '创建失败');
         } finally {
@@ -3350,7 +3449,7 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
         try {
             await api.deleteExternalApiKey(keyId);
             setDeleteConfirmId(null);
-            fetchData();
+            fetchData(undefined, logsPage);
         } catch (err) {
             alert(err instanceof Error ? err.message : '删除失败');
         }
@@ -3379,6 +3478,20 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
     };
 
 
+
+    if (!apiInfoContext) {
+        return (
+            <div className="api-info-container fade-in">
+                <div className="empty-state" style={{ padding: '60px 20px', textAlign: 'center' }}>
+                    <Key size={48} style={{ opacity: 0.3, marginBottom: '16px' }} />
+                    <h3 style={{ color: 'var(--text-secondary)', marginBottom: '8px' }}>暂无接口信息</h3>
+                    <p style={{ color: 'var(--text-muted)', fontSize: '14px' }}>
+                        当前业务线尚未配置接口信息
+                    </p>
+                </div>
+            </div>
+        );
+    }
 
     if (loading && apiKeys.length === 0) {
         return (
@@ -3439,7 +3552,7 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
                 <span className="url-text">
                     <span className="protocol">{window.location.protocol}//</span>
                     <span className="host">{window.location.host}</span>
-                    <span className="path">/api/external/email-check</span>
+                    <span className="path">/api/email-check</span>
                 </span>
                 <span className="divider">|</span>
                 <span className="auth-info">
@@ -3448,14 +3561,14 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
                 </span>
                 <span className="divider">|</span>
                 <span className="auth-info">
-                    <span className="label">ACCOUNT:</span>
-                    <code>{scopeMeta.code}</code>
+                    <span className="label">BUSINESS:</span>
+                    <code>{apiInfoContext.businessCode}</code>
                 </span>
                 <span className="divider">|</span>
-                <span className="desc-text">{scopeMeta.description}</span>
+                <span className="desc-text">{apiInfoContext.description}</span>
                 <button
                     className={`btn-copy-inline ${copiedId === 'endpoint' ? 'copied' : ''}`}
-                    onClick={() => handleCopy(`${window.location.protocol}//${window.location.host}/api/external/email-check`, 'endpoint')}
+                    onClick={() => handleCopy(`${window.location.protocol}//${window.location.host}/api/email-check`, 'endpoint')}
                     title="复制完整接口链接"
                 >
                     {copiedId === 'endpoint' ? <><Check size={14} /> 已复制</> : <><Copy size={14} /> 复制链接</>}
@@ -3465,95 +3578,85 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
             {/* API Key 管理 和 IDLE 状态监控 并排布局 */}
             <div className="api-grid-row">
                 {/* 左列：API Key 管理 */}
-                <div className="section grid-column api-panel">
-                    <div className="section-header api-panel-header">
+                <div className="section grid-column">
+                    <div className="section-header">
                         <h3>API 密钥管理</h3>
                         <button className="tool-btn" onClick={() => setShowNewKeyDialog(true)}>
                             <Plus size={14} />
                             <span>新增密钥</span>
                         </button>
                     </div>
-                    <div className="api-panel-body">
-                        {apiKeys.length === 0 ? (
-                            <div className="empty-state">
-                                <div className="empty-icon-wrapper">
-                                    <Key size={32} />
-                                </div>
-                                <p>暂无 API 密钥</p>
-                                <button className="btn-primary-ghost" onClick={() => setShowNewKeyDialog(true)}>
-                                    创建第一个密钥
-                                </button>
-                            </div>
-                        ) : (
-                            <div className="api-keys-container">
-                                {/* 表头 */}
-                                <div className="keys-header-row">
-                                    <div className="col-name">名称 / 前缀标识</div>
-                                    <div className="col-stats">邮箱账户 / 状态</div>
-                                    <div className="col-date">创建时间</div>
-                                    <div className="col-action">操作</div>
-                                </div>
 
-                                <div className="api-keys-list">
-                                    {apiKeys.map(key => (
-                                        <div key={key.id} className="api-key-row">
-                                            <div className="col-name">
-                                                <div className="key-icon">
-                                                    <Key size={16} />
-                                                </div>
-                                                <div className="key-info">
-                                                    <span className="key-name">{key.name}</span>
-                                                    <code className="key-prefix">{key.keyPrefix}****</code>
-                                                </div>
+                    {apiKeys.length === 0 ? (
+                        <div className="empty-state">
+                            <div className="empty-icon-wrapper">
+                                <Key size={32} />
+                            </div>
+                            <p>暂无 API 密钥</p>
+                            <button className="btn-primary-ghost" onClick={() => setShowNewKeyDialog(true)}>
+                                创建第一个密钥
+                            </button>
+                        </div>
+                    ) : (
+                        <div className="api-keys-container">
+                            <div className="api-keys-list">
+                                {apiKeys.map(key => (
+                                    <div key={key.id} className="api-key-item">
+                                        <div className="api-key-item-row">
+                                            <span className="status-dot connected" />
+                                            <div className="api-key-main">
+                                                <span className="email-address">{key.name}</span>
+                                                <code className="api-key-subline">{key.keyPrefix}****</code>
                                             </div>
-                                    <div className="col-stats">
-                                                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
-                                                    <span className="status-badge active">
-                                                        {key.account?.email || '未绑定'}
-                                                    </span>
-                                                    <span style={{ fontSize: '12px', color: 'var(--text-muted)' }}>活跃</span>
-                                                </div>
+                                            <div className="api-key-meta">
+                                                <span className="connection-status">
+                                                    {key.account ? `${key.account.externalCode} · ${key.account.email}` : '未绑定账户'}
+                                                </span>
+                                                <span className="api-key-state">活跃</span>
                                             </div>
-                                            <div className="col-date">
-                                                {new Date(key.createdAt).toLocaleDateString()}
+                                            <div className="api-key-side">
+                                                <span className="last-activity">
+                                                    创建于 {new Date(key.createdAt).toLocaleDateString('zh-CN')}
+                                                </span>
                                             </div>
-                                            <div className="col-action">
-                                                {deleteConfirmId === key.id ? (
-                                                    <div className="delete-confirm-wrapper">
-                                                        <button
-                                                            className="btn-text-secondary"
-                                                            onClick={() => setDeleteConfirmId(null)}
-                                                        >
-                                                            取消
-                                                        </button>
-                                                        <button
-                                                            className="btn-danger-sm"
-                                                            onClick={() => handleDeleteKey(key.id)}
-                                                        >
-                                                            确认删除
-                                                        </button>
-                                                    </div>
-                                                ) : (
+                                            <div className="api-key-actions">
+                                            {deleteConfirmId === key.id ? (
+                                                <div className="delete-confirm-wrapper">
+                                                    <span className="delete-confirm-label">确认删除？</span>
                                                     <button
-                                                        className="btn-icon-danger"
-                                                        onClick={() => setDeleteConfirmId(key.id)}
-                                                        title="删除密钥"
+                                                        className="btn-inline-secondary"
+                                                        onClick={() => setDeleteConfirmId(null)}
                                                     >
-                                                        <Trash2 size={16} />
+                                                        取消
                                                     </button>
-                                                )}
+                                                    <button
+                                                        className="btn-inline-danger"
+                                                        onClick={() => handleDeleteKey(key.id)}
+                                                    >
+                                                        删除
+                                                    </button>
+                                                </div>
+                                            ) : (
+                                                <button
+                                                    className="btn-icon-danger"
+                                                    onClick={() => setDeleteConfirmId(key.id)}
+                                                    title="删除密钥"
+                                                >
+                                                    <Trash2 size={16} />
+                                                </button>
+                                            )}
                                             </div>
                                         </div>
-                                    ))}
-                                </div>
+                                    </div>
+                                ))}
                             </div>
-                        )}
-                    </div>
+                        </div>
+                    )}
                 </div>
 
                 {/* 右列：IMAP IDLE 实时连接状态 */}
-                <div className="section grid-column api-panel">
-                    <div className="section-header api-panel-header">
+                <div className="section grid-column">
+                    <div className="section-header">
                         <h3><Zap size={16} /> 实时连接状态 (IMAP IDLE)</h3>
                         <button
                             className="btn-icon"
@@ -3564,40 +3667,38 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
                             <RefreshCw size={14} className={idleLoading ? 'spin' : ''} />
                         </button>
                     </div>
-                    <div className="api-panel-body">
-                        {idleStatus ? (
-                            <div className="idle-status-grid">
-                                <div className="idle-service-status">
-                                    <span className={`status-indicator ${idleStatus.isRunning ? 'running' : 'stopped'}`} />
-                                    <span>服务状态：{idleStatus.isRunning ? '运行中' : '已停止'}</span>
+                    {idleStatus ? (
+                        <div className="idle-status-grid">
+                            <div className="idle-service-status">
+                                <span className={`status-indicator ${idleStatus.isRunning ? 'running' : 'stopped'}`} />
+                                <span>服务状态：{idleStatus.isRunning ? '运行中' : '已停止'}</span>
+                            </div>
+                            {idleStatus.connections.length > 0 ? (
+                                <div className="idle-connections">
+                                    {idleStatus.connections.map(conn => (
+                                        <div key={conn.accountId} className="idle-connection-row">
+                                            <span className={`status-dot ${conn.connected ? 'connected' : conn.isConnecting ? 'connecting' : 'disconnected'}`} />
+                                            <span className="email-address">{conn.email}</span>
+                                            <span className="connection-status">
+                                                {conn.connected ? '已连接' : conn.isConnecting ? '连接中...' : `断开 (重试 ${conn.reconnectAttempts}/5)`}
+                                            </span>
+                                            <span className="last-activity">
+                                                {conn.lastActivity ? `活跃于 ${Math.round((Date.now() - conn.lastActivity) / 1000 / 60)} 分钟前` : '-'}
+                                            </span>
+                                        </div>
+                                    ))}
                                 </div>
-                                {idleStatus.connections.length > 0 ? (
-                                    <div className="idle-connections">
-                                        {idleStatus.connections.map(conn => (
-                                            <div key={conn.accountId} className="idle-connection-row">
-                                                <span className={`status-dot ${conn.connected ? 'connected' : conn.isConnecting ? 'connecting' : 'disconnected'}`} />
-                                                <span className="email-address">{conn.email}</span>
-                                                <span className="connection-status">
-                                                    {conn.connected ? '已连接' : conn.isConnecting ? '连接中...' : `断开 (重试 ${conn.reconnectAttempts}/5)`}
-                                                </span>
-                                                <span className="last-activity">
-                                                    {conn.lastActivity ? `活跃于 ${Math.round((Date.now() - conn.lastActivity) / 1000 / 60)} 分钟前` : '-'}
-                                                </span>
-                                            </div>
-                                        ))}
-                                    </div>
-                                ) : (
-                                    <div className="empty-state small">
-                                        <p>暂无活跃连接</p>
-                                    </div>
-                                )}
-                            </div>
-                        ) : (
-                            <div className="empty-state small">
-                                <p>{idleLoading ? '加载中...' : '无法获取 IDLE 状态'}</p>
-                            </div>
-                        )}
-                    </div>
+                            ) : (
+                                <div className="empty-state small">
+                                    <p>暂无活跃连接</p>
+                                </div>
+                            )}
+                        </div>
+                    ) : (
+                        <div className="empty-state small">
+                            <p>{idleLoading ? '加载中...' : '无法获取 IDLE 状态'}</p>
+                        </div>
+                    )}
                 </div>
             </div>
 
@@ -3627,13 +3728,18 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
                             <span>自动刷新</span>
                             {autoRefresh && <RefreshCw size={12} className="spin" />}
                         </label>
-                        <button onClick={() => fetchLogsOnly()} className="btn-icon" title="刷新">
-                            <RefreshCw size={14} />
+                        <button
+                            onClick={() => fetchLogsOnly(logsPage)}
+                            className="btn-icon"
+                            title="刷新"
+                            disabled={logsLoading}
+                        >
+                            <RefreshCw size={14} className={logsLoading ? 'spin' : ''} />
                         </button>
                         <button
                             onClick={() => setShowClearConfirm(true)}
                             className="btn-danger-outline"
-                            disabled={logs.length === 0}
+                            disabled={logsTotal === 0}
                         >
                             <Trash2 size={14} />
                             清空
@@ -3651,7 +3757,7 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
                                 <tr>
                                     <th>时间</th>
                                     <th>查询邮箱</th>
-                                    <th>邮箱账户</th>
+                                    <th>业务线</th>
                                     <th>结果</th>
                                     <th>使用密钥</th>
                                 </tr>
@@ -3666,7 +3772,7 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
                                             {log.queryEmail || '-'}
                                         </td>
                                         <td>
-                                            {log.account?.email || '-'}
+                                            {log.account ? `${log.account.externalCode} · ${log.account.email}` : '-'}
                                         </td>
                                         <td>
                                             {log.success ? (
@@ -3694,6 +3800,31 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
                         </table>
                     </div>
                 )}
+                {logsTotal > 0 && (
+                    <div className="api-log-pagination">
+                        <div className="api-log-pagination-info">
+                            共 <strong>{logsTotal}</strong> 条记录，每页 {EXTERNAL_API_LOG_PAGE_SIZE} 条，第 {logsPage} / {logsTotalPages} 页
+                        </div>
+                        <div className="api-log-pagination-controls">
+                            <button
+                                className="api-log-page-btn"
+                                disabled={logsPage <= 1 || logsLoading}
+                                onClick={() => handleLogsPageChange(logsPage - 1)}
+                            >
+                                <ChevronLeft size={14} />
+                                上一页
+                            </button>
+                            <button
+                                className="api-log-page-btn"
+                                disabled={logsPage >= logsTotalPages || logsLoading}
+                                onClick={() => handleLogsPageChange(logsPage + 1)}
+                            >
+                                下一页
+                                <ChevronRight size={14} />
+                            </button>
+                        </div>
+                    </div>
+                )}
             </div>
 
             {/* 新增密钥对话框 */}
@@ -3713,19 +3844,19 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
                                     type="text"
                                     value={newKeyName}
                                     onChange={e => setNewKeyName(e.target.value)}
-                                    placeholder="如：External integration key"
+                                    placeholder="如：合作方 A"
                                     autoFocus
                                 />
                             </label>
                             <label style={{ marginTop: '16px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                                绑定邮箱账户
+                                绑定账户
                                 <select
                                     value={newKeyAccountId ?? ''}
                                     onChange={e => setNewKeyAccountId(Number(e.target.value))}
                                 >
-                                    {accounts.map(account => (
-                                        <option key={account.id} value={account.id}>
-                                            {getShortLabelFromEmail(account.email)} ({account.email})
+                                    {accounts.map((item) => (
+                                        <option key={item.id} value={item.id}>
+                                            {item.externalCode} · {item.email}
                                         </option>
                                     ))}
                                 </select>
@@ -3738,7 +3869,7 @@ function ApiInfoModule({ accountId, accounts }: { accountId: number | null; acco
                             <button
                                 className="tool-btn"
                                 onClick={handleCreateKey}
-                                disabled={!newKeyName.trim() || creating}
+                                disabled={!newKeyName.trim() || !newKeyAccountId || creating}
                             >
                                 {creating ? <Loader size={14} className="spin" /> : <Plus size={14} />}
                                 {creating ? '创建中...' : '创建'}

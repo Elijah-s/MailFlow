@@ -1,20 +1,97 @@
 const { Op } = require('sequelize');
 const { TranslationJob, Email, sequelize } = require('../models');
 const translationService = require('./translationService');
+const workloadScheduler = require('./workloadScheduler');
 
 const JOB_POLL_INTERVAL_MS = Number.parseInt(process.env.TRANSLATION_JOB_POLL_INTERVAL_MS || '1000', 10);
 const JOB_CONCURRENCY = Number.parseInt(process.env.TRANSLATION_JOB_CONCURRENCY || '1', 10);
-const JOB_MAX_ATTEMPTS = Number.parseInt(process.env.TRANSLATION_JOB_MAX_ATTEMPTS || '5', 10);
 const JOB_BASE_DELAY_MS = Number.parseInt(process.env.TRANSLATION_JOB_BASE_DELAY_MS || '30000', 10);
 const JOB_MAX_DELAY_MS = Number.parseInt(process.env.TRANSLATION_JOB_MAX_DELAY_MS || '600000', 10);
 
-// 单个翻译任务的最大执行时间（毫秒），超过此时间强制中断
-const JOB_TIMEOUT_MS = Number.parseInt(process.env.TRANSLATION_JOB_TIMEOUT_MS || '300000', 10);   // 5 min
+const FOREGROUND_JOB_MAX_ATTEMPTS = Number.parseInt(process.env.TRANSLATION_JOB_MAX_ATTEMPTS || '5', 10);
+const BACKGROUND_BODY_MAX_ATTEMPTS = 2;
+const BACKGROUND_SUBJECT_MAX_ATTEMPTS = 3;
+
+const FOREGROUND_JOB_TIMEOUT_MS = Number.parseInt(
+    process.env.TRANSLATION_JOB_FOREGROUND_TIMEOUT_MS || process.env.TRANSLATION_JOB_TIMEOUT_MS || '300000',
+    10
+);
+const BACKGROUND_BODY_TIMEOUT_MS = Number.parseInt(process.env.TRANSLATION_JOB_BACKGROUND_BODY_TIMEOUT_MS || '120000', 10);
+const BACKGROUND_SUBJECT_TIMEOUT_MS = Number.parseInt(process.env.TRANSLATION_JOB_BACKGROUND_SUBJECT_TIMEOUT_MS || '60000', 10);
 // 卡死检测阈值（毫秒），running 状态超过此时间的任务将被自动恢复
 const JOB_STUCK_THRESHOLD_MS = Number.parseInt(process.env.TRANSLATION_JOB_STUCK_THRESHOLD_MS || '600000', 10); // 10 min
+const JOB_ADMISSION_DEFER_DELAY_MS = Number.parseInt(process.env.TRANSLATION_JOB_ADMISSION_DEFER_DELAY_MS || '5000', 10);
+
+const JOB_ORDER = [
+    ['force', 'DESC'],
+    ['nextRunAt', 'ASC'],
+    ['updatedAt', 'ASC'],
+    ['id', 'ASC'],
+];
+
+function buildClaimPendingJobsSql(tableName = 'TranslationJobs') {
+    return `
+        WITH candidates AS (
+            SELECT "id"
+            FROM "${tableName}"
+            WHERE "status" IN ('queued', 'retrying')
+              AND ("nextRunAt" IS NULL OR "nextRunAt" <= :now)
+            ORDER BY "force" DESC, "nextRunAt" ASC NULLS FIRST, "updatedAt" ASC, "id" ASC
+            LIMIT :limit
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE "${tableName}" AS job
+        SET "status" = 'running',
+            "startedAt" = :startedAt,
+            "error" = NULL,
+            "updatedAt" = :startedAt
+        FROM candidates
+        WHERE job."id" = candidates."id"
+        RETURNING job.*
+    `;
+}
 
 function clamp(value, min, max) {
     return Math.min(Math.max(value, min), max);
+}
+
+function normalizePositiveInt(value, fallback) {
+    const parsed = Number.parseInt(String(value), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function isForegroundJob(job) {
+    return Boolean(job?.force);
+}
+
+function isSubjectJob(job) {
+    return job?.type === 'subject' || Boolean(job?.simple);
+}
+
+function shouldReuseInFlightJob(options = {}) {
+    return !Boolean(options.force);
+}
+
+function getInitialNextRunAt(options = {}, now = new Date()) {
+    return Boolean(options.force) ? new Date(0) : now;
+}
+
+function getJobMaxAttempts(job = {}) {
+    if (isForegroundJob(job)) {
+        return clamp(normalizePositiveInt(FOREGROUND_JOB_MAX_ATTEMPTS, 5), 1, 10);
+    }
+    if (isSubjectJob(job)) return BACKGROUND_SUBJECT_MAX_ATTEMPTS;
+    return BACKGROUND_BODY_MAX_ATTEMPTS;
+}
+
+function getJobTimeoutMs(job = {}) {
+    if (isForegroundJob(job)) {
+        return clamp(normalizePositiveInt(FOREGROUND_JOB_TIMEOUT_MS, 300000), 30_000, 1_800_000);
+    }
+    if (isSubjectJob(job)) {
+        return clamp(normalizePositiveInt(BACKGROUND_SUBJECT_TIMEOUT_MS, 60000), 30_000, 1_800_000);
+    }
+    return clamp(normalizePositiveInt(BACKGROUND_BODY_TIMEOUT_MS, 120000), 30_000, 1_800_000);
 }
 
 function computeBackoffMs(attempt) {
@@ -151,7 +228,7 @@ class TranslationJobsService {
         if (!job) return false;
 
         const nextAttempts = (job.attempts || 0) + 1;
-        const maxAttempts = job.maxAttempts || JOB_MAX_ATTEMPTS;
+        const maxAttempts = job.maxAttempts || getJobMaxAttempts(job);
         const message = String(reason || '将自动重试');
 
         if (nextAttempts >= maxAttempts) {
@@ -204,16 +281,18 @@ class TranslationJobsService {
         const simple = Boolean(options.simple);
         const type = options.type === 'subject' ? 'subject' : 'body';
 
-        // 检查是否有 in-flight 任务（queued / running / retrying），避免重复入队
-        const existing = await TranslationJob.findOne({
-            where: {
-                emailId: id,
-                type,
-                status: { [Op.in]: ['queued', 'running', 'retrying'] },
-            },
-            order: [['updatedAt', 'DESC'], ['id', 'DESC']],
-        });
-        if (existing) return existing;
+        // 非强制任务复用 in-flight 任务；强制任务来自用户手动重翻译，需要独立排队并优先执行。
+        if (shouldReuseInFlightJob({ force })) {
+            const existing = await TranslationJob.findOne({
+                where: {
+                    emailId: id,
+                    type,
+                    status: { [Op.in]: ['queued', 'running', 'retrying'] },
+                },
+                order: [['updatedAt', 'DESC'], ['id', 'DESC']],
+            });
+            if (existing) return existing;
+        }
 
         // 非强制模式下，检查是否已有成功的翻译结果（避免重复翻译）
         if (!force) {
@@ -232,6 +311,23 @@ class TranslationJobsService {
             }
         }
 
+        // 非强制模式下，检查是否已有不可恢复的 failed 任务（避免死循环入队）
+        if (!force) {
+            const NON_RETRYABLE_ERRORS = ['邮件没有可翻译的内容', 'Insufficient Balance', '余额不足', 'invalid_api_key', 'model_not_found'];
+            const recentFailed = await TranslationJob.findOne({
+                where: {
+                    emailId: id,
+                    type,
+                    status: 'failed',
+                    error: { [Op.ne]: null },
+                },
+                order: [['updatedAt', 'DESC'], ['id', 'DESC']],
+            });
+            if (recentFailed && NON_RETRYABLE_ERRORS.some(k => (recentFailed.error || '').includes(k))) {
+                return recentFailed;
+            }
+        }
+
         return TranslationJob.create({
             emailId: id,
             type,
@@ -239,8 +335,8 @@ class TranslationJobsService {
             force,
             simple,
             attempts: 0,
-            maxAttempts: JOB_MAX_ATTEMPTS,
-            nextRunAt: now,
+            maxAttempts: getJobMaxAttempts({ force, simple, type }),
+            nextRunAt: getInitialNextRunAt({ force }, now),
         });
     }
 
@@ -280,25 +376,11 @@ class TranslationJobsService {
             const now = new Date();
             const limit = maxConc - this._active;
 
-            const jobs = await TranslationJob.findAll({
-                where: {
-                    status: { [Op.in]: ['queued', 'retrying'] },
-                    [Op.or]: [
-                        { nextRunAt: null },
-                        { nextRunAt: { [Op.lte]: now } },
-                    ],
-                },
-                order: [
-                    ['nextRunAt', 'ASC'],
-                    ['updatedAt', 'ASC'],
-                    ['id', 'ASC'],
-                ],
-                limit,
-            });
+            const claim = await this._claimPendingJobs(limit, now);
 
-            for (const job of jobs) {
+            for (const job of claim.jobs) {
                 this._active += 1;
-                this._runJob(job)
+                this._runJob(job, { alreadyClaimed: claim.alreadyClaimed })
                     .catch(err => console.error('[TranslationJob] Job run error:', err?.message || err))
                     .finally(() => {
                         this._active = Math.max(0, this._active - 1);
@@ -307,6 +389,35 @@ class TranslationJobsService {
         } finally {
             this._running = false;
         }
+    }
+
+    async _claimPendingJobs(limit, now = new Date()) {
+        if (sequelize.getDialect && sequelize.getDialect() === 'postgres') {
+            const [rows] = await sequelize.query(buildClaimPendingJobsSql(TranslationJob.tableName), {
+                replacements: { limit, now, startedAt: now },
+            });
+            return {
+                jobs: Array.isArray(rows) ? rows : [],
+                alreadyClaimed: true,
+            };
+        }
+
+        const jobs = await TranslationJob.findAll({
+            where: {
+                status: { [Op.in]: ['queued', 'retrying'] },
+                [Op.or]: [
+                    { nextRunAt: null },
+                    { nextRunAt: { [Op.lte]: now } },
+                ],
+            },
+            order: JOB_ORDER,
+            limit,
+        });
+
+        return {
+            jobs,
+            alreadyClaimed: false,
+        };
     }
 
     /**
@@ -336,34 +447,56 @@ class TranslationJobsService {
         }
     }
 
-    async _runJob(job) {
+    async _runJob(job, options = {}) {
         const jobId = job.id;
         const emailId = job.emailId;
-        const startedAt = new Date();
+        const startedAt = job.startedAt || new Date();
         const type = job.type === 'subject' ? 'subject' : 'body';
-        const timeoutMs = clamp(JOB_TIMEOUT_MS, 30_000, 1_800_000); // 30s ~ 30min
+        const timeoutMs = getJobTimeoutMs(job);
 
-        // Optimistic "claim" update: if another tick already moved it, skip.
-        const [updated] = await TranslationJob.update(
-            { status: 'running', startedAt, error: null, updatedAt: new Date() },
-            { where: { id: jobId, status: { [Op.in]: ['queued', 'retrying'] } } }
-        );
-        if (updated === 0) return;
+        if (!options.alreadyClaimed) {
+            // Fallback optimistic claim for non-Postgres test/dev environments.
+            const [updated] = await TranslationJob.update(
+                { status: 'running', startedAt, error: null, updatedAt: new Date() },
+                { where: { id: jobId, status: { [Op.in]: ['queued', 'retrying'] } } }
+            );
+            if (updated === 0) return;
+        }
 
         try {
             // 超时保护：如果翻译调用在 timeoutMs 内未完成，强制中断
             const translatePromise = this._executeTranslation(job, type, emailId);
+            let timeoutId = null;
             const timeoutPromise = new Promise((_, reject) => {
-                setTimeout(() => reject(new Error(`翻译任务超时（${timeoutMs / 1000}s），将自动重试`)), timeoutMs);
+                timeoutId = setTimeout(() => reject(new Error(`翻译任务超时（${timeoutMs / 1000}s），将自动重试`)), timeoutMs);
             });
-            await Promise.race([translatePromise, timeoutPromise]);
+            try {
+                await Promise.race([translatePromise, timeoutPromise]);
+            } finally {
+                if (timeoutId) clearTimeout(timeoutId);
+            }
         } catch (err) {
+            if (workloadScheduler.isBusyError(err)) {
+                await TranslationJob.update(
+                    {
+                        status: 'queued',
+                        error: `${err.code}:${err.reason || 'busy'}`,
+                        nextRunAt: new Date(Date.now() + JOB_ADMISSION_DEFER_DELAY_MS),
+                        startedAt: freshStartedAtOr(job.startedAt, startedAt),
+                        finishedAt: null,
+                    },
+                    { where: { id: jobId } }
+                );
+                console.warn(`[TranslationJob] emailId=${emailId} jobId=${jobId} deferred by admission control: ${err.reason || 'busy'}`);
+                return;
+            }
+
             const message = err?.message || String(err);
             const retryable = isRetryableError(err);
 
             const fresh = await TranslationJob.findByPk(jobId);
             const attempts = (fresh?.attempts || 0) + 1;
-            const maxAttempts = fresh?.maxAttempts || JOB_MAX_ATTEMPTS;
+            const maxAttempts = fresh?.maxAttempts || getJobMaxAttempts(job);
 
             if (retryable && attempts < maxAttempts) {
                 const delay = computeBackoffMs(attempts);
@@ -400,12 +533,16 @@ class TranslationJobsService {
      */
     async _executeTranslation(job, type, emailId) {
         const jobId = job.id;
+        const workloadFeature = job.force
+            ? 'translation_job_foreground'
+            : 'translation_job_background';
 
         const translateArgs = {
             emailId,
             force: Boolean(job.force),
             simple: Boolean(job.simple),
             type,
+            workloadFeature,
         };
 
         if (type === 'subject') {
@@ -447,7 +584,22 @@ class TranslationJobsService {
     }
 }
 
+function freshStartedAtOr(existingStartedAt, fallbackStartedAt) {
+    return existingStartedAt || fallbackStartedAt || new Date();
+}
+
 const instance = new TranslationJobsService();
 module.exports = instance;
 // 仅供测试使用
-module.exports._internal = { isRetryableError, computeBackoffMs, containsTranslationErrorMarkers, clamp };
+module.exports._internal = {
+    isRetryableError,
+    computeBackoffMs,
+    containsTranslationErrorMarkers,
+    clamp,
+    getJobMaxAttempts,
+    getJobTimeoutMs,
+    getInitialNextRunAt,
+    shouldReuseInFlightJob,
+    JOB_ORDER,
+    buildClaimPendingJobsSql,
+};

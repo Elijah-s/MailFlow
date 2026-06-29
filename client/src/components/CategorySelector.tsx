@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
-import { Tag, ChevronDown } from 'lucide-react';
-import './CategorySelector.css';
+import { Tag, ChevronDown, Check } from 'lucide-react';
+// Uses shared custom-dropdown styles from index.css
 
 interface Category {
     id: number;
@@ -70,43 +70,42 @@ export default function CategorySelector({ value, onChange, disabled }: Category
     const selectedCategory = categories.find(c => c.name === value);
 
     return (
-        <div className="category-selector" ref={dropdownRef}>
+        <div className="custom-dropdown-container" ref={dropdownRef}>
             <button
-                className={`category-selector-trigger ${value ? 'has-value' : ''} ${disabled ? 'readonly' : ''}`}
+                className={`custom-select-trigger ${value ? 'active' : ''} ${disabled ? 'readonly' : ''}`}
                 onClick={() => !disabled && setShowDropdown(!showDropdown)}
                 disabled={loading || disabled}
+                style={{ height: '32px' }}
             >
-                <Tag size={16} />
-                <span className="category-label">
-                    {selectedCategory ? selectedCategory.displayName : '选择问题类型'}
-                </span>
+                <Tag size={14} />
                 {selectedCategory && (
                     <span
-                        className="category-color-dot"
+                        className="custom-color-dot"
                         style={{ backgroundColor: selectedCategory.color || '#808080' }}
                     />
                 )}
-                <ChevronDown size={14} className={showDropdown ? 'rotated' : ''} />
+                <span className="custom-select-label">
+                    {selectedCategory ? selectedCategory.displayName : '选择问题类型'}
+                </span>
+                <ChevronDown size={14} className={`chevron ${showDropdown ? 'rotated' : ''}`} />
             </button>
 
             {showDropdown && (
-                <div className="category-dropdown">
-                    <div className="category-dropdown-header">问题分类</div>
-                    <div className="category-list">
+                <div className="custom-dropdown-menu">
+                    <div className="custom-dropdown-header">问题分类</div>
+                    <div className="custom-dropdown-list">
                         {categories.map(category => (
                             <button
                                 key={category.id}
-                                className={`category-item ${value === category.name ? 'active' : ''}`}
+                                className={`custom-dropdown-item ${value === category.name ? 'selected' : ''}`}
                                 onClick={() => handleSelectCategory(category.name)}
                             >
                                 <span
-                                    className="category-color-dot"
+                                    className="custom-color-dot"
                                     style={{ backgroundColor: category.color || '#808080' }}
                                 />
-                                <span className="category-name">{category.displayName}</span>
-                                {value === category.name && (
-                                    <span className="category-check">✓</span>
-                                )}
+                                <span>{category.displayName}</span>
+                                {value === category.name && <Check size={14} className="custom-check-icon" />}
                             </button>
                         ))}
                     </div>

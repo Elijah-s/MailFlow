@@ -19,6 +19,9 @@ interface FeatureAssignment {
     polish: { providerId: string; model: string; fallbackProviderId?: string; fallbackModel?: string };
     analysis: { providerId: string; model: string; enabled: boolean };
     spamFilter: { providerId: string; model: string; fallbackProviderId?: string; fallbackModel?: string };
+    autoReplyV3: { providerId: string; model: string; fallbackProviderId?: string; fallbackModel?: string };
+    draftReply: { providerId: string; model: string; fallbackProviderId?: string; fallbackModel?: string };
+    threadSummary: { providerId: string; model: string; fallbackProviderId?: string; fallbackModel?: string };
 }
 
 // Spam log item type
@@ -52,8 +55,30 @@ const DEFAULT_FEATURE_ASSIGNMENT: FeatureAssignment = {
     translation: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
     polish: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
     analysis: { providerId: '', model: '', enabled: false },
-    spamFilter: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' }
+    spamFilter: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
+    autoReplyV3: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
+    draftReply: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
+    threadSummary: { providerId: '', model: '', fallbackProviderId: '', fallbackModel: '' },
 };
+
+type RoutableFeature = 'translation' | 'polish' | 'analysis' | 'spamFilter' | 'autoReplyV3' | 'draftReply' | 'threadSummary';
+
+function normalizeFeatureAssignment(value?: Partial<FeatureAssignment>): FeatureAssignment {
+    const autoReplyV3Value: Partial<FeatureAssignment['autoReplyV3']> = value?.autoReplyV3 || {};
+    const legacyDraftReplyValue: Partial<FeatureAssignment['draftReply']> = value?.draftReply || {};
+    const autoReplyV3Fallback = (!autoReplyV3Value.providerId && !autoReplyV3Value.model)
+        ? legacyDraftReplyValue
+        : {};
+    return {
+        translation: { ...DEFAULT_FEATURE_ASSIGNMENT.translation, ...(value?.translation || {}) },
+        polish: { ...DEFAULT_FEATURE_ASSIGNMENT.polish, ...(value?.polish || {}) },
+        analysis: { ...DEFAULT_FEATURE_ASSIGNMENT.analysis, ...(value?.analysis || {}) },
+        spamFilter: { ...DEFAULT_FEATURE_ASSIGNMENT.spamFilter, ...(value?.spamFilter || {}) },
+        autoReplyV3: { ...DEFAULT_FEATURE_ASSIGNMENT.autoReplyV3, ...autoReplyV3Fallback, ...autoReplyV3Value },
+        draftReply: { ...DEFAULT_FEATURE_ASSIGNMENT.draftReply, ...(value?.draftReply || {}) },
+        threadSummary: { ...DEFAULT_FEATURE_ASSIGNMENT.threadSummary, ...(value?.threadSummary || {}) },
+    };
+}
 
 interface AIConfigProps {
     readOnly?: boolean;
@@ -77,13 +102,13 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
         const fetchPermissions = async () => {
             try {
                 const token = localStorage.getItem('token');
-                // We can cache this or fetch from user profile if available, 
+                // We can cache this or fetch from user profile if available,
                 // but checking /api/users/me or similar would be better.
-                // For now, let's assume if we can hit POST /ai-config it works, 
+                // For now, let's assume if we can hit POST /ai-config it works,
                 // but UI needs to know.
                 // Let's rely on the Users API or decoding the token if it contained permissions (it doesn't).
                 // Actually, let's use a new endpoint or the existing /users check?
-                // The client.ts update added permissions to UsersResponse. 
+                // The client.ts update added permissions to UsersResponse.
                 // Let's just fetch current user info or assume passed props?
                 // The component prop `readOnly` is passed from parent.
                 // Let's check `client.getUsers()`? bit heavy.
@@ -91,8 +116,8 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
                 // No, roles overlap.
 
                 // Let's simply check if we can POST /ai-config (HEAD or OPTIONS?)
-                // Or better, let's use the user object from localStorage and the known rules for now, 
-                // UNTIL we have a dedicated /me/permissions endpoint. 
+                // Or better, let's use the user object from localStorage and the known rules for now,
+                // UNTIL we have a dedicated /me/permissions endpoint.
                 // Wait, I updated /api/users to return permissions, but that lists ALL users.
 
                 // Correction: `permissions` object in `UsersResponse` is for the *current user* request.
@@ -217,8 +242,8 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
             const models = Array.isArray(data.models) ? data.models : [];
             setAvailableProviderModels(models);
             setEditingProvider(prev => (prev ? { ...prev, models } : prev));
-        } catch (e: any) {
-            setProviderModelsError(e?.message || '获取模型列表失败');
+        } catch (e: unknown) {
+            setProviderModelsError(e instanceof Error ? e.message : '获取模型列表失败');
         } finally {
             setProviderModelsLoading(false);
         }
@@ -309,7 +334,7 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
                 const data = await response.json();
                 setProviders(data.providers || []);
                 setTargetLanguage(data.targetLanguage || 'zh-CN');
-                setFeatureAssignment(data.featureAssignment || DEFAULT_FEATURE_ASSIGNMENT);
+                setFeatureAssignment(normalizeFeatureAssignment(data.featureAssignment));
             }
         } catch (error) {
             console.error('Failed to load AI config:', error);
@@ -340,7 +365,7 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
         }
     };
 
-    const handleFeatureProviderChange = (feature: 'translation' | 'polish' | 'analysis' | 'spamFilter', providerId: string) => {
+    const handleFeatureProviderChange = (feature: RoutableFeature, providerId: string) => {
         const provider = providers.find(p => p.id === providerId);
         setFeatureAssignment(prev => ({
             ...prev,
@@ -348,7 +373,7 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
         }));
     };
 
-    const handleFeatureModelChange = (feature: 'translation' | 'polish' | 'analysis' | 'spamFilter', model: string) => {
+    const handleFeatureModelChange = (feature: RoutableFeature, model: string) => {
         setFeatureAssignment(prev => ({
             ...prev,
             [feature]: { ...prev[feature], model }
@@ -358,6 +383,39 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
     const getProviderModels = (providerId: string): string[] => {
         return providers.find(p => p.id === providerId)?.models || [];
     };
+
+    const renderPrimaryFeatureFields = (feature: 'autoReplyV3' | 'threadSummary') => (
+        <div className="fc-body">
+            <div className="fc-field provider-field">
+                <label>服务商</label>
+                <select
+                    className="kb-input"
+                    value={featureAssignment[feature].providerId}
+                    disabled={isReadOnly}
+                    onChange={e => handleFeatureProviderChange(feature, e.target.value)}
+                >
+                    <option value="">选择服务商...</option>
+                    {providers.map(p => (
+                        <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                </select>
+            </div>
+            <div className="fc-field model-field">
+                <label>模型</label>
+                <select
+                    className="kb-input"
+                    value={featureAssignment[feature].model}
+                    disabled={!featureAssignment[feature].providerId || isReadOnly}
+                    onChange={e => handleFeatureModelChange(feature, e.target.value)}
+                >
+                    <option value="">选择模型...</option>
+                    {getProviderModels(featureAssignment[feature].providerId).map(m => (
+                        <option key={m} value={m}>{m}</option>
+                    ))}
+                </select>
+            </div>
+        </div>
+    );
 
     const handleAddProvider = (type: 'openai' | 'deepseek' | 'custom') => {
         const defaults = type === 'custom' ? null : DEFAULT_PROVIDERS[type];
@@ -491,7 +549,7 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
                             <span>服务商</span>
                         </div>
                         {!isReadOnly && (
-                            <button className="icon-btn" onClick={() => handleAddProvider('custom')} title="添加服务商">
+                            <button className="icon-btn add-provider-btn" onClick={() => handleAddProvider('custom')} title="添加服务商">
                                 <Plus size={16} />
                             </button>
                         )}
@@ -671,7 +729,7 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
                                                     <div className="custom-dropdown-list">
                                                         <button
                                                             className={`custom-dropdown-item ${!featureAssignment.translation.fallbackProviderId ? 'selected' : ''}`}
-                                                            onClick={() => selectOption('', (_: string) => {
+                                                            onClick={() => selectOption('', () => {
                                                                 setFeatureAssignment(prev => ({
                                                                     ...prev,
                                                                     translation: { ...prev.translation, fallbackProviderId: '', fallbackModel: '' }
@@ -856,7 +914,7 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
                                                     <div className="custom-dropdown-list">
                                                         <button
                                                             className={`custom-dropdown-item ${!featureAssignment.polish.fallbackProviderId ? 'selected' : ''}`}
-                                                            onClick={() => selectOption('', (_: string) => {
+                                                            onClick={() => selectOption('', () => {
                                                                 setFeatureAssignment(prev => ({
                                                                     ...prev,
                                                                     polish: { ...prev.polish, fallbackProviderId: '', fallbackModel: '' }
@@ -931,6 +989,28 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
                                     </div>
                                 </div>
                             </div>
+                        </div>
+
+                        <div className="feature-card-v3">
+                            <div className="fc-header">
+                                <Sparkles className="fc-icon p" size={18} />
+                                <div className="fc-titles">
+                                    <h3>AutoReply v3 决策模型</h3>
+                                    <p>分类、规则匹配与审批任务生成，不自动发送</p>
+                                </div>
+                            </div>
+                            {renderPrimaryFeatureFields('autoReplyV3')}
+                        </div>
+
+                        <div className="feature-card-v3">
+                            <div className="fc-header">
+                                <Activity className="fc-icon t" size={18} />
+                                <div className="fc-titles">
+                                    <h3>线程摘要</h3>
+                                    <p>往来记录历史摘要；留空时沿用翻译功能配置</p>
+                                </div>
+                            </div>
+                            {renderPrimaryFeatureFields('threadSummary')}
                         </div>
 
                         <div className="feature-card-v3">
@@ -1041,7 +1121,7 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
                                                     <div className="custom-dropdown-list">
                                                         <button
                                                             className={`custom-dropdown-item ${!featureAssignment.spamFilter.fallbackProviderId ? 'selected' : ''}`}
-                                                            onClick={() => selectOption('', (_: string) => {
+                                                            onClick={() => selectOption('', () => {
                                                                 setFeatureAssignment(prev => ({
                                                                     ...prev,
                                                                     spamFilter: { ...prev.spamFilter, fallbackProviderId: '', fallbackModel: '' }
@@ -1300,11 +1380,14 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
             {
                 showAddModal && editingProvider && (
                     <div className="modal-overlay" onClick={() => setShowAddModal(false)}>
-                        <div className="modal-content" onClick={e => e.stopPropagation()}>
-                            <div className="modal-header">
-                                <h3>{editingProvider.id.length > 5 ? '编辑服务商' : '添加服务商'}</h3>
+                        <div className="modal-content provider-modal" onClick={e => e.stopPropagation()}>
+                            <div className="modal-header provider-modal-header">
+                                <div>
+                                    <h3>{editingProvider.id.length > 5 ? '编辑服务商' : '添加服务商'}</h3>
+                                    <p>配置 OpenAI 兼容接口与可用模型</p>
+                                </div>
                             </div>
-                            <div className="modal-body">
+                            <div className="modal-body provider-modal-body">
                                 <div className="form-group">
                                     <label>服务商名称</label>
                                     <input
@@ -1329,9 +1412,18 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
                                         onChange={e => setEditingProvider({ ...editingProvider, apiKey: e.target.value })}
                                     />
                                 </div>
-                                <div className="form-group">
-                                    <label className="model-label-row">
-                                        <span>可用模型（自动获取）</span>
+                                <div className="form-group model-picker-card">
+                                    <div className="model-label-row">
+                                        <div>
+                                            <label>可用模型</label>
+                                            <div className={`model-hint ${providerModelsError ? 'error' : ''}`}>
+                                                {providerModelsError
+                                                    ? providerModelsError
+                                                    : availableProviderModels.length > 0
+                                                        ? `已获取 ${availableProviderModels.length} 个模型，已选择 ${editingProvider.models.length} 个`
+                                                        : '填写 Base URL 和 API Key 后将自动获取模型列表'}
+                                            </div>
+                                        </div>
                                         <button
                                             type="button"
                                             className="btn-refresh-models"
@@ -1340,32 +1432,58 @@ export default function AIConfig({ readOnly = false }: AIConfigProps) {
                                         >
                                             {providerModelsLoading ? '获取中...' : '获取模型'}
                                         </button>
-                                    </label>
-                                    {providerModelsError && <div className="model-hint error">{providerModelsError}</div>}
-                                    {!providerModelsError && (
-                                        <div className="model-hint">
-                                            {availableProviderModels.length > 0
-                                                ? `已获取 ${availableProviderModels.length} 个模型`
-                                                : '填写 Base URL 和 API Key 后将自动获取模型列表'}
+                                    </div>
+
+                                    {availableProviderModels.length > 0 ? (
+                                        <>
+                                            <div className="model-picker-actions">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setEditingProvider({ ...editingProvider, models: availableProviderModels })}
+                                                >
+                                                    全选
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setEditingProvider({ ...editingProvider, models: [] })}
+                                                >
+                                                    清空
+                                                </button>
+                                            </div>
+                                            <div className="model-option-list" role="listbox" aria-label="可用模型" aria-multiselectable="true">
+                                                {availableProviderModels.map(m => {
+                                                    const selected = editingProvider.models.includes(m);
+                                                    return (
+                                                        <button
+                                                            key={m}
+                                                            type="button"
+                                                            className={`model-option ${selected ? 'selected' : ''}`}
+                                                            role="option"
+                                                            aria-selected={selected}
+                                                            onClick={() => {
+                                                                const nextModels = selected
+                                                                    ? editingProvider.models.filter(model => model !== m)
+                                                                    : [...editingProvider.models, m];
+                                                                setEditingProvider({ ...editingProvider, models: nextModels });
+                                                            }}
+                                                        >
+                                                            <span className="model-option-icon"><Zap size={13} /></span>
+                                                            <span className="model-option-name" title={m}>{m}</span>
+                                                            {selected && <Check size={14} className="model-option-check" />}
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
+                                        </>
+                                    ) : (
+                                        <div className="model-empty-state">
+                                            <Zap size={18} />
+                                            <span>暂无模型列表</span>
                                         </div>
                                     )}
-                                    <select
-                                        className="models-select"
-                                        multiple
-                                        value={editingProvider.models}
-                                        onChange={e => {
-                                            const selected = Array.from(e.target.selectedOptions).map(o => o.value);
-                                            setEditingProvider({ ...editingProvider, models: selected });
-                                        }}
-                                        disabled={availableProviderModels.length === 0}
-                                    >
-                                        {availableProviderModels.map(m => (
-                                            <option key={m} value={m}>{m}</option>
-                                        ))}
-                                    </select>
                                 </div>
                             </div>
-                            <div className="modal-footer">
+                            <div className="modal-footer provider-modal-footer">
                                 <button className="btn-cancel" onClick={() => setShowAddModal(false)}>取消</button>
                                 <button className="btn-confirm" onClick={handleSaveProvider}>确认保存</button>
                             </div>

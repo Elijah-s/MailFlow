@@ -8,10 +8,11 @@ interface DateRangePickerProps {
     onChange: (start: string, end: string) => void;
     maxDate?: string;
     align?: 'left' | 'right' | 'center';
+    variant?: 'default' | 'compact';
 }
 
-export default function DateRangePicker({ startDate, endDate, onChange, maxDate, align = 'center' }: DateRangePickerProps) {
-    const isValidDate = (d: any) => d instanceof Date && !isNaN(d.getTime());
+export default function DateRangePicker({ startDate, endDate, onChange, maxDate, align = 'center', variant = 'default' }: DateRangePickerProps) {
+    const isValidDate = (d: unknown) => d instanceof Date && !isNaN(d.getTime());
 
     const [isOpen, setIsOpen] = useState(false);
     const [selecting, setSelecting] = useState<'start' | 'end' | null>(null);
@@ -55,6 +56,9 @@ export default function DateRangePicker({ startDate, endDate, onChange, maxDate,
         if (!dateStr) return '选择日期';
         const d = new Date(dateStr);
         if (!isValidDate(d)) return '选择日期';
+        if (variant === 'compact') {
+            return `${String(d.getFullYear()).slice(2)}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
+        }
         return `${d.getFullYear()}年${String(d.getMonth() + 1).padStart(2, '0')}月${String(d.getDate()).padStart(2, '0')}日`;
     };
 
@@ -168,7 +172,7 @@ export default function DateRangePicker({ startDate, endDate, onChange, maxDate,
     const weekDays = ['一', '二', '三', '四', '五', '六', '日'];
 
     return (
-        <div className="date-range-picker-container" ref={containerRef}>
+        <div className={`date-range-picker-container ${variant === 'compact' ? 'compact' : ''}`} ref={containerRef}>
             <div className="date-range-display" onClick={() => {
                 setTempStart(startDate);
                 setTempEnd(endDate);

@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { Save, Plus, Trash2, Loader, AlertCircle, Check, Eye, EyeOff, GripVertical } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { Save, Plus, Trash2, Loader, AlertCircle, Check, Eye, EyeOff, GripVertical, ChevronDown } from 'lucide-react';
 import {
     DndContext,
     closestCenter,
@@ -35,6 +35,19 @@ interface Announcement {
     sections: Section[];
     updatedAt: string | null;
 }
+
+const ITEMS_PER_PAGE = 5;
+
+const POPUP_RULE_OPTIONS: Array<{ value: Announcement['popupRule']; label: string }> = [
+    { value: 'daily', label: '每日一次' },
+    { value: 'session', label: '每次登录' },
+    { value: 'always', label: '始终弹出' },
+    { value: 'once', label: '仅一次（永久）' },
+];
+
+const getPopupRuleLabel = (value: Announcement['popupRule']) => {
+    return POPUP_RULE_OPTIONS.find(option => option.value === value)?.label || '每日一次';
+};
 
 // Sortable Item Component
 interface SortableItemProps {
@@ -72,11 +85,12 @@ function SortableItem({ id, item, index, sectionIndex, onUpdate, onRemove }: Sor
             >
                 <GripVertical size={14} />
             </button>
-            <input
-                type="text"
+            <textarea
                 value={item}
                 onChange={(e) => onUpdate(sectionIndex, index, e.target.value)}
                 placeholder="输入更新项..."
+                rows={Math.min(8, Math.max(1, item.split('\n').length))}
+                aria-label={`更新项 ${index + 1}`}
             />
             <button className="btn-remove-item" onClick={() => onRemove(sectionIndex, index)}>
                 <Trash2 size={12} />
@@ -98,6 +112,9 @@ export default function AnnouncementConfig() {
     const [endDate, setEndDate] = useState<string>('');
     const [sections, setSections] = useState<Section[]>([]);
     const [updatedAt, setUpdatedAt] = useState<string | null>(null);
+    const [itemPages, setItemPages] = useState<Record<number, number>>({});
+    const [showPopupRuleMenu, setShowPopupRuleMenu] = useState(false);
+    const popupRuleRef = useRef<HTMLDivElement>(null);
 
     // Drag and drop sensors
     const sensors = useSensors(
@@ -115,14 +132,43 @@ export default function AnnouncementConfig() {
             const items = updated[sectionIndex].items;
             const oldIndex = items.findIndex((_, i) => `item-${sectionIndex}-${i}` === active.id);
             const newIndex = items.findIndex((_, i) => `item-${sectionIndex}-${i}` === over.id);
+            if (oldIndex < 0 || newIndex < 0) return;
             updated[sectionIndex].items = arrayMove(items, oldIndex, newIndex);
             setSections(updated);
         }
     };
 
+    const getTotalPages = (itemCount: number) => Math.max(1, Math.ceil(itemCount / ITEMS_PER_PAGE));
+
+    const getSectionPage = (sectionIndex: number, itemCount: number) => {
+        const totalPages = getTotalPages(itemCount);
+        const page = itemPages[sectionIndex] || 1;
+        return Math.min(Math.max(page, 1), totalPages);
+    };
+
+    const setSectionPage = (sectionIndex: number, page: number, itemCount: number) => {
+        const totalPages = getTotalPages(itemCount);
+        const nextPage = Math.min(Math.max(page, 1), totalPages);
+        setItemPages(prev => ({ ...prev, [sectionIndex]: nextPage }));
+    };
+
     useEffect(() => {
         loadAnnouncement();
     }, []);
+
+    useEffect(() => {
+        const handleClickOutside = (event: MouseEvent) => {
+            if (popupRuleRef.current && !popupRuleRef.current.contains(event.target as Node)) {
+                setShowPopupRuleMenu(false);
+            }
+        };
+
+        if (showPopupRuleMenu) {
+            document.addEventListener('mousedown', handleClickOutside);
+        }
+
+        return () => document.removeEventListener('mousedown', handleClickOutside);
+    }, [showPopupRuleMenu]);
 
     const loadAnnouncement = async () => {
         try {
@@ -141,6 +187,7 @@ export default function AnnouncementConfig() {
             setStartDate(data.startDate || '');
             setEndDate(data.endDate || '');
             setSections(data.sections || []);
+            setItemPages({});
             setUpdatedAt(data.updatedAt);
         } catch {
             setError('加载公告失败');
@@ -185,10 +232,20 @@ export default function AnnouncementConfig() {
 
     const addSection = () => {
         setSections([...sections, { category: '新分类', icon: 'plus', items: [''] }]);
+        setItemPages(prev => ({ ...prev, [sections.length]: 1 }));
     };
 
     const removeSection = (index: number) => {
         setSections(sections.filter((_, i) => i !== index));
+        setItemPages(prev => {
+            const next: Record<number, number> = {};
+            Object.entries(prev).forEach(([key, page]) => {
+                const sectionIndex = Number(key);
+                if (sectionIndex < index) next[sectionIndex] = page;
+                if (sectionIndex > index) next[sectionIndex - 1] = page;
+            });
+            return next;
+        });
     };
 
     const updateSection = (index: number, field: keyof Section, value: string | string[]) => {
@@ -201,12 +258,15 @@ export default function AnnouncementConfig() {
         const updated = [...sections];
         updated[sectionIndex].items.unshift(''); // 添加到开头（倒序）
         setSections(updated);
+        setSectionPage(sectionIndex, 1, updated[sectionIndex].items.length);
     };
 
     const removeItem = (sectionIndex: number, itemIndex: number) => {
         const updated = [...sections];
         updated[sectionIndex].items = updated[sectionIndex].items.filter((_, i) => i !== itemIndex);
         setSections(updated);
+        const currentPage = itemPages[sectionIndex] || 1;
+        setSectionPage(sectionIndex, currentPage, updated[sectionIndex].items.length);
     };
 
     const updateItem = (sectionIndex: number, itemIndex: number, value: string) => {
@@ -264,39 +324,63 @@ export default function AnnouncementConfig() {
             )}
 
             <div className="config-body">
-                <div className="form-group">
-                    <label>公告标题</label>
-                    <input
-                        type="text"
-                        value={title}
-                        onChange={(e) => setTitle(e.target.value)}
-                        placeholder="例如: 本周系统更新日志"
-                    />
-                </div>
+                <div className="announcement-top-grid">
+                    <div className="form-group title-field">
+                        <label>公告标题</label>
+                        <input
+                            type="text"
+                            value={title}
+                            onChange={(e) => setTitle(e.target.value)}
+                            placeholder="例如: 2025-12-18 系统更新日志"
+                        />
+                    </div>
 
-                <div className="rules-section">
-                    <h3>弹出规则</h3>
-                    <div className="rules-grid">
-                        <div className="form-group">
-                            <label>弹出频率</label>
-                            <select value={popupRule} onChange={(e) => setPopupRule(e.target.value as 'daily' | 'session' | 'always' | 'once')}>
-                                <option value="daily">每日一次</option>
-                                <option value="session">每次登录</option>
-                                <option value="always">始终弹出</option>
-                                <option value="once">仅一次（永久）</option>
-                            </select>
+                    <div className="form-group rule-field">
+                        <label>弹出频率</label>
+                        <div className="popup-rule-dropdown" ref={popupRuleRef}>
+                            <button
+                                type="button"
+                                className={`popup-rule-trigger ${showPopupRuleMenu ? 'open' : ''}`}
+                                onClick={() => setShowPopupRuleMenu(open => !open)}
+                                aria-haspopup="listbox"
+                                aria-expanded={showPopupRuleMenu}
+                            >
+                                <span>{getPopupRuleLabel(popupRule)}</span>
+                                <ChevronDown size={14} />
+                            </button>
+                            {showPopupRuleMenu && (
+                                <div className="popup-rule-menu" role="listbox">
+                                    {POPUP_RULE_OPTIONS.map(option => (
+                                        <button
+                                            key={option.value}
+                                            type="button"
+                                            role="option"
+                                            aria-selected={popupRule === option.value}
+                                            className={`popup-rule-option ${popupRule === option.value ? 'selected' : ''}`}
+                                            onClick={() => {
+                                                setPopupRule(option.value);
+                                                setShowPopupRuleMenu(false);
+                                            }}
+                                        >
+                                            {option.label}
+                                            {popupRule === option.value && <Check size={13} />}
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
                         </div>
-                        <div className="form-group" style={{ gridColumn: 'span 2' }}>
-                            <label>有效期</label>
-                            <DateRangePicker
-                                startDate={startDate || ''}
-                                endDate={endDate || ''}
-                                onChange={(start, end) => {
-                                    setStartDate(start);
-                                    setEndDate(end);
-                                }}
-                            />
-                        </div>
+                    </div>
+
+                    <div className="form-group date-field">
+                        <label>有效期</label>
+                        <DateRangePicker
+                            startDate={startDate || ''}
+                            endDate={endDate || ''}
+                            onChange={(start, end) => {
+                                setStartDate(start);
+                                setEndDate(end);
+                            }}
+                        />
                     </div>
                 </div>
 
@@ -308,57 +392,97 @@ export default function AnnouncementConfig() {
                         </button>
                     </div>
 
-                    {sections.map((section, sIndex) => (
-                        <div className="section-card" key={sIndex}>
-                            <div className="section-header">
-                                <input
-                                    type="text"
-                                    value={section.category}
-                                    onChange={(e) => updateSection(sIndex, 'category', e.target.value)}
-                                    placeholder="分类名称"
-                                    className="section-title-input"
-                                />
-                                <select
-                                    value={section.icon}
-                                    onChange={(e) => updateSection(sIndex, 'icon', e.target.value)}
-                                >
-                                    <option value="plus">➕ 新功能</option>
-                                    <option value="palette">🎨 优化</option>
-                                    <option value="wrench">🔧 修复</option>
-                                </select>
-                                <button className="btn-remove" onClick={() => removeSection(sIndex)}>
-                                    <Trash2 size={14} />
-                                </button>
-                            </div>
-                            <div className="section-items">
-                                <button className="btn-add-item" onClick={() => addItem(sIndex)}>
-                                    <Plus size={12} /> 添加条目
-                                </button>
-                                <DndContext
-                                    sensors={sensors}
-                                    collisionDetection={closestCenter}
-                                    onDragEnd={handleDragEnd(sIndex)}
-                                >
-                                    <SortableContext
-                                        items={section.items.map((_, i) => `item-${sIndex}-${i}`)}
-                                        strategy={verticalListSortingStrategy}
+                    {sections.map((section, sIndex) => {
+                        const totalItems = section.items.length;
+                        const totalPages = getTotalPages(totalItems);
+                        const currentPage = getSectionPage(sIndex, totalItems);
+                        const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
+                        const visibleItems = section.items.slice(startIndex, startIndex + ITEMS_PER_PAGE);
+                        const endIndex = Math.min(startIndex + visibleItems.length, totalItems);
+
+                        return (
+                            <div className="section-card" key={sIndex}>
+                                <div className="section-header">
+                                    <input
+                                        type="text"
+                                        value={section.category}
+                                        onChange={(e) => updateSection(sIndex, 'category', e.target.value)}
+                                        placeholder="分类名称"
+                                        className="section-title-input"
+                                    />
+                                    <select
+                                        value={section.icon}
+                                        onChange={(e) => updateSection(sIndex, 'icon', e.target.value)}
                                     >
-                                        {section.items.map((item, iIndex) => (
-                                            <SortableItem
-                                                key={`item-${sIndex}-${iIndex}`}
-                                                id={`item-${sIndex}-${iIndex}`}
-                                                item={item}
-                                                index={iIndex}
-                                                sectionIndex={sIndex}
-                                                onUpdate={updateItem}
-                                                onRemove={removeItem}
-                                            />
-                                        ))}
-                                    </SortableContext>
-                                </DndContext>
+                                        <option value="plus">➕ 新功能</option>
+                                        <option value="palette">🎨 优化</option>
+                                        <option value="wrench">🔧 修复</option>
+                                    </select>
+                                    <button className="btn-remove" onClick={() => removeSection(sIndex)}>
+                                        <Trash2 size={14} />
+                                    </button>
+                                </div>
+                                <div className="section-items">
+                                    <button className="btn-add-item" onClick={() => addItem(sIndex)}>
+                                        <Plus size={12} /> 添加条目
+                                    </button>
+                                    <DndContext
+                                        sensors={sensors}
+                                        collisionDetection={closestCenter}
+                                        onDragEnd={handleDragEnd(sIndex)}
+                                    >
+                                        <SortableContext
+                                            items={visibleItems.map((_, localIndex) => `item-${sIndex}-${startIndex + localIndex}`)}
+                                            strategy={verticalListSortingStrategy}
+                                        >
+                                            {visibleItems.map((item, localIndex) => {
+                                                const itemIndex = startIndex + localIndex;
+                                                return (
+                                                    <SortableItem
+                                                        key={`item-${sIndex}-${itemIndex}`}
+                                                        id={`item-${sIndex}-${itemIndex}`}
+                                                        item={item}
+                                                        index={itemIndex}
+                                                        sectionIndex={sIndex}
+                                                        onUpdate={updateItem}
+                                                        onRemove={removeItem}
+                                                    />
+                                                );
+                                            })}
+                                        </SortableContext>
+                                    </DndContext>
+                                    {totalItems > ITEMS_PER_PAGE && (
+                                        <div className="items-pagination">
+                                            <span className="items-page-summary">
+                                                {startIndex + 1}-{endIndex} / {totalItems}
+                                            </span>
+                                            <div className="items-page-controls">
+                                                <button
+                                                    type="button"
+                                                    className="items-page-btn"
+                                                    disabled={currentPage <= 1}
+                                                    onClick={() => setSectionPage(sIndex, currentPage - 1, totalItems)}
+                                                >
+                                                    上一页
+                                                </button>
+                                                <span className="items-page-index">
+                                                    {currentPage} / {totalPages}
+                                                </span>
+                                                <button
+                                                    type="button"
+                                                    className="items-page-btn"
+                                                    disabled={currentPage >= totalPages}
+                                                    onClick={() => setSectionPage(sIndex, currentPage + 1, totalItems)}
+                                                >
+                                                    下一页
+                                                </button>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
                             </div>
-                        </div>
-                    ))}
+                        );
+                    })}
                 </div>
             </div>
         </div>

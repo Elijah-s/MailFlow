@@ -5,6 +5,7 @@ import TiptapImage from '@tiptap/extension-image';
 import Placeholder from '@tiptap/extension-placeholder';
 import { X, Send, Loader, Paperclip, Image as ImageIcon, Bold, Italic, List, ListOrdered, Trash2, MailPlus, Sparkles, RefreshCw, Check, Edit3, Languages, Minus, Maximize2 } from 'lucide-react';
 import type { Email } from '../api/client';
+import ReplyFaqSidebar from './ReplyFaqSidebar';
 import './RichReplyEditor.css';
 
 interface Attachment {
@@ -19,11 +20,40 @@ interface Attachment {
 
 interface RichReplyEditorProps {
     email: Email;
+    canUseReplyFaq: boolean;
+    canManageReplyFaq: boolean;
     onClose: () => void;
     onSent: () => void;
 }
 
-export default function RichReplyEditor({ email, onClose, onSent }: RichReplyEditorProps) {
+function escapeHtml(text: string) {
+    return text
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function plainTextToHtml(text: string) {
+    return String(text || '')
+        .split(/\n{2,}/)
+        .map(block => block
+            .split('\n')
+            .map(line => escapeHtml(line))
+            .join('<br>'))
+        .filter(block => block.trim())
+        .map(block => `<p>${block}</p>`)
+        .join('');
+}
+
+export default function RichReplyEditor({
+    email,
+    canUseReplyFaq,
+    canManageReplyFaq,
+    onClose,
+    onSent,
+}: RichReplyEditorProps) {
     // Capture the initial email on mount - don't update when email prop changes
     const initialEmailRef = useRef(email);
     const replyEmail = initialEmailRef.current;
@@ -168,7 +198,7 @@ export default function RichReplyEditor({ email, onClose, onSent }: RichReplyEdi
                 Promise.allSettled(pending),
                 timeout
             ]);
-        } catch (err) {
+        } catch {
             // Timeout occurred - clear orphaned promises to unblock future sends
             console.warn('[RichReplyEditor] Upload wait timeout, clearing pending uploads');
             pendingUploadsRef.current.clear();
@@ -416,7 +446,16 @@ export default function RichReplyEditor({ email, onClose, onSent }: RichReplyEdi
             ws.onmessage = (event) => {
                 if (typeof event.data !== 'string') return;
 
-                let msg: any = null;
+                let msg: {
+                    type?: unknown;
+                    error?: unknown;
+                    file?: {
+                        url?: unknown;
+                        filename?: unknown;
+                        size?: unknown;
+                        mimetype?: unknown;
+                    };
+                } | null = null;
                 try {
                     msg = JSON.parse(event.data);
                 } catch {
@@ -821,6 +860,13 @@ export default function RichReplyEditor({ email, onClose, onSent }: RichReplyEdi
         target.scrollTop = ratio * targetMax;
     };
 
+    const handleInsertFaq = (body: string) => {
+        if (!editor) return;
+        editor.chain().focus().insertContent(plainTextToHtml(body)).run();
+    };
+
+    const showFaqSidebar = canUseReplyFaq && !isPolishing && polishResult === null && !isMinimized;
+
     return (
         <div className={`reply-editor-overlay ${isMinimized ? 'minimized' : ''}`}>
             {/* Minimized State - Bottom Right Card */}
@@ -840,7 +886,7 @@ export default function RichReplyEditor({ email, onClose, onSent }: RichReplyEdi
 
             {/* Normal Modal - Always rendered, visibility controlled by CSS */}
             <div
-                className={`reply-editor-modal rich-editor ${isDragging ? 'dragging' : ''} ${isMinimized ? 'modal-minimized' : ''}`}
+                className={`reply-editor-modal rich-editor ${isDragging ? 'dragging' : ''} ${isMinimized ? 'modal-minimized' : ''} ${showFaqSidebar ? 'faq-enabled' : ''}`}
                 ref={modalRef}
                 style={{
                     transform: `translate(${position.x}px, ${position.y}px)`,
@@ -850,59 +896,60 @@ export default function RichReplyEditor({ email, onClose, onSent }: RichReplyEdi
                 onPaste={handlePaste}
                 onMouseDown={handleDragStart}
             >
-                {/* Header - Draggable */}
-                <div className="reply-editor-header" style={{ cursor: 'grab' }}>
-                    <h3>回复邮件</h3>
-                    <div className="header-actions">
-                        <button className="btn-minimize" onClick={() => setIsMinimized(true)} title="最小化">
-                            <Minus size={18} />
-                        </button>
-                        <button className="btn-close" onClick={onClose} title="关闭">
-                            <X size={20} />
-                        </button>
-                    </div>
-                </div>
-
-                {/* Email Info (Hidden when polishing or comparing) */}
-                {!polishResult && !isPolishing && (
-                    <div className="reply-editor-info">
-                        <div className="info-row">
-                            <span className="info-label">收件人:</span>
-                            <span className="info-value">{replyEmail.from}</span>
-                            <button
-                                className="btn-add-cc"
-                                title="添加密送"
-                                onClick={() => setShowBcc(!showBcc)}
-                            >
-                                <MailPlus size={14} /> 密送
+                <div className="reply-editor-compose-pane">
+                    {/* Header - Draggable */}
+                    <div className="reply-editor-header" style={{ cursor: 'grab' }}>
+                        <h3>回复邮件</h3>
+                        <div className="header-actions">
+                            <button className="btn-minimize" onClick={() => setIsMinimized(true)} title="最小化">
+                                <Minus size={18} />
+                            </button>
+                            <button className="btn-close" onClick={onClose} title="关闭">
+                                <X size={20} />
                             </button>
                         </div>
+                    </div>
 
-                        {showBcc && (
+                    {/* Email Info (Hidden when polishing or comparing) */}
+                    {!polishResult && !isPolishing && (
+                        <div className="reply-editor-info">
                             <div className="info-row">
-                                <span className="info-label">密送:</span>
+                                <span className="info-label">收件人:</span>
+                                <span className="info-value">{replyEmail.from}</span>
+                                <button
+                                    className="btn-add-cc"
+                                    title="添加密送"
+                                    onClick={() => setShowBcc(!showBcc)}
+                                >
+                                    <MailPlus size={14} /> 密送
+                                </button>
+                            </div>
+
+                            {showBcc && (
+                                <div className="info-row">
+                                    <span className="info-label">密送:</span>
+                                    <input
+                                        className="input-bcc"
+                                        type="text"
+                                        placeholder="如有多个地址用逗号分隔"
+                                        value={bcc}
+                                        onChange={(e) => setBcc(e.target.value)}
+                                    />
+                                </div>
+                            )}
+
+                            <div className="info-row">
+                                <span className="info-label">主题:</span>
                                 <input
-                                    className="input-bcc"
+                                    className="input-subject"
                                     type="text"
-                                    placeholder="如有多个地址用逗号分隔"
-                                    value={bcc}
-                                    onChange={(e) => setBcc(e.target.value)}
+                                    value={subject}
+                                    onChange={(e) => setSubject(e.target.value)}
+                                    placeholder="输入邮件主题"
                                 />
                             </div>
-                        )}
-
-                        <div className="info-row">
-                            <span className="info-label">主题:</span>
-                            <input
-                                className="input-subject"
-                                type="text"
-                                value={subject}
-                                onChange={(e) => setSubject(e.target.value)}
-                                placeholder="输入邮件主题"
-                            />
                         </div>
-                    </div>
-                )}
+                    )}
 
                 {/* Toolbar (Hidden when polishing or comparing) */}
                 {!polishResult && !isPolishing && (
@@ -1112,43 +1159,44 @@ export default function RichReplyEditor({ email, onClose, onSent }: RichReplyEdi
                         })()}
                     </div>
                 ) : (
-                    <>
-                        <div
-                            className="reply-editor-body"
-                            onClick={() => editor?.chain().focus().run()}
-                        >
-                            <EditorContent editor={editor} />
-                        </div>
-
-                        {/* Attachments - only show in editor mode */}
-                        {attachments.length > 0 && (
-                            <div className="attachments-list">
-                                <div className="attachments-header">附件 ({attachments.length})</div>
-                                {attachments.map((att, index) => (
-                                    <div key={index} className="attachment-item">
-                                        <Paperclip size={14} />
-                                        <span className="attachment-name">{att.filename}</span>
-                                        <span className="attachment-size">({Math.round(att.size / 1024)} KB)</span>
-                                        {att.status === 'uploading' && (
-                                            <span className="attachment-size" style={{ marginLeft: 8 }}>上传中...</span>
-                                        )}
-                                        {att.status === 'failed' && (
-                                            <span className="attachment-size" style={{ marginLeft: 8, color: 'var(--danger, #ff6b6b)' }}>
-                                                上传失败
-                                            </span>
-                                        )}
-                                        <button
-                                            className="btn-remove-attachment"
-                                            onClick={() => removeAttachment(index)}
-                                            title="移除"
-                                        >
-                                            <Trash2 size={14} />
-                                        </button>
-                                    </div>
-                                ))}
+                    <div className="reply-editor-main">
+                        <div className="reply-editor-main-pane">
+                            <div
+                                className="reply-editor-body"
+                                onClick={() => editor?.chain().focus().run()}
+                            >
+                                <EditorContent editor={editor} />
                             </div>
-                        )}
-                    </>
+
+                            {attachments.length > 0 && (
+                                <div className="attachments-list">
+                                    <div className="attachments-header">附件 ({attachments.length})</div>
+                                    {attachments.map((att, index) => (
+                                        <div key={index} className="attachment-item">
+                                            <Paperclip size={14} />
+                                            <span className="attachment-name">{att.filename}</span>
+                                            <span className="attachment-size">({Math.round(att.size / 1024)} KB)</span>
+                                            {att.status === 'uploading' && (
+                                                <span className="attachment-size" style={{ marginLeft: 8 }}>上传中...</span>
+                                            )}
+                                            {att.status === 'failed' && (
+                                                <span className="attachment-size" style={{ marginLeft: 8, color: 'var(--danger, #ff6b6b)' }}>
+                                                    上传失败
+                                                </span>
+                                            )}
+                                            <button
+                                                className="btn-remove-attachment"
+                                                onClick={() => removeAttachment(index)}
+                                                title="移除"
+                                            >
+                                                <Trash2 size={14} />
+                                            </button>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    </div>
                 )}
 
                 {/* Error Message */}
@@ -1186,15 +1234,29 @@ export default function RichReplyEditor({ email, onClose, onSent }: RichReplyEdi
                     <div className="confirm-dialog-overlay">
                         <div className="confirm-dialog">
                             <div className="confirm-dialog-header">
-                                <span>✉️ 确认发送</span>
+                                <span className="confirm-dialog-icon">
+                                    <Send size={18} />
+                                </span>
+                                <div className="confirm-dialog-title-block">
+                                    <span className="confirm-dialog-title">确认发送</span>
+                                    <span className="confirm-dialog-subtitle">发送前请确认收件人和主题</span>
+                                </div>
                             </div>
                             <div className="confirm-dialog-body">
-                                <p>确定要发送这封邮件吗？</p>
                                 <div className="confirm-dialog-info">
-                                    <div><strong>收件人:</strong> {replyEmail.from}</div>
-                                    <div><strong>主题:</strong> {subject}</div>
+                                    <div className="confirm-dialog-row">
+                                        <strong>收件人</strong>
+                                        <span>{replyEmail.from}</span>
+                                    </div>
+                                    <div className="confirm-dialog-row">
+                                        <strong>主题</strong>
+                                        <span>{subject}</span>
+                                    </div>
                                     {attachments.length > 0 && (
-                                        <div><strong>附件:</strong> {attachments.length} 个文件</div>
+                                        <div className="confirm-dialog-row">
+                                            <strong>附件</strong>
+                                            <span>{attachments.length} 个文件</span>
+                                        </div>
                                     )}
                                 </div>
                             </div>
@@ -1209,6 +1271,15 @@ export default function RichReplyEditor({ email, onClose, onSent }: RichReplyEdi
                             </div>
                         </div>
                     </div>
+                )}
+                </div>
+
+                {showFaqSidebar && (
+                    <ReplyFaqSidebar
+                        email={replyEmail}
+                        canManage={canManageReplyFaq}
+                        onInsert={handleInsertFaq}
+                    />
                 )}
             </div>
         </div>

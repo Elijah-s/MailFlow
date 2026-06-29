@@ -38,7 +38,7 @@
     height: 40px;
     background: linear-gradient(135deg, var(--accent-gold), var(--accent-gold-dim));
     border-radius: 8px;
-    color: #000;
+    color: var(--accent-contrast);
     font-weight: bold;
     display: flex;
     align-items: center;
@@ -90,7 +90,7 @@
     background: linear-gradient(135deg, var(--accent-gold), var(--accent-gold-dim));
     border: none;
     border-radius: 6px;
-    color: #000;
+    color: var(--accent-contrast);
     font-family: var(--font-sans);
     font-size: var(--font-md);
     font-weight: 500;
@@ -127,6 +127,81 @@
     }
 }
 
+/* SSO Notice Styles */
+.sso-notice {
+    text-align: center;
+    padding: var(--space-lg) 0;
+}
+
+.sso-icon {
+    margin-bottom: var(--space-xl);
+    color: var(--accent-gold);
+    opacity: 0.8;
+}
+
+.sso-icon svg {
+    animation: none;
+}
+
+.sso-message {
+    font-size: var(--font-lg);
+    color: var(--text-primary);
+    margin-bottom: var(--space-md);
+    font-weight: 500;
+}
+
+.sso-hint {
+    font-size: var(--font-sm);
+    color: var(--text-secondary);
+    margin-bottom: var(--space-xl);
+    line-height: 1.6;
+}
+
+.sso-hint strong {
+    color: var(--accent-gold);
+}
+
+.sso-button {
+    display: inline-block;
+    padding: var(--space-md) var(--space-xl);
+    background: linear-gradient(135deg, var(--accent-gold), var(--accent-gold-dim));
+    border: none;
+    border-radius: 6px;
+    color: var(--accent-contrast);
+    font-family: var(--font-sans);
+    font-size: var(--font-md);
+    font-weight: 500;
+    text-decoration: none;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.sso-button:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 4px 12px var(--accent-gold-glow);
+}
+
+/* Dev Login Link */
+.dev-login-link {
+    display: block;
+    margin-top: var(--space-xl);
+    background: transparent;
+    border: 1px dashed var(--border-subtle);
+    color: var(--text-muted);
+    font-size: var(--font-xs);
+    padding: var(--space-sm) var(--space-md);
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.dev-login-link:hover {
+    border-color: var(--accent-gold-dim);
+    color: var(--text-secondary);
+    transform: none;
+    box-shadow: none;
+}
+
+/* Local Login Form */
 .login-form {
     display: flex;
     flex-direction: column;
@@ -146,6 +221,21 @@
 
 .login-button {
     margin-top: var(--space-md);
+}
+
+.back-link {
+    background: transparent !important;
+    border: none;
+    color: var(--text-muted) !important;
+    font-size: var(--font-sm);
+    cursor: pointer;
+    text-align: center;
+}
+
+.back-link:hover {
+    color: var(--text-secondary) !important;
+    transform: none !important;
+    box-shadow: none !important;
 }
 
 .error-message {
