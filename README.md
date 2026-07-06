@@ -103,8 +103,11 @@ flowchart LR
     Backend["后端 API<br/>Express + Sequelize"]
     Auth["认证与权限"]
     MailSync["邮件同步与发送"]
+    Tickets["工单流转"]
     AI["AI 能力层"]
+    AutoReply["自动回复与资料库"]
     Reports["统计与报告"]
+    Quality["质检中心<br/>工作台 / 质检池 / 统计"]
     External["外部查询接口"]
     DB["PostgreSQL"]
     Mail["IMAP / SMTP"]
@@ -113,15 +116,23 @@ flowchart LR
     Frontend --> Backend
     Backend --> Auth
     Backend --> MailSync
+    Backend --> Tickets
     Backend --> AI
+    Backend --> AutoReply
     Backend --> Reports
+    Backend --> Quality
     Backend --> External
     Auth --> DB
     MailSync --> DB
+    Tickets --> DB
     AI --> DB
+    AutoReply --> DB
     Reports --> DB
+    Quality --> DB
     External --> DB
     MailSync --> Mail
+    AI --> AutoReply
+    Tickets --> Quality
 ```
 
 ---
@@ -132,17 +143,22 @@ flowchart LR
 flowchart TD
     A["用户登录"] --> B["加载邮箱账户与权限"]
     B --> C["查看邮件列表 / 工单列表"]
-    C --> D["打开邮件详情"]
+    C --> D["打开邮件详情 / 工单详情"]
     D --> E["更新分类、状态、备注、指派"]
-    D --> F["触发 AI 翻译 / 润色 / 分析"]
-    F --> G["返回处理结果并写入缓存 / 记录"]
-    D --> H["发送回复邮件"]
-    H --> I["通过 SMTP 发信并更新处理状态"]
-    C --> J["定时或手动同步邮件"]
-    J --> K["通过 IMAP 拉取邮件并入库"]
-    K --> C
-    C --> L["生成周报 / 分享报告"]
-    L --> M["保存统计快照并提供分享链接"]
+    D --> F["触发 AI 翻译 / 润色 / 摘要 / 分析"]
+    F --> G["缓存 AI 结果并记录用量"]
+    D --> H["生成或编辑回复"]
+    H --> I["人工确认后通过 SMTP 发信"]
+    I --> J["更新处理状态并记录回复审计"]
+    C --> K["定时或手动同步邮件"]
+    K --> L["通过 IMAP 拉取邮件并自动建单"]
+    L --> C
+    J --> M["进入质检候选池"]
+    M --> N["创建抽样 / 分类 / 手动质检任务"]
+    N --> O["质检员接单复核并记录结论"]
+    O --> P["生成质检统计 / CSV 导出"]
+    C --> Q["生成周报 / 分享报告"]
+    Q --> R["保存统计快照并提供分享链接"]
 ```
 
 ---

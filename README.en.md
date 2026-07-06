@@ -99,8 +99,11 @@ flowchart LR
     Backend["Backend API<br/>Express + Sequelize"]
     Auth["Auth & Permissions"]
     MailSync["Mail Sync & Delivery"]
+    Tickets["Ticket Workflow"]
     AI["AI Capability Layer"]
+    AutoReply["Auto Reply & Knowledge Base"]
     Reports["Analytics & Reports"]
+    Quality["Quality Review Center<br/>Workbench / Pool / Stats"]
     External["External Query API"]
     DB["PostgreSQL"]
     Mail["IMAP / SMTP"]
@@ -109,15 +112,23 @@ flowchart LR
     Frontend --> Backend
     Backend --> Auth
     Backend --> MailSync
+    Backend --> Tickets
     Backend --> AI
+    Backend --> AutoReply
     Backend --> Reports
+    Backend --> Quality
     Backend --> External
     Auth --> DB
     MailSync --> DB
+    Tickets --> DB
     AI --> DB
+    AutoReply --> DB
     Reports --> DB
+    Quality --> DB
     External --> DB
     MailSync --> Mail
+    AI --> AutoReply
+    Tickets --> Quality
 ```
 
 ---
@@ -128,17 +139,22 @@ flowchart LR
 flowchart TD
     A["User signs in"] --> B["Load mail accounts and permissions"]
     B --> C["Open mailbox / ticket views"]
-    C --> D["Open mail detail"]
+    C --> D["Open mail / ticket detail"]
     D --> E["Update category, status, note, assignee"]
-    D --> F["Run AI translation / polish / analysis"]
-    F --> G["Store results in cache / usage records"]
-    D --> H["Send reply"]
-    H --> I["Deliver through SMTP and update status"]
-    C --> J["Manual or scheduled sync"]
-    J --> K["Fetch mail via IMAP and persist to database"]
-    K --> C
-    C --> L["Generate weekly report / share report"]
-    L --> M["Save snapshot and expose share link"]
+    D --> F["Run AI translation / polish / summary / analysis"]
+    F --> G["Cache AI results and record usage"]
+    D --> H["Generate or edit reply"]
+    H --> I["Send through SMTP after human confirmation"]
+    I --> J["Update handling status and reply audit"]
+    C --> K["Manual or scheduled sync"]
+    K --> L["Fetch mail via IMAP and create tickets"]
+    L --> C
+    J --> M["Enter quality review candidate pool"]
+    M --> N["Create sampled / category / manual review tasks"]
+    N --> O["Reviewer claims cases, reviews, and records decisions"]
+    O --> P["Generate quality stats / CSV export"]
+    C --> Q["Generate weekly report / share report"]
+    Q --> R["Save snapshot and expose share link"]
 ```
 
 ---
