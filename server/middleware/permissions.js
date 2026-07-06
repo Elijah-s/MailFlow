@@ -191,6 +191,10 @@ function canAccessQualityReview(user) {
     return user?.role === 'superadmin' || user?.department === 'support';
 }
 
+function canManageQualityReview(user) {
+    return user?.role === 'superadmin' || user?.department === 'support';
+}
+
 function canUseReplyFaq(user) {
     if (!user) return false;
     if (user.role === 'superadmin' || user.role === 'admin') return true;
@@ -221,6 +225,18 @@ function requireQualityReviewAccess(req, res, next) {
     }
 
     if (!canAccessQualityReview(req.user)) {
+        return res.status(403).json({ error: '权限不足' });
+    }
+
+    next();
+}
+
+function requireQualityReviewManage(req, res, next) {
+    if (!req.user) {
+        return res.status(401).json({ error: '未授权' });
+    }
+
+    if (!canManageQualityReview(req.user)) {
         return res.status(403).json({ error: '权限不足' });
     }
 
@@ -264,12 +280,14 @@ module.exports = {
     canConfigureSystem,
     canAccessReplyAudit,
     canAccessQualityReview,
+    canManageQualityReview,
     canUseReplyFaq,
     canManageReplyFaq,
     requirePermission,
     requireSuperAdmin,
     requireReplyAuditAccess,
     requireQualityReviewAccess,
+    requireQualityReviewManage,
     requireReplyFaqUse,
     requireReplyFaqManage,
 };

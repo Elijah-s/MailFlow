@@ -43,7 +43,7 @@
 - Weekly reports with custom prompts and AI-generated analysis
 - Shareable report links and historical snapshot comparison
 - CSV/Excel export
-- Reply audit, quality review queue, and handling-quality checks
+- Reply audit, quality review center, review pool claiming, review statistics, and handling-quality checks
 
 **Access Control & Security**
 - Role-based permissions: `superadmin`, `support`, `agent`, with department-aware access
@@ -173,6 +173,13 @@ docker compose --env-file server/.env up -d --build
 - Health check: [http://localhost:8080/api/health](http://localhost:8080/api/health)
 
 The default admin username is `admin`. The password is the value of `BOOTSTRAP_ADMIN_PASSWORD`.
+
+This version includes quality review center migrations:
+
+- `20260630102000-add-quality-review-reviewer-ownership`
+- `20260701090000-upgrade-quality-review-center`
+
+For existing databases, run pending project migrations before starting the upgraded service.
 
 **3. Stop**
 

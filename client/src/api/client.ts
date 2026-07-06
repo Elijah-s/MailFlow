@@ -189,7 +189,9 @@ export interface MailAccount {
 
 export type QualityReviewSource = 'external_email_check' | 'manual_batch' | 'random_sample' | 'category_filter';
 export type QualityReviewStatus = 'pending' | 'reviewing' | 'completed' | 'ignored';
-export type QualityReviewResult = 'normal' | 'support_issue' | 'policy_issue' | 'other';
+export type QualityReviewResult = 'passed' | 'failed';
+export type QualityReviewScope = 'mine_active' | 'mine_all' | 'unassigned' | 'active' | 'all';
+export type QualityReviewHandlerGroup = 'agent' | 'support' | 'all';
 
 export interface QualityReviewCase {
     id: number;
@@ -208,24 +210,50 @@ export interface QualityReviewCase {
     status: QualityReviewStatus;
     priority: string;
     category?: string | null;
-    reviewedHandler?: { id: number; username: string; displayName: string } | null;
+    reviewedHandler?: { id: number; username: string; displayName: string; role?: string; department?: string | null } | null;
+    reviewedHandlerDepartmentSnapshot?: string | null;
+    assignedReviewer?: { id: number; username: string; displayName: string; role?: string; department?: string | null } | null;
+    assignedReviewerAt?: string | null;
     reviewResult?: QualityReviewResult | null;
+    legacyReviewResult?: string | null;
     reviewNotes?: string | null;
-    reviewer?: { id: number; username: string; displayName: string } | null;
+    reviewer?: { id: number; username: string; displayName: string; role?: string; department?: string | null } | null;
     reviewedAt?: string | null;
     lastMatchedAt?: string | null;
+    autoClaimedOnComplete?: boolean;
+    sourceMetadata?: Record<string, unknown>;
     createdAt: string;
     updatedAt: string;
 }
 
+export interface QualityReviewReviewer {
+    id: number;
+    username: string;
+    displayName: string;
+    role?: string;
+    department?: string | null;
+}
+
 export interface QualityReviewEmailSummary {
     id: number;
+    messageId?: string | null;
+    rfcInReplyTo?: string | null;
+    rfcReferences?: string | null;
     accountId: number;
+    folder?: string | null;
     subject: string;
     from: string;
     fromName?: string | null;
+    to?: string | null;
+    cc?: string | null;
+    direction?: 'incoming' | 'outgoing';
+    replyTo?: number | null;
     receivedAt: string;
     category?: string | null;
+    emailCategory?: string | null;
+    ticketCategory?: string | null;
+    body?: string | null;
+    htmlBody?: string | null;
     handlingStatus?: Email['handlingStatus'];
     status: string;
     isReplied?: boolean;
@@ -257,6 +285,8 @@ export interface QualityReviewCaseDetail {
     case: QualityReviewCase;
     primaryEmail: QualityReviewEmailSummary | null;
     contextEmails: QualityReviewEmailSummary[];
+    threadEmails: QualityReviewEmailSummary[];
+    directReplies: QualityReviewEmailSummary[];
 }
 
 export interface QualityReviewListResponse {
@@ -264,6 +294,49 @@ export interface QualityReviewListResponse {
     count: number;
     page: number;
     limit: number;
+}
+
+export interface QualityReviewOverviewResponse {
+    range: { from: string; to: string };
+    accountId: number;
+    pending: number;
+    unassigned: number;
+    mineActive: number;
+    mineCompletedToday: number;
+    completed: number;
+    failed: number;
+    failedRate: number;
+}
+
+export interface QualityReviewClaimResponse {
+    claimedCount: number;
+    skippedAlreadyClaimed: number;
+    skippedInactive: number;
+    cases: QualityReviewCase[];
+}
+
+export interface QualityReviewStatsResponse {
+    range: { from: string | null; to: string | null };
+    reviewerWorkload: Array<{
+        reviewerId: number;
+        reviewerName: string;
+        claimedCount: number;
+        completedCount: number;
+        activeCount: number;
+        passedCount: number;
+        failedCount: number;
+        autoClaimCompletedCount: number;
+    }>;
+    handlerQuality: Array<{
+        handlerId: number | null;
+        handlerName: string;
+        reviewedCount: number;
+        passedCount: number;
+        failedCount: number;
+        passedRate: number;
+        failedRate: number;
+        topCategories: Array<{ category: string; count: number }>;
+    }>;
 }
 
 export interface QualityReviewCandidatesResponse {
@@ -678,13 +751,18 @@ class ApiClient {
 
     async getQualityReviewCases(params: {
         accountId: number;
+        scope?: QualityReviewScope;
         status?: string;
         source?: string;
         category?: string;
         reviewedHandlerId?: number;
+        assignedReviewerId?: number | 'unassigned';
+        handlerGroup?: QualityReviewHandlerGroup;
         queryEmail?: string;
-        reviewResult?: string;
-        nonNormalOnly?: boolean;
+        result?: QualityReviewResult;
+        from?: string;
+        to?: string;
+        excludeIgnored?: boolean;
         page?: number;
         limit?: number;
     }): Promise<QualityReviewListResponse> {
@@ -694,6 +772,32 @@ class ApiClient {
         if (!response.ok) {
             const error = await response.json().catch(() => ({}));
             throw new Error((error as { error?: string }).error || '获取质检列表失败');
+        }
+        return response.json();
+    }
+
+    async getQualityReviewOverview(params: {
+        accountId: number;
+        from?: string;
+        to?: string;
+    }): Promise<QualityReviewOverviewResponse> {
+        const response = await fetch(`${API_BASE_URL}/quality-review/overview${buildQuery(params)}`, {
+            headers: this.getAuthHeaders()
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error((error as { error?: string }).error || '获取质检概览失败');
+        }
+        return response.json();
+    }
+
+    async getQualityReviewReviewers(): Promise<{ reviewers: QualityReviewReviewer[] }> {
+        const response = await fetch(`${API_BASE_URL}/quality-review/reviewers`, {
+            headers: this.getAuthHeaders()
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error((error as { error?: string }).error || '获取质检人列表失败');
         }
         return response.json();
     }
@@ -725,6 +829,57 @@ class ApiClient {
         return response.json();
     }
 
+    async bulkClaimQualityReviewCases(payload: { accountId: number; caseIds: number[] }): Promise<QualityReviewClaimResponse> {
+        const response = await fetch(`${API_BASE_URL}/quality-review/cases/bulk-claim`, {
+            method: 'POST',
+            headers: this.getAuthHeaders(),
+            body: JSON.stringify(payload)
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error((error as { error?: string }).error || '批量接单失败');
+        }
+        return response.json();
+    }
+
+    async claimNextQualityReviewCases(payload: {
+        accountId: number;
+        filters?: {
+            source?: string;
+            category?: string;
+            handlerGroup?: QualityReviewHandlerGroup;
+            from?: string;
+            to?: string;
+            reviewedHandlerId?: number;
+            result?: QualityReviewResult;
+        };
+        limit: number;
+    }): Promise<QualityReviewClaimResponse> {
+        const response = await fetch(`${API_BASE_URL}/quality-review/cases/claim-next`, {
+            method: 'POST',
+            headers: this.getAuthHeaders(),
+            body: JSON.stringify(payload)
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error((error as { error?: string }).error || '领取任务失败');
+        }
+        return response.json();
+    }
+
+    async claimQualityReviewCase(id: number, payload: { accountId: number }): Promise<QualityReviewCaseDetail> {
+        const response = await fetch(`${API_BASE_URL}/quality-review/cases/${id}/claim`, {
+            method: 'POST',
+            headers: this.getAuthHeaders(),
+            body: JSON.stringify(payload)
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error((error as { error?: string }).error || '接单失败');
+        }
+        return response.json();
+    }
+
     async getQualityReviewCandidates(params: {
         accountId: number;
         page?: number;
@@ -732,6 +887,7 @@ class ApiClient {
         category?: string;
         handlingStatus?: string;
         reviewedHandlerId?: number;
+        handlerGroup?: QualityReviewHandlerGroup;
         receivedFrom?: string;
         receivedTo?: string;
     }): Promise<QualityReviewCandidatesResponse> {
@@ -743,6 +899,42 @@ class ApiClient {
             throw new Error((error as { error?: string }).error || '获取候选邮件失败');
         }
         return response.json();
+    }
+
+    async getQualityReviewStats(params: {
+        accountId?: number;
+        businessScope?: 'single' | 'all';
+        from?: string;
+        to?: string;
+        handlerGroup?: QualityReviewHandlerGroup;
+        reviewerId?: number;
+    }): Promise<QualityReviewStatsResponse> {
+        const response = await fetch(`${API_BASE_URL}/quality-review/stats${buildQuery(params)}`, {
+            headers: this.getAuthHeaders()
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error((error as { error?: string }).error || '获取质检统计失败');
+        }
+        return response.json();
+    }
+
+    async exportQualityReviewStats(params: {
+        accountId?: number;
+        businessScope?: 'single' | 'all';
+        from?: string;
+        to?: string;
+        handlerGroup?: QualityReviewHandlerGroup;
+        reviewerId?: number;
+    }): Promise<Blob> {
+        const response = await fetch(`${API_BASE_URL}/quality-review/stats/export${buildQuery(params)}`, {
+            headers: this.getAuthHeaders()
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error((error as { error?: string }).error || '导出质检统计失败');
+        }
+        return response.blob();
     }
 
     async createQualityReviewManualBatch(payload: { accountId: number; emailIds: number[]; ticketIds?: number[]; reason?: string }): Promise<QualityReviewBatchResponse> {
@@ -1547,7 +1739,7 @@ class ApiClient {
         }
     }
 
-    // 合并用户账号（将 SSO 新账号合并到已有老账号）
+    // 合并用户账号（将外部身份账号合并到已有账号）
     async mergeUsers(sourceUserId: number, targetUserId: number): Promise<MergeUsersResult> {
         const response = await fetch(`${API_BASE_URL}/users/merge`, {
             method: 'POST',

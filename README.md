@@ -47,7 +47,7 @@
 - 周报生成，支持自定义 Prompt 与 AI 分析
 - 报告分享链接与历史快照对比
 - CSV / Excel 导出
-- 回复审计、质检队列与处理质量复核
+- 回复审计、质检中心、质检池接单、质检统计与处理质量复核
 
 **权限与安全**
 - 角色权限：`superadmin`、`support`、`agent`，支持按部门授权
@@ -177,6 +177,13 @@ docker compose --env-file server/.env up -d --build
 - 健康检查：[http://localhost:8080/api/health](http://localhost:8080/api/health)
 
 默认管理员用户名 `admin`，密码为 `BOOTSTRAP_ADMIN_PASSWORD` 的值，首次启动时自动创建。
+
+本版本包含质检中心升级迁移：
+
+- `20260630102000-add-quality-review-reviewer-ownership`
+- `20260701090000-upgrade-quality-review-center`
+
+升级已有数据库时，按项目迁移流程执行待迁移脚本后再启动新版服务。
 
 **3. 停止**
 

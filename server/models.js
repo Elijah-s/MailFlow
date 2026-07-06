@@ -68,7 +68,7 @@ const User = sequelize.define('User', {
     employeeId: {
         type: DataTypes.STRING,
         allowNull: true,
-        comment: '外部员工编号或工号',
+        comment: '外部身份编号',
     },
 }, {
     indexes: [
@@ -1550,11 +1550,32 @@ const QualityReviewCase = sequelize.define('QualityReviewCase', {
             key: 'id',
         },
     },
+    reviewedHandlerDepartmentSnapshot: {
+        type: DataTypes.STRING(30),
+        allowNull: false,
+        defaultValue: 'unknown',
+    },
+    assignedReviewerId: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+        references: {
+            model: 'Users',
+            key: 'id',
+        },
+    },
+    assignedReviewerAt: {
+        type: DataTypes.DATE,
+        allowNull: true,
+    },
     category: {
         type: DataTypes.STRING(100),
         allowNull: true,
     },
     reviewResult: {
+        type: DataTypes.STRING(50),
+        allowNull: true,
+    },
+    legacyReviewResult: {
         type: DataTypes.STRING(50),
         allowNull: true,
     },
@@ -1583,6 +1604,11 @@ const QualityReviewCase = sequelize.define('QualityReviewCase', {
         allowNull: false,
         defaultValue: {},
     },
+    autoClaimedOnComplete: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: false,
+    },
 }, {
     indexes: [
         { fields: ['accountId', 'queryEmail', 'status'], name: 'quality_review_case_account_query_status_idx' },
@@ -1591,6 +1617,13 @@ const QualityReviewCase = sequelize.define('QualityReviewCase', {
         { fields: ['source', 'status'], name: 'quality_review_case_source_status_idx' },
         { fields: ['category', 'status'], name: 'quality_review_case_category_status_idx' },
         { fields: ['reviewedHandlerId', 'status'], name: 'quality_review_case_handler_status_idx' },
+        { fields: ['assignedReviewerId', 'status', 'updatedAt'], name: 'quality_review_case_assigned_reviewer_status_idx' },
+        { fields: ['accountId', 'reviewedHandlerDepartmentSnapshot', 'createdAt'], name: 'quality_review_case_handler_department_created_idx' },
+        { fields: ['accountId', 'assignedReviewerId', 'assignedReviewerAt'], name: 'quality_review_case_assigned_at_idx' },
+        { fields: ['accountId', 'reviewResult', 'reviewedAt'], name: 'quality_review_case_result_reviewed_at_idx' },
+        { fields: ['accountId', 'reviewedHandlerId', 'reviewedAt'], name: 'quality_review_case_handler_reviewed_at_idx' },
+        { fields: ['accountId', 'status', 'createdAt'], name: 'quality_review_case_status_created_idx' },
+        { fields: ['accountId', 'assignedReviewerId', 'reviewedAt'], name: 'quality_review_case_reviewer_reviewed_at_idx' },
         { fields: ['batchId'], name: 'quality_review_case_batch_idx' },
         { fields: ['externalApiLogId'], name: 'quality_review_case_external_log_idx' },
     ],
@@ -1606,6 +1639,7 @@ QualityReviewCase.belongsTo(MailAccount, { foreignKey: 'accountId', as: 'account
 QualityReviewCase.belongsTo(Email, { foreignKey: 'targetEmailId', as: 'targetEmail' });
 QualityReviewCase.belongsTo(EmailTicket, { foreignKey: 'targetTicketId', as: 'targetTicket' });
 QualityReviewCase.belongsTo(User, { foreignKey: 'reviewedHandlerId', as: 'reviewedHandler' });
+QualityReviewCase.belongsTo(User, { foreignKey: 'assignedReviewerId', as: 'assignedReviewer' });
 QualityReviewCase.belongsTo(User, { foreignKey: 'reviewedBy', as: 'reviewer' });
 Email.hasMany(QualityReviewCase, { foreignKey: 'targetEmailId', as: 'qualityReviewCases' });
 

@@ -127,41 +127,41 @@
     }
 }
 
-/* SSO Notice Styles */
-.sso-notice {
+/* External identity notice styles */
+.external-identity-notice {
     text-align: center;
     padding: var(--space-lg) 0;
 }
 
-.sso-icon {
+.external-identity-icon {
     margin-bottom: var(--space-xl);
     color: var(--accent-gold);
     opacity: 0.8;
 }
 
-.sso-icon svg {
+.external-identity-icon svg {
     animation: none;
 }
 
-.sso-message {
+.external-identity-message {
     font-size: var(--font-lg);
     color: var(--text-primary);
     margin-bottom: var(--space-md);
     font-weight: 500;
 }
 
-.sso-hint {
+.external-identity-hint {
     font-size: var(--font-sm);
     color: var(--text-secondary);
     margin-bottom: var(--space-xl);
     line-height: 1.6;
 }
 
-.sso-hint strong {
+.external-identity-hint strong {
     color: var(--accent-gold);
 }
 
-.sso-button {
+.external-identity-button {
     display: inline-block;
     padding: var(--space-md) var(--space-xl);
     background: linear-gradient(135deg, var(--accent-gold), var(--accent-gold-dim));
@@ -176,7 +176,7 @@
     transition: all 0.2s ease;
 }
 
-.sso-button:hover {
+.external-identity-button:hover {
     transform: translateY(-1px);
     box-shadow: 0 4px 12px var(--accent-gold-glow);
 }

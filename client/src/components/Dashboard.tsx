@@ -285,7 +285,7 @@ export default function Dashboard({ userRole = 'admin', userDepartment, onOpenEm
                             onClick={() => setActiveModule('quality-review')}
                         >
                             <Shield size={18} />
-                            <span>质检队列</span>
+                            <span>质检中心</span>
                             {activeModule === 'quality-review' && <div className="active-indicator" />}
                         </button>
                     )}

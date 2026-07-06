@@ -252,16 +252,16 @@ router.post('/merge', requireSuperAdmin, async (req, res) => {
             return res.status(400).json({ error: '不能合并当前登录的账户' });
         }
 
-        // 检查源用户是否有 employeeId（SSO 用户）
+        // 检查源用户是否有外部编号。
         if (!sourceUser.employeeId) {
             await transaction.rollback();
-            return res.status(400).json({ error: '源用户没有绑定工号，无需合并' });
+            return res.status(400).json({ error: '源用户没有绑定外部编号，无需合并' });
         }
 
         // 检查目标用户是否已有 employeeId（冲突）
         if (targetUser.employeeId && targetUser.employeeId !== sourceUser.employeeId) {
             await transaction.rollback();
-            return res.status(400).json({ error: '目标用户已绑定其他工号' });
+            return res.status(400).json({ error: '目标用户已绑定其他外部编号' });
         }
 
         console.log(`[Users API] Merging user ${sourceUserId} (${sourceUser.username}) into ${targetUserId} (${targetUser.username})`);

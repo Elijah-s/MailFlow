@@ -79,7 +79,7 @@ export default function UserManagement() {
         }
     };
 
-    // 合并账号（SSO 用户合并到老账号）
+    // 合并账号（外部身份账号合并到已有账号）
     const handleMerge = (user: UserInfo) => {
         setModalMode('merge');
         setSelectedUser(user);
@@ -95,7 +95,7 @@ export default function UserManagement() {
         }
 
         const targetUser = users.find(u => u.id === targetUserId);
-        if (!confirm(`确定要将 "${selectedUser.displayName}" 合并到 "${targetUser?.displayName}" 吗？\n\n合并后：\n- 工号将迁移到目标账号\n- 相关数据将迁移\n- 源账号将被删除`)) {
+        if (!confirm(`确定要将 "${selectedUser.displayName}" 合并到 "${targetUser?.displayName}" 吗？\n\n合并后：\n- 外部编号将迁移到目标账号\n- 相关数据将迁移\n- 源账号将被删除`)) {
             return;
         }
 
@@ -228,7 +228,7 @@ export default function UserManagement() {
                                             >
                                                 <Trash2 size={14} />
                                             </button>
-                                            {/* SSO 用户显示合并按钮 */}
+                                            {/* 外部身份账号显示合并按钮 */}
                                             {user.employeeId && (
                                                 <button
                                                     className="btn-icon-small merge"
@@ -341,11 +341,11 @@ export default function UserManagement() {
                             {modalMode === 'merge' && selectedUser && (
                                 <div className="merge-info">
                                     <div className="merge-source">
-                                        <label>源账号（SSO 新建）</label>
+                                        <label>源账号（外部身份新建）</label>
                                         <div className="user-display">
                                             <UserCircle size={20} />
                                             <span>{selectedUser.displayName}</span>
-                                            <span className="employee-id">工号: {selectedUser.employeeId}</span>
+                                            <span className="employee-id">外部编号: {selectedUser.employeeId}</span>
                                         </div>
                                     </div>
                                     <div className="merge-arrow">→</div>
@@ -367,7 +367,7 @@ export default function UserManagement() {
                                         </select>
                                     </div>
                                     <p className="merge-warning">
-                                        ⚠️ 合并后源账号将被删除，工号和数据将迁移到目标账号
+                                        注意：合并后源账号将被删除，外部编号和数据将迁移到目标账号
                                     </p>
                                 </div>
                             )}
