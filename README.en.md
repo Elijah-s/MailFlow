@@ -2,17 +2,17 @@
 
 # MailFlow
 
-**A team-oriented email management system with AI assistance, ticket workflows, and analytics.**
+**A team-oriented email management system with AI assistance, ticket workflows, fine-grained RBAC, and analytics.**
 
 [![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=white)](https://react.dev)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
-[![Node.js](https://img.shields.io/badge/Node.js-20-339933?logo=node.js&logoColor=white)](https://nodejs.org)
+[![Node.js](https://img.shields.io/badge/Node.js-22-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://www.docker.com)
-[![Vite](https://img.shields.io/badge/Vite-6-646CFF?logo=vite&logoColor=white)](https://vite.dev)
+[![Vite](https://img.shields.io/badge/Vite-7-646CFF?logo=vite&logoColor=white)](https://vite.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-[中文](./README.md) · [English](./README.en.md)
+[中文](./README.md) · [English](./README.en.md) · [Changelog](./CHANGELOG.md)
 
 </div>
 
@@ -20,49 +20,49 @@
 
 ## Features
 
-**Mail & Ticket Management**
-- Unified inbox across multiple mailboxes via IMAP/SMTP
-- Real-time email push with IMAP IDLE (no polling delay)
-- Automatic ticket creation, assignment, categorization, and status flow
-- Rich-text replies with forwarding, attachments, avatar uploads, and sender notes
-- Same-sender history, thread timeline, and summary views
-- Full-text email search across all accounts
+**Mail & Ticket Workspace**
+- Unified inbox across multiple mailboxes via IMAP/SMTP with account lifecycle management (soft removal and restoration)
+- Real-time email push via IMAP IDLE with incremental backfill
+- Proactive email compose, rich-text replies, lossless forwarding, attachments, and idempotent outbound send ledger
+- Externalized inline mail image storage with authenticated proxy so media survives container restarts
+- Automatic ticket creation, assignment, 13 generic default categories, sender notes, and handling status flows
+- Same-sender history, thread timeline, and full-text search across all mailboxes
 
 **AI Assistance**
-- Async translation with per-email caching (30-day TTL)
-- Basic polish and smart AI polish with streaming output
-- AI-powered spam filter with heuristic fallback
-- Auto-reply drafts, approval workflow, published materials, and human review gates
-- Reply FAQ management with editor-side reference assistance
+- Async translation queue with per-email caching (45-day default TTL)
+- Streaming smart polish for replies and proactive compose with side-by-side bilingual review (plus a standard text polish API endpoint `/api/polish`)
+- AI-powered spam filter with heuristic fallback and failure backoff
+- Reply FAQ library with editor-side quick reference
 - Thread summary preloading and caching
-- AI chat assistant with built-in tools (ticket lookup, stats queries)
-- Per-feature model assignment with fallback provider support
-- Token usage tracking across all AI features
+- AI chat assistant with built-in ticket and analytics tools
+- Per-feature AI provider/model routing with automatic fallback
+- Full-feature token usage and cost tracking
 
-**Analytics & Reporting**
-- Weekly reports with custom prompts and AI-generated analysis
-- Shareable report links and historical snapshot comparison
+**Analytics & Quality Review**
+- Flat operational dashboard, agent workload, and conversation metrics
+- Weekly reports with custom prompts and AI analysis
+- Shareable report links (redacted in access logs) and historical snapshot comparison
 - CSV/Excel export
-- Reply audit, quality review center, review pool claiming, review statistics, and handling-quality checks
+- Reply audit and Quality Review Center (workbench, review pool claiming, stats, and exports)
 
-**Access Control & Security**
-- Role-based permissions: `superadmin`, `support`, `agent`, with department-aware access
-- Audit log for all security-relevant actions
-- Encrypted mail account credentials at rest
-- SSRF protection for outbound requests
-- Fail-closed checks for production-critical configuration
+**Fine-Grained RBAC & Security**
+- v2 fine-grained personnel authorization: 35 atomic permissions, 3 built-in groups (Customer Service / Support / Operations), additional groups, and per-user overrides
+- Local username/password + JWT authentication with automatic first-run bootstrap superadmin (`BOOTSTRAP_ADMIN_*`)
+- AES-256-GCM encryption at rest for mail account credentials
+- Outbound SSRF guard, sandboxed avatar CSP, security audit logs, and fail-closed production checks
+- Single-container default (`PROCESS_ROLE=all`) with optional `web` / `worker` process split
 
-**Integrations**
-- External API with API key management and query logs
-- Optional dispute/refund lookup via a configurable third-party endpoint
-- Announcement system with schedule and popup rules
-- Dynamic account `externalCode` values, avoiding hardcoded private business-line enums
+**Optional Extensions (Disabled by Default)**
+- **External Knowledge Base QA / Document Management & AI Reply Suggestions**: opt in via `KNOWLEDGE_ENABLED` and `AI_REPLY_SUGGESTIONS_ENABLED` (compatible with self-hosted WeKnora)
+- **Generic Group Bot Webhook Notifications**: opt in via `BOT_NOTIFICATION_ENABLED`, supporting standard HTTPS webhooks, optional HMAC-SHA256 signing, SSRF protection, and host allowlists
+- **Optional Third-Party Dispute Lookup**: automatically enabled when `DISPUTE_API_URL` / `DISPUTE_API_KEY` are configured; silently skipped otherwise
+- External API key management with invocation logs and scheduled announcements
 
 ---
 
 ## Screenshots
 
-Screenshots use public demo data only. They do not contain real mailboxes, domains, or private business data.
+All screenshots are captured from the v2 UI using pure synthetic demo data with zero real mailboxes, users, or company information.
 
 ### Mail Workspace
 
@@ -70,11 +70,17 @@ Screenshots use public demo data only. They do not contain real mailboxes, domai
 
 ### AI Control Center
 
+> This screenshot shows the Knowledge Base and AI Reply Suggestions extensions enabled; these optional configuration rows are hidden by default.
+
 ![AI Control Center](docs/screenshots/ai-config.png)
 
 ### Smart Polish
 
 ![Smart Polish](docs/screenshots/smart-polish.png)
+
+### Fine-Grained Permission Center
+
+![Fine-Grained Permission Center](docs/screenshots/permission-center.png)
 
 ---
 
@@ -82,11 +88,11 @@ Screenshots use public demo data only. They do not contain real mailboxes, domai
 
 | Layer | Technology |
 |-------|-----------|
-| Frontend | React 19 + TypeScript + Vite |
-| Backend | Node.js 20 + Express + Sequelize |
-| Database | PostgreSQL 15 |
-| Container | Docker + Docker Compose |
-| Proxy | Nginx |
+| Frontend | React 19 + TypeScript 5 + Vite 7 |
+| Backend | Node.js 22 + Express + Sequelize |
+| Database | PostgreSQL 15+ (`pg_trgm`) |
+| Container | Docker + Docker Compose (Node 22 Alpine multi-stage build) |
+| Proxy | Nginx (static assets, API/WS proxy, authenticated inline media proxy) |
 
 ---
 
@@ -95,40 +101,35 @@ Screenshots use public demo data only. They do not contain real mailboxes, domai
 ```mermaid
 flowchart LR
     User["Browser"]
-    Frontend["Frontend App<br/>React + Vite"]
-    Backend["Backend API<br/>Express + Sequelize"]
-    Auth["Auth & Permissions"]
-    MailSync["Mail Sync & Delivery"]
-    Tickets["Ticket Workflow"]
-    AI["AI Capability Layer"]
-    AutoReply["Auto Reply & Knowledge Base"]
-    Reports["Analytics & Reports"]
-    Quality["Quality Review Center<br/>Workbench / Pool / Stats"]
-    External["External Query API"]
-    DB["PostgreSQL"]
-    Mail["IMAP / SMTP"]
+    Nginx["Nginx Reverse Proxy"]
+    Frontend["Frontend App<br/>React 19 + Vite 7"]
+    Backend["Backend Server<br/>Node.js 22 + Express<br/>(all / web + worker)"]
+    Auth["Local Auth &<br/>35-Permission RBAC"]
+    MailSync["IMAP/SMTP Sync,<br/>Compose & Idempotent Send"]
+    Tickets["Ticket Workflow &<br/>Inline Media Storage"]
+    AI["AI Layer<br/>Translate / Polish / Spam / Chat"]
+    Reports["Dashboard, Reports &<br/>Quality Review Center"]
+    Ext["Optional Extensions (Off by Default)<br/>Knowledge / Webhook / Dispute"]
+    DB["PostgreSQL 15+"]
+    Mail["IMAP / SMTP Servers"]
 
-    User --> Frontend
-    Frontend --> Backend
+    User --> Nginx
+    Nginx --> Frontend
+    Nginx --> Backend
     Backend --> Auth
     Backend --> MailSync
     Backend --> Tickets
     Backend --> AI
-    Backend --> AutoReply
     Backend --> Reports
-    Backend --> Quality
-    Backend --> External
+    Backend --> Ext
     Auth --> DB
     MailSync --> DB
     Tickets --> DB
     AI --> DB
-    AutoReply --> DB
     Reports --> DB
-    Quality --> DB
-    External --> DB
+    Ext --> DB
     MailSync --> Mail
-    AI --> AutoReply
-    Tickets --> Quality
+    Tickets --> Reports
 ```
 
 ---
@@ -137,24 +138,22 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    A["User signs in"] --> B["Load mail accounts and permissions"]
-    B --> C["Open mailbox / ticket views"]
-    C --> D["Open mail / ticket detail"]
-    D --> E["Update category, status, note, assignee"]
-    D --> F["Run AI translation / polish / summary / analysis"]
-    F --> G["Cache AI results and record usage"]
-    D --> H["Generate or edit reply"]
-    H --> I["Send through SMTP after human confirmation"]
-    I --> J["Update handling status and reply audit"]
-    C --> K["Manual or scheduled sync"]
-    K --> L["Fetch mail via IMAP and create tickets"]
+    A["User signs in (Local Account + JWT)"] --> B["Resolve fine-grained effective permissions & mailboxes"]
+    B --> C["Open workspace / inbox / proactive compose"]
+    C --> D["Inspect email detail & sender thread history"]
+    D --> E["Update category, status, sender note, and assignee"]
+    D --> F["Run AI translation / thread summary / FAQ lookup"]
+    F --> G["Cache AI outputs and track token usage"]
+    D --> H["Draft rich-text reply / smart polish / lossless forward"]
+    H --> I["Deliver via SMTP with idempotent send ledger"]
+    I --> J["Update ticket state and write reply audit"]
+    C --> K["IMAP IDLE push / scheduled sync"]
+    K --> L["Ingest emails, externalize inline images & create tickets"]
     L --> C
     J --> M["Enter quality review candidate pool"]
     M --> N["Create sampled / category / manual review tasks"]
-    N --> O["Reviewer claims cases, reviews, and records decisions"]
-    O --> P["Generate quality stats / CSV export"]
-    C --> Q["Generate weekly report / share report"]
-    Q --> R["Save snapshot and expose share link"]
+    N --> O["Reviewer claims cases and records decisions"]
+    O --> P["Generate quality metrics, weekly reports & shareable snapshots"]
 ```
 
 ---
@@ -172,12 +171,14 @@ cp server/.env.example server/.env
 Update at least:
 
 ```env
-DB_PASSWORD=your_database_password
-POSTGRES_PASSWORD=your_database_password
+DB_PASSWORD=your_strong_database_password
 JWT_SECRET=a_random_string_with_32_or_more_characters
 MAIL_ENCRYPTION_KEY=a_64_character_hex_string
+BOOTSTRAP_ADMIN_USERNAME=admin
 BOOTSTRAP_ADMIN_PASSWORD=your_admin_password
 ```
+
+> Generate `MAIL_ENCRYPTION_KEY` with: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`
 
 **2. Start**
 
@@ -187,49 +188,79 @@ docker compose --env-file server/.env up -d --build
 
 - App: [http://localhost:8080](http://localhost:8080)
 - Health check: [http://localhost:8080/api/health](http://localhost:8080/api/health)
+- Readiness probe: [http://localhost:8080/api/ready](http://localhost:8080/api/ready)
 
-The default admin username is `admin`. The password is the value of `BOOTSTRAP_ADMIN_PASSWORD`.
+With `AUTO_MIGRATE=true` (default), container startup automatically applies the idempotent v2 PostgreSQL migrations and creates the initial superadmin account (with all 35 permissions) when the `Users` table is empty. If database connectivity or configuration fails, the entrypoint fails fast with a non-zero exit code.
 
-This version includes quality review center migrations:
-
-- `20260630102000-add-quality-review-reviewer-ownership`
-- `20260701090000-upgrade-quality-review-center`
-
-For existing databases, run pending project migrations before starting the upgraded service.
-
-**3. Stop**
+**3. Backup & Stop**
 
 ```bash
+# Backup PostgreSQL database
+./scripts/backup-db.sh
+
+# Stop containers (preserve data)
 docker compose --env-file server/.env down
-# remove database volume as well:
+
+# Stop and delete database volume
 docker compose --env-file server/.env down -v
 ```
 
 ---
 
+## Upgrading from v1.x to v2.0.0
+
+v2.0.0 is a major release with the following architectural changes:
+
+1. **Runtime upgrade**: Upgraded backend runtime to **Node.js 22 LTS** and frontend bundler to **Vite 7**.
+2. **Clean v2 PostgreSQL baseline migrations**: Consolidated legacy incremental migrations into two idempotent PostgreSQL baseline scripts (`20261228000000-v2-core-schema.js` and `20261228000100-v2-optional-extensions-schema.js`).
+3. **Legacy AutoReply v3 retired**: Removed legacy AutoReply v3 routes, rule engine, approval UI, and permissions. Use Smart Polish + Reply FAQ or opt into the External Knowledge Base + AI Reply Suggestions extension instead.
+4. **Fine-grained RBAC**: Replaced the 3-role model with 35 atomic permissions, 3 built-in groups, additional group memberships, and per-user overrides.
+5. **Persistent volumes**: `docker-compose.yml` mounts both `./server/uploads` and `./server/runtime-config` so inline images and runtime configs persist across restarts.
+
+**Deployment & upgrade notes:**
+- **Fresh deployments (recommended)**: v2.0.0 ships a clean PostgreSQL baseline designed for a **fresh PostgreSQL 15+ database**. With `AUTO_MIGRATE=true`, startup automatically creates all tables, built-in groups, permissions, and the bootstrap superadmin.
+- **Existing v1.x deployments**: v2.0.0 **does not provide automated in-place v1.x → v2.0.0 schema migration** (legacy v1 table definitions and the old 3-role schema are not upgraded in place by the clean baseline scripts). Back up your v1 instance first via `./scripts/backup-db.sh` or `pg_dump`, provision a fresh PostgreSQL database for v2.0.0, and migrate mailboxes/custom data explicitly before cutover.
+
+---
+
+## Optional Extensions Guide
+
+All optional extensions default to disabled (backend routes return `404` and UI entries stay hidden until enabled in `server/.env`; when `AI_REPLY_SUGGESTIONS_ENABLED=false`, reply-suggestion endpoints remain unmounted even if `KNOWLEDGE_ENABLED=true`):
+
+| Extension | Environment Variables | Notes |
+|-----------|-----------------------|-------|
+| External Knowledge Base QA & Docs | `KNOWLEDGE_ENABLED=true`<br/>`KNOWLEDGE_WEKNORA_BASE_URL=http://weknora:8080`<br/>`KNOWLEDGE_WEKNORA_API_KEY=...` (or `KNOWLEDGE_WEKNORA_API_KEY_FILE`)<br/>`KNOWLEDGE_WEKNORA_WRITE_API_KEY=...` (optional for QA-only; required for document write/publish features, via env var or `*_FILE`) | Connects to a self-hosted knowledge service (e.g. WeKnora) with per-mailbox scoped access; supports direct env vars or mounted read-only secret files |
+| AI Reply Suggestions | `AI_REPLY_SUGGESTIONS_ENABLED=true` | Requires `KNOWLEDGE_ENABLED=true`; generates grounded reply suggestions inside mail detail |
+| Generic Bot Webhook Notifications | `BOT_NOTIFICATION_ENABLED=true`<br/>`BOT_WEBHOOK_ALLOWED_HOSTS=hooks.example.com,*.example.org` | Standard HTTPS webhook with optional HMAC-SHA256 signing (leave signing secret blank on creation for unsigned delivery; editing an existing signed robot keeps the saved secret when blank, or check clear signing secret to switch to unsigned mode), SSRF protection, and host allowlist |
+| Third-Party Dispute Lookup | `DISPUTE_API_URL=https://...`<br/>`DISPUTE_API_KEY=...` | Silently skipped when unset; supports per-account `DISPUTE_API_URL_<CODE>` / `DISPUTE_API_KEY_<CODE>` overrides via `server/.env` (automatically loaded by `docker-compose.yml`) |
+| Process Role Split | `PROCESS_ROLE=web` / `worker` | Defaults to `all` in a single container; on a fresh split deployment, start `worker` (or `all`) with `BOOTSTRAP_ADMIN_*` first to run migrations, create the bootstrap superadmin, and seed default categories before starting `web` (running `npm run migrate --prefix server -- --apply` alone creates schema tables without bootstrapping admin/categories) |
+
+---
+
 ## Local Development
 
+Requires **Node.js 22+** and a reachable **PostgreSQL 15+** instance.
+
 ```bash
-# install dependencies
-npm install
-npm install --prefix server
-npm install --prefix client
+# Install dependencies
+npm ci
+npm ci --prefix server
+npm ci --prefix client
 
-# if you want the full stack in Docker
+# Configure environment (DB_HOST defaults to localhost)
 cp server/.env.example server/.env
-docker compose --env-file server/.env up -d
 
-# if you want to run the backend directly on your host, prepare a PostgreSQL
-# instance reachable at localhost:5432, for example:
+# Start a temporary PostgreSQL container for development
 docker run -d --name mailflow-dev-postgres \
   -e POSTGRES_DB=mailflow \
   -e POSTGRES_USER=mailflow \
-  -e POSTGRES_PASSWORD=change_me_database_password \
+  -e POSTGRES_PASSWORD=change_me_use_a_strong_database_password \
   -p 5432:5432 postgres:15-alpine
 
-# when running the server locally, change DB_HOST to localhost
+# Apply v2 baseline migrations
+npm run migrate --prefix server -- --apply
 
-# start frontend + backend
+# Start frontend and backend together
 npm run dev
 ```
 
@@ -240,56 +271,33 @@ npm run dev
 
 ---
 
-## Configuration
-
-**Required**
-
-| Variable | Purpose |
-|----------|---------|
-| `DB_PASSWORD` / `POSTGRES_PASSWORD` | Database password |
-| `JWT_SECRET` | JWT signing secret (32+ chars) |
-| `MAIL_ENCRYPTION_KEY` | 64-char hex string for encrypting mail credentials |
-| `BOOTSTRAP_ADMIN_PASSWORD` | Initial admin password |
-
-**Optional**
-
-| Variable / Config | Feature |
-|-------------------|---------|
-| AI provider settings in admin UI | Translation, polish, spam filter, chat, analytics |
-| `DISPUTE_API_URL` + `DISPUTE_API_KEY` | Dispute/refund lookup |
-| `EXTERNAL_API_KEY` | External email-check API |
-
-All optional features can remain unset. The system will still start and those features will simply be unavailable.
-
----
-
 ## FAQ
 
 <details>
-<summary>The app cannot connect to PostgreSQL after docker compose up</summary>
+<summary>Container exits immediately after docker compose up</summary>
 
-Check that `DB_NAME`/`POSTGRES_DB`, `DB_USER`/`POSTGRES_USER`, and `DB_PASSWORD`/`POSTGRES_PASSWORD` match in `server/.env`.
-
-</details>
-
-<details>
-<summary>The backend cannot connect to PostgreSQL when running locally</summary>
-
-Set `DB_HOST=localhost` in `server/.env`, and make sure PostgreSQL is reachable on `localhost:5432`. You can use a local PostgreSQL installation or the temporary development container shown above.
+`AUTO_MIGRATE=true` uses fail-fast startup in v2. Inspect `docker compose logs app` and verify `DB_PASSWORD`, `JWT_SECRET` (32+ chars), and `MAIL_ENCRYPTION_KEY` (64 hex chars) in `server/.env`.
 
 </details>
 
 <details>
-<summary>Login fails</summary>
+<summary>How do I sign in on a fresh deployment?</summary>
 
-Make sure `BOOTSTRAP_ADMIN_PASSWORD` is set and the container finished its first startup so the bootstrap admin can be created. To reset it, remove the database volume and start again.
+MailFlow does not hardcode default credentials in application code. When the `Users` table is empty and both `BOOTSTRAP_ADMIN_USERNAME` (set to `admin` in `server/.env.example`) and `BOOTSTRAP_ADMIN_PASSWORD` (6+ chars) are provided, startup under `PROCESS_ROLE=all` or `worker` automatically bootstraps a superadmin with all 35 permissions enabled. Existing user rows are never overwritten.
 
 </details>
 
 <details>
-<summary>Uploaded files or AI config disappear after restart</summary>
+<summary>Why are Knowledge Base and Bot Notification menus hidden?</summary>
 
-By default only the `postgres_data` volume and `server/uploads/` are persisted. Add more mounts to `docker-compose.yml` if needed.
+Both are optional extensions disabled by default. Set `KNOWLEDGE_ENABLED=true` or `BOT_NOTIFICATION_ENABLED=true` in `server/.env`, then recreate the app container with `docker compose --env-file server/.env up -d --force-recreate app` so Compose applies the updated environment variables.
+
+</details>
+
+<details>
+<summary>Do inline images or runtime configs survive container restarts?</summary>
+
+Yes. `docker-compose.yml` mounts `postgres_data`, `./server/uploads` (avatars and inline mail images), and `./server/runtime-config` by default.
 
 </details>
 
