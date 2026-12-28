@@ -1,16 +1,29 @@
 {
   "name": "mailflow",
-  "version": "1.0.0",
-  "description": "MailFlow monorepo",
+  "version": "2.0.0",
+  "description": "MailFlow - AI-Powered Multi-Account Email Workspace",
   "main": "index.js",
   "scripts": {
     "dev": "concurrently \"npm run dev --prefix client\" \"npm run dev --prefix server\"",
-    "build": "cd client && npm run build"
+    "build": "npm run build --prefix client",
+    "test": "npm test --prefix server && npm test --prefix client",
+    "lint": "npm run lint --prefix server && npm run lint --prefix client",
+    "hygiene": "knip"
   },
-  "keywords": [],
+  "keywords": [
+    "email",
+    "imap",
+    "smtp",
+    "customer-support",
+    "ai",
+    "mailflow"
+  ],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "devDependencies": {
-    "concurrently": "^8.2.2"
+    "@types/node": "^26.6.5",
+    "concurrently": "^8.2.2",
+    "knip": "5.60.1",
+    "typescript": "~5.9.3"
   }
 }

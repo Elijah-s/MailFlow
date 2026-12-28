@@ -1,110 +1,116 @@
 #!/bin/sh
-set -e
+set -eu
+cd /app/server
 
-echo "[Entrypoint] Starting MailFlow..."
-echo "[Entrypoint] Time: $(date)"
+mkdir -p /app/server/uploads/avatars /app/server/uploads/mail-inline /app/server/runtime-config
 
-# ============================================
-# Node.js Backend Supervisor
-# ============================================
-# Automatically restarts Node.js if it crashes
-# This provides resilience against unexpected errors
-
-SHUTTING_DOWN=false
-NODE_PID=""
-
-start_node() {
-    while [ "$SHUTTING_DOWN" = "false" ]; do
-        echo "[Entrypoint] Starting Node.js backend..."
-        cd /app/server
-        node index.js &
-        NODE_PID=$!
-        echo "[Entrypoint] Node.js started with PID $NODE_PID"
-        
-        # Wait for this process to exit
-        wait $NODE_PID
-        EXIT_CODE=$?
-        
-        if [ "$SHUTTING_DOWN" = "true" ]; then
-            echo "[Entrypoint] Node.js stopped (shutdown requested)"
-            break
-        fi
-        
-        echo "[Entrypoint] ⚠️ Node.js exited with code $EXIT_CODE"
-        echo "[Entrypoint] Restarting in 5 seconds..."
-        sleep 5
-    done
+can_run_as_node() {
+    command -v su-exec >/dev/null 2>&1 || return 1
+    su-exec node sh -lc 'test -w /app/server/uploads && test -w /app/server/runtime-config && (! test -e /app/server/.env || test -r /app/server/.env) && (! test -e /app/server/runtime-config/ai-config.json || test -r /app/server/runtime-config/ai-config.json)' >/dev/null 2>&1
 }
 
-# Start node supervisor in background
-start_node &
-NODE_SUPERVISOR_PID=$!
+strict=${REQUIRE_NON_ROOT_NODE:-false}
+case "$strict" in true|false) ;; *) echo '[Entrypoint] Invalid REQUIRE_NON_ROOT_NODE' >&2; exit 2;; esac
+if can_run_as_node; then
+    mode=node
+else
+    echo '[Entrypoint] Node cannot access required mounts. Check ownership and permissions.' >&2
+    if [ "$strict" = true ] || [ "$#" -gt 0 ]; then exit 1; fi
+    echo '[Entrypoint] WARNING: legacy mount compatibility enabled. Using container default user.' >&2
+    mode=legacy
+fi
 
-# ============================================
-# Wait for Backend Ready
-# ============================================
-echo "[Entrypoint] Waiting for backend to be ready..."
-READY=false
-for i in $(seq 1 60); do
-    if wget --spider -q http://127.0.0.1:3001/api/health 2>/dev/null; then
-        echo "[Entrypoint] ✅ Backend is ready! (took ${i}s)"
-        READY=true
-        break
+if [ "$#" -gt 0 ]; then
+    [ "$1" = --check-permissions ] || exit 2
+    echo 'Mount permissions OK for node'
+    exit 0
+fi
+
+case "${PROCESS_ROLE:-all}" in
+    worker) MAIL_WORKER_BOOT=$(node -p 'require("node:crypto").randomUUID()'); export MAIL_WORKER_BOOT ;;
+    all|web) ;;
+    *) echo '[Entrypoint] Invalid PROCESS_ROLE (expected all, web, or worker)' >&2; exit 2 ;;
+esac
+
+auto_migrate=${AUTO_MIGRATE:-true}
+case "$auto_migrate" in
+    true|false) ;;
+    *) echo '[Entrypoint] Invalid AUTO_MIGRATE (expected true or false)' >&2; exit 2 ;;
+esac
+
+# Run idempotent PostgreSQL migrations before starting the server.
+# Fail fast and exit non-zero on migration error (no silent restart loop).
+if [ "$auto_migrate" = true ] && [ "${PROCESS_ROLE:-all}" != web ]; then
+    echo '[Entrypoint] Running database migrations (AUTO_MIGRATE=true)...'
+    if [ "$mode" = node ]; then
+        if ! su-exec node node scripts/migrate.js --apply; then
+            echo '[Entrypoint] ERROR: Database migration failed. Fix the database/configuration error and restart.' >&2
+            exit 1
+        fi
+    else
+        if ! node scripts/migrate.js --apply; then
+            echo '[Entrypoint] ERROR: Database migration failed. Fix the database/configuration error and restart.' >&2
+            exit 1
+        fi
+    fi
+fi
+
+node_pid=''
+nginx_pid=''
+alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+stop_child() {
+    pid=$1
+    [ -n "$pid" ] || return 0
+    kill -"$2" "$pid" 2>/dev/null || :
+    left=$3
+    while alive "$pid" && [ "$left" -gt 0 ]; do
+        sleep 1
+        left=$((left - 1))
+    done
+    if alive "$pid"; then kill -KILL "$pid" 2>/dev/null || :; fi
+    wait "$pid" 2>/dev/null || :
+}
+finish() {
+    trap '' INT TERM
+    stop_child "$nginx_pid" QUIT 8
+    stop_child "$node_pid" TERM 14
+    exit "$1"
+}
+trap 'finish 0' INT TERM
+
+if [ "$mode" = node ]; then
+    su-exec node node index.js &
+else
+    node index.js &
+fi
+node_pid=$!
+
+if [ "${PROCESS_ROLE:-all}" = worker ]; then
+    printf '%s\n' "$node_pid" >/tmp/mail-worker.pid
+    printf '%s\n' "$MAIL_WORKER_BOOT" >/tmp/mail-worker.boot
+    left=90
+    while alive "$node_pid"; do
+        if node scripts/check-runtime-health.js "$node_pid"; then left=2
+        elif [ "$left" -le 0 ]; then break
+        else left=$((left - 1)); fi
+        sleep 2
+    done
+    echo '[Entrypoint] Worker exited or unhealthy' >&2
+    finish 1
+fi
+
+left=90
+until wget -T 1 -t 1 --spider -q http://127.0.0.1:3001/api/ready; do
+    if ! alive "$node_pid" || [ "$left" -le 0 ]; then
+        echo '[Entrypoint] Backend startup failed' >&2
+        finish 1
     fi
     sleep 1
+    left=$((left - 1))
 done
 
-if [ "$READY" = "false" ]; then
-    echo "[Entrypoint] ❌ ERROR: Backend failed to start within 60 seconds"
-    exit 1
-fi
-
-# ============================================
-# Start Nginx
-# ============================================
-echo "[Entrypoint] Starting Nginx..."
 nginx -g 'daemon off;' &
-NGINX_PID=$!
-echo "[Entrypoint] Nginx started with PID $NGINX_PID"
-
-# ============================================
-# Shutdown Handler
-# ============================================
-shutdown() {
-    echo ""
-    echo "[Entrypoint] Shutting down..."
-    SHUTTING_DOWN=true
-    
-    # Stop nginx first
-    if [ -n "$NGINX_PID" ]; then
-        echo "[Entrypoint] Stopping Nginx (PID $NGINX_PID)..."
-        kill -TERM $NGINX_PID 2>/dev/null || true
-    fi
-    
-    # Stop node
-    if [ -n "$NODE_PID" ]; then
-        echo "[Entrypoint] Stopping Node.js (PID $NODE_PID)..."
-        kill -TERM $NODE_PID 2>/dev/null || true
-    fi
-    
-    # Wait for processes to exit
-    wait $NGINX_PID 2>/dev/null || true
-    wait $NODE_PID 2>/dev/null || true
-    
-    echo "[Entrypoint] ✅ Shutdown complete"
-    exit 0
-}
-
-trap shutdown SIGTERM SIGINT
-
-# ============================================
-# Keep Container Alive
-# ============================================
-# Wait for nginx - if it exits, the container should restart
-wait $NGINX_PID
-NGINX_EXIT=$?
-
-if [ "$SHUTTING_DOWN" = "false" ]; then
-    echo "[Entrypoint] ⚠️ Nginx exited unexpectedly with code $NGINX_EXIT"
-    exit 1
-fi
+nginx_pid=$!
+while alive "$node_pid" && alive "$nginx_pid"; do sleep 1; done
+echo '[Entrypoint] Critical child exited unexpectedly' >&2
+finish 1

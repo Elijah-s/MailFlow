@@ -1,59 +1,58 @@
 # ============================================
-# Multi-stage Dockerfile for MailFlow
+# Multi-stage Dockerfile for MailFlow v2.0.0
 # ============================================
 
+ARG NODE_ALPINE_IMAGE=node:22-alpine3.23
+
 # Stage 1: Build frontend
-FROM node:20-alpine AS frontend-builder
+FROM ${NODE_ALPINE_IMAGE} AS frontend-builder
 WORKDIR /app/client
 
-# Copy package files first for better layer caching
-COPY client/package*.json ./
-RUN npm install --prefer-offline --no-audit || npm install --prefer-offline --no-audit || npm install
+ARG NPM_REGISTRY=https://registry.npmjs.org
 
-# Copy source and build
+COPY client/package*.json ./
+RUN npm config set registry "${NPM_REGISTRY}" && \
+    npm config set fetch-timeout 600000 && \
+    npm config set fetch-retries 5 && \
+    npm config set maxsockets 5 && \
+    npm ci --prefer-offline --no-audit || npm ci --no-audit
+
 COPY client/ ./
-RUN NODE_OPTIONS="--max-old-space-size=2048" npm run build
+RUN NODE_OPTIONS="--max-old-space-size=2048" npm run build && test -s dist/index.html && test -d dist/assets
 
 # Stage 2: Install backend production dependencies
-FROM node:20-alpine AS backend-builder
+FROM ${NODE_ALPINE_IMAGE} AS backend-builder
 WORKDIR /app/server
 
-# Copy package files first for better layer caching
+ARG NPM_REGISTRY=https://registry.npmjs.org
+
 COPY server/package*.json ./
-RUN npm install --omit=dev --prefer-offline --no-audit || npm install --omit=dev --prefer-offline --no-audit || npm install --omit=dev
+RUN npm config set registry "${NPM_REGISTRY}" && \
+    npm config set fetch-timeout 600000 && \
+    npm config set fetch-retries 5 && \
+    npm config set maxsockets 5 && \
+    npm ci --omit=dev --prefer-offline --no-audit || npm ci --omit=dev --no-audit
 
 # Stage 3: Production runtime
-FROM node:20-alpine AS runtime
+FROM ${NODE_ALPINE_IMAGE} AS runtime
 
-# Install nginx for serving frontend static files
-RUN apk add --no-cache nginx
+RUN apk add --no-cache nginx su-exec
 
-# Create app directory
 WORKDIR /app
 
-# Copy backend dependencies and source
 COPY --from=backend-builder /app/server/node_modules ./server/node_modules
 COPY server/ ./server/
-
-# Copy frontend build output
 COPY --from=frontend-builder /app/client/dist ./client/dist
-
-# Copy nginx configuration
 COPY nginx.conf /etc/nginx/nginx.conf
-
-# Copy startup script
 COPY docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh
 
-# Create uploads directory with proper permissions
-RUN mkdir -p /app/server/uploads && chown -R node:node /app/server/uploads
+RUN mkdir -p /app/server/uploads/avatars /app/server/uploads/mail-inline /app/server/runtime-config && \
+    chown -R node:node /app/server/uploads /app/server/runtime-config
 
-# Expose port 80 for nginx
 EXPOSE 80
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider http://127.0.0.1/api/health || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=5 \
+    CMD if [ "$PROCESS_ROLE" = worker ]; then node /app/server/scripts/check-runtime-health.js; else wget --no-verbose --tries=1 --spider http://127.0.0.1/api/ready || exit 1; fi
 
-# Start nginx and node
 CMD ["/docker-entrypoint.sh"]

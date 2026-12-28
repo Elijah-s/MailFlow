@@ -28,6 +28,7 @@ server/ai-config.json
 .codex/
 .trellis/
 .claude/
+.workbuddy/
 AGENTS.md
 CODE_WIKI.md
 docs/CURRENT_DEVELOPMENT_GUIDE.md

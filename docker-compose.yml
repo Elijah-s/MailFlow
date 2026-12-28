@@ -1,16 +1,36 @@
+# ============================================
+# MailFlow v2.0.0 Docker Compose Configuration
+# ============================================
+#
+# Quick start:
+#   1. cp server/.env.example server/.env
+#   2. Edit server/.env (set DB_PASSWORD, JWT_SECRET, MAIL_ENCRYPTION_KEY,
+#      BOOTSTRAP_ADMIN_USERNAME, BOOTSTRAP_ADMIN_PASSWORD)
+#   3. docker compose --env-file server/.env up -d --build
+#   4. Open http://localhost:8080 (or APP_PORT)
+#
+# ============================================
+
 services:
   postgres:
     image: postgres:15-alpine
     container_name: mailflow-postgres
     restart: unless-stopped
-    env_file:
-      - ./server/.env
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    environment:
+      POSTGRES_DB: ${DB_NAME:-mailflow}
+      POSTGRES_USER: ${DB_USER:-mailflow}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
     expose:
       - "5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-mailflow} -d ${DB_NAME:-mailflow}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -22,16 +42,65 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: mailflow-app
+    init: true
+    stop_grace_period: 30s
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
     env_file:
-      - ./server/.env
+      - path: ./server/.env
+        required: false
     environment:
-      NODE_ENV: production
-      DB_HOST: postgres
+      - NODE_ENV=production
+      - PORT=3001
+      - PROCESS_ROLE=${PROCESS_ROLE:-all}
+      - AUTO_MIGRATE=${AUTO_MIGRATE:-true}
+      - DB_SCHEMA_SYNC=none
+      - DB_DIALECT=postgres
+      - DB_HOST=postgres
+      - DB_PORT=5432
+      - DB_NAME=${DB_NAME:-mailflow}
+      - DB_USER=${DB_USER:-mailflow}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_POOL_MAX=${DB_POOL_MAX:-20}
+      - DB_SOURCE_LOCK_POOL_MAX=${DB_SOURCE_LOCK_POOL_MAX:-10}
+      - DB_OUTBOUND_SEND_LOCK_POOL_MAX=${DB_OUTBOUND_SEND_LOCK_POOL_MAX:-10}
+      - DB_NOTIFICATION_LOCK_POOL_MAX=${DB_NOTIFICATION_LOCK_POOL_MAX:-6}
+      - JWT_SECRET=${JWT_SECRET}
+      - JWT_EXPIRES_IN=${JWT_EXPIRES_IN:-24h}
+      - MAIL_ENCRYPTION_KEY=${MAIL_ENCRYPTION_KEY}
+      - BOOTSTRAP_ADMIN_USERNAME=${BOOTSTRAP_ADMIN_USERNAME:-}
+      - BOOTSTRAP_ADMIN_PASSWORD=${BOOTSTRAP_ADMIN_PASSWORD:-}
+      - BOOTSTRAP_ADMIN_DISPLAY_NAME=${BOOTSTRAP_ADMIN_DISPLAY_NAME:-Administrator}
+      - PERSONNEL_ROLE_OWNER_USER_IDS=${PERSONNEL_ROLE_OWNER_USER_IDS:-}
+      - WORKLOAD_STATS_CUTOVER_DATE=${WORKLOAD_STATS_CUTOVER_DATE:-}
+      - EXCLUDED_HANDLER_USERNAMES=${EXCLUDED_HANDLER_USERNAMES:-}
+      - PRESET_FORWARD_ADDRESSES=${PRESET_FORWARD_ADDRESSES:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+      - TRUST_PROXY_CIDRS=${TRUST_PROXY_CIDRS:-127.0.0.0/8}
+      - ALLOW_SELF_SIGNED_CERTS=${ALLOW_SELF_SIGNED_CERTS:-false}
+      - REQUIRE_NON_ROOT_NODE=${REQUIRE_NON_ROOT_NODE:-false}
+      - KNOWLEDGE_ENABLED=${KNOWLEDGE_ENABLED:-false}
+      - AI_REPLY_SUGGESTIONS_ENABLED=${AI_REPLY_SUGGESTIONS_ENABLED:-false}
+      - KNOWLEDGE_WEKNORA_BASE_URL=${KNOWLEDGE_WEKNORA_BASE_URL:-}
+      - KNOWLEDGE_WEKNORA_API_KEY=${KNOWLEDGE_WEKNORA_API_KEY:-}
+      - KNOWLEDGE_WEKNORA_API_KEY_FILE=${KNOWLEDGE_WEKNORA_API_KEY_FILE:-}
+      - KNOWLEDGE_WEKNORA_WRITE_API_KEY=${KNOWLEDGE_WEKNORA_WRITE_API_KEY:-}
+      - KNOWLEDGE_WEKNORA_WRITE_API_KEY_FILE=${KNOWLEDGE_WEKNORA_WRITE_API_KEY_FILE:-}
+      - KNOWLEDGE_WEKNORA_CA_FILE=${KNOWLEDGE_WEKNORA_CA_FILE:-}
+      - KNOWLEDGE_WEKNORA_USER_ID=${KNOWLEDGE_WEKNORA_USER_ID:-}
+      - BOT_NOTIFICATION_ENABLED=${BOT_NOTIFICATION_ENABLED:-false}
+      - BOT_WEBHOOK_ALLOWED_HOSTS=${BOT_WEBHOOK_ALLOWED_HOSTS:-}
+      - DISPUTE_API_URL=${DISPUTE_API_URL:-}
+      - DISPUTE_API_KEY=${DISPUTE_API_KEY:-}
     ports:
-      - "8080:80"
+      - "${APP_PORT:-8080}:80"
     volumes:
       - ./server/uploads:/app/server/uploads
+      - ./server/runtime-config:/app/server/runtime-config
     depends_on:
       postgres:
         condition: service_healthy

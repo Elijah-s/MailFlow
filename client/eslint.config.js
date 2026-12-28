@@ -6,7 +6,8 @@ import tseslint from 'typescript-eslint'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  globalIgnores(['dist']),
+  // src/kp-* are owner-local design previews, excluded from git via .git/info/exclude.
+  globalIgnores(['dist', 'src/kp-*']),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [

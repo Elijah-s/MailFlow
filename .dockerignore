@@ -13,35 +13,38 @@ dev.log
 # Database dumps
 *.sql
 *.sql.gz
+*.dump
+*.db
+*.sqlite
+*.sqlite-*
+**/*.db
+**/*.sqlite
+backup*
+backups
+*.tar
+*.tar.gz
 
-# ============================================
 # Node modules (reinstalled in container)
-# ============================================
 node_modules
 client/node_modules
 server/node_modules
 
-# ============================================
 # Build outputs (rebuilt in container)
-# ============================================
 client/dist
 
-# ============================================
-# Runtime data (not part of image)
-# ============================================
+# Runtime data (mounted as volumes at runtime)
 server/uploads
-server/sync-state.json
+server/runtime-config/ai-config.json
+server/runtime-config/announcement.json
+server/runtime-config/sync-state.json
+server/runtime-config/imap-attachment-staging
 server/data
 
-# ============================================
 # Sensitive configuration
-# ============================================
-server/.env
-# Note: ai-config.json is mounted as volume, not baked into image
+**/.env
+**/.env.*
 
-# ============================================
 # Development / IDE
-# ============================================
 .git
 .gitignore
 .vscode
@@ -49,16 +52,15 @@ server/.env
 *.swp
 *.swo
 
-# ============================================
-# Documentation (not needed in container)
-# ============================================
+# Documentation & CI
 *.md
 !README.md
-PROJECT_DOCUMENTATION.md
-
-# ============================================
-# CI/CD
-# ============================================
 .github
 .gitlab-ci.yml
 Jenkinsfile
+
+# Test-only files
+server/tests
+server/scripts/run-unit-tests.js
+server/nodemon.json
+server/eslint.config.js

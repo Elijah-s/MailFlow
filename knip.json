@@ -1,0 +1,81 @@
+{
+  "$schema": "https://unpkg.com/knip@5/schema.json",
+  "workspaces": {
+    ".": {
+      "entry": [
+        "scripts/*.mjs"
+      ],
+      "project": [
+        "scripts/*.mjs"
+      ]
+    },
+    "server": {
+      "entry": [
+        "scripts/*.js",
+        "migrations/*.js",
+        "tests/**/*.{js,mjs}",
+        "authorization/authorizationService.js",
+        "routes/ai.js",
+        "routes/ai/config.js",
+        "routes/ai/translation.js",
+        "routes/analytics/generateAnalysis.js",
+        "routes/analytics/prompts.js",
+        "routes/api/dispute.js",
+        "routes/api/outbound.js",
+        "routes/tokenUsage.js",
+        "services/aiProviderGateway.js",
+        "services/botNotification/analysisInput.js",
+        "services/botNotification/configService.js",
+        "services/botNotification/notificationLocks.js",
+        "services/botNotification/recipientService.js",
+        "services/botNotification/robotContract.js",
+        "services/botNotification/senderStatistics.js",
+        "services/botNotification/webhookClient.js",
+        "services/conversationStats.js",
+        "services/emailThreadService.js",
+        "services/imapAttachmentStaging.js",
+        "services/imapIdleService.js",
+        "services/imapSync.js",
+        "services/imapSync/accountSyncMethods.js",
+        "services/imapSync/backfillMethods.js",
+        "services/imapSync/connectionMethods.js",
+        "services/imapSync/folderStateMethods.js",
+        "services/imapSync/historyMethods.js",
+        "services/imapSync/parsingMethods.js",
+        "services/imapSync/attachmentMethods.js",
+        "services/imapSync/messageMatching.js",
+        "services/imapSync/realtimeMethods.js",
+        "services/knowledgeAdmin/draftService.js",
+        "services/knowledgeAdmin/weknoraWriteClient.js",
+        "services/knowledgeQa/weknoraClient.js",
+        "services/remoteImageProxy.js",
+        "services/replyAuditService.js",
+        "services/replySuggestions/pipeline.js",
+        "services/senderNoteService.js",
+        "services/translationPreloader.js",
+        "utils/ssrfGuard.js",
+        "utils/uploadContentValidation.js"
+      ],
+      "project": [
+        "**/*.{js,mjs}"
+      ],
+      "ignore": [
+        "uploads/**",
+        "migrations/stage-b/**"
+      ],
+      "ignoreDependencies": [
+        "pg",
+        "pg-hstore"
+      ]
+    },
+    "client": {
+      "entry": [
+        "src/main.tsx",
+        "src/**/*.test.{ts,tsx}"
+      ],
+      "project": [
+        "src/**/*.{ts,tsx}"
+      ]
+    }
+  }
+}
