@@ -1,0 +1,73 @@
+/* Shared category statistics table on the data page kit. */
+.cst-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+.cst-table {
+    min-width: 720px;
+}
+
+.cst-table td {
+    vertical-align: top;
+}
+
+.cst-table th:first-child,
+.cst-table td:first-child {
+    min-width: 160px;
+    white-space: normal;
+}
+
+.cst-table td strong {
+    font-weight: 600;
+}
+
+.cst-table td p {
+    max-width: 64ch;
+    margin: 4px 0 0;
+    color: var(--dp-muted);
+    font-size: 12px;
+    line-height: 1.55;
+}
+
+.cst-table td:nth-child(n + 2),
+.cst-table th:nth-child(n + 2) {
+    white-space: nowrap;
+}
+
+.cst-table .cst-total td {
+    font-weight: 600;
+    border-bottom: 1px solid var(--dp-rule);
+}
+
+.cst-change.is-up {
+    color: var(--dp-up);
+}
+
+.cst-change.is-down {
+    color: var(--dp-down);
+}
+
+.cst-change.is-stable {
+    color: var(--dp-muted);
+}
+
+.cst-share {
+    white-space: nowrap;
+}
+
+.cst-toggle {
+    display: inline-flex;
+    align-items: center;
+    margin-top: 12px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--dp-accent);
+    font-size: 12px;
+}
+
+.cst-toggle:hover {
+    color: var(--accent-deep);
+}

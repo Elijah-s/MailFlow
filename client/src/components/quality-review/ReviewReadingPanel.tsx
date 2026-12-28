@@ -1,9 +1,12 @@
-import { useEffect, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { ChevronDown, ExternalLink, Loader } from 'lucide-react';
 import { api, type QualityReviewCaseDetail, type QualityReviewStatus, type QualityReviewResult, type ThreadSummaryResponse } from '../../api/client';
 import {
     EMAIL_STATUS_LABELS,
     HANDLING_STATUS_LABELS,
+    RESULT_LABELS,
+    SOURCE_LABELS,
+    STATUS_LABELS,
 } from './qualityReviewLabels';
 import { DirectionBadge, EmptyState } from './QualityReviewShared';
 import ReviewDecisionBar from './ReviewDecisionBar';
@@ -30,6 +33,49 @@ function CompactMailMeta({ email }: { email?: QualityReviewCaseDetail['primaryEm
     );
 }
 
+function ClampedPreviewText({ text }: { text: string }) {
+    const textRef = useRef<HTMLSpanElement | null>(null);
+    const [isClipped, setIsClipped] = useState(false);
+    const [showPreview, setShowPreview] = useState(false);
+
+    useEffect(() => {
+        const updateClippedState = () => {
+            const element = textRef.current;
+            if (!element) return;
+            const clipped = element.scrollHeight > element.clientHeight + 1 || element.scrollWidth > element.clientWidth + 1;
+            setIsClipped(clipped);
+            if (!clipped) setShowPreview(false);
+        };
+
+        updateClippedState();
+        window.addEventListener('resize', updateClippedState);
+        return () => window.removeEventListener('resize', updateClippedState);
+    }, [text]);
+
+    return (
+        <span
+            className={`qr-note-preview-anchor${isClipped ? ' clipped' : ''}`}
+            onMouseEnter={() => {
+                if (isClipped) setShowPreview(true);
+            }}
+            onMouseLeave={() => setShowPreview(false)}
+            onFocus={() => {
+                if (isClipped) setShowPreview(true);
+            }}
+            onBlur={() => setShowPreview(false)}
+        >
+            <span
+                ref={textRef}
+                className="qr-note-preview-text"
+                tabIndex={isClipped ? 0 : undefined}
+            >
+                {text}
+            </span>
+            {showPreview && <span role="tooltip" className="qr-note-preview-popover">{text}</span>}
+        </span>
+    );
+}
+
 export default function ReviewReadingPanel({
     detail,
     loading,
@@ -38,6 +84,7 @@ export default function ReviewReadingPanel({
     reviewNotes,
     actionLoading,
     readOnlyReason,
+    readOnlyDisplay,
     overview,
     getCategoryLabel,
     onStatusChange,
@@ -52,6 +99,7 @@ export default function ReviewReadingPanel({
     reviewNotes: string;
     actionLoading: boolean;
     readOnlyReason?: string | null;
+    readOnlyDisplay?: boolean;
     overview?: QualityReviewOverviewResponse | null;
     getCategoryLabel: (value?: string | null) => string;
     onStatusChange: (value: QualityReviewStatus) => void;
@@ -126,14 +174,53 @@ export default function ReviewReadingPanel({
     const openPrimaryEmailTitle = primaryEmail?.id
         ? '在新标签页打开原邮件'
         : '当前邮件缺少邮件 ID，无法打开';
-    const metaChips = [
-        ['处理', formatStatusLabel(primaryEmail?.handlingStatus, HANDLING_STATUS_LABELS, '未知处理状态')],
-        ['邮件状态', formatStatusLabel(primaryEmail?.status, EMAIL_STATUS_LABELS, '未知邮件状态')],
-        ['质检状态', detail.case.status === 'completed' ? '已完成' : detail.case.status === 'reviewing' ? '质检中' : detail.case.status === 'ignored' ? '已移出' : '待质检'],
-        ['质检人', detail.case.assignedReviewer?.displayName || '未接单'],
-        ['类型', getCategoryLabel(detail.case.category || primaryEmail?.category)],
-        ['客服', detail.case.reviewedHandler?.displayName || primaryEmail?.ticket?.assignee?.displayName || primaryEmail?.assignee?.displayName || '-'],
-    ] as const;
+    const reviewStatusLabel = STATUS_LABELS[reviewStatus] || reviewStatus || '待质检';
+    const reviewResultLabel = reviewResult ? RESULT_LABELS[reviewResult] || reviewResult : '未判定';
+    const mailStatusLabel = formatStatusLabel(primaryEmail?.status, EMAIL_STATUS_LABELS, '未知');
+    const handlingStatusLabel = formatStatusLabel(primaryEmail?.handlingStatus, HANDLING_STATUS_LABELS, '未知处理');
+    const reviewedHandlerLabel = detail.case.reviewedHandler?.displayName || primaryEmail?.ticket?.assignee?.displayName || primaryEmail?.assignee?.displayName || '-';
+    const categoryLabel = getCategoryLabel(detail.case.category || primaryEmail?.category);
+    const reviewerLabel = detail.case.assignedReviewer?.displayName || '未接单';
+    const sourceLabel = SOURCE_LABELS[detail.case.source] || detail.case.source;
+    const reviewTimeLabel = detail.case.reviewedAt ? formatDate(detail.case.reviewedAt) : formatDate(detail.case.updatedAt);
+    const savedReviewNote = reviewNotes.trim();
+    let readOnlyReviewSummaryText = '暂无质检备注。';
+    if (savedReviewNote) {
+        readOnlyReviewSummaryText = savedReviewNote;
+    } else if (reviewResult === 'passed') {
+        readOnlyReviewSummaryText = '本次质检通过，未填写备注。';
+    } else if (reviewResult === 'failed') {
+        readOnlyReviewSummaryText = '本次质检不通过，未填写备注。';
+    }
+    const readOnlyReviewSummary = readOnlyDisplay
+        ? {
+            label: savedReviewNote ? '质检备注' : '质检说明',
+            text: readOnlyReviewSummaryText,
+            tone: reviewResult || 'neutral',
+        }
+        : null;
+    const priorityChips = readOnlyDisplay
+        ? [
+            { label: '结论', value: reviewResultLabel, tone: reviewResult || 'neutral' },
+            { label: '状态', value: reviewStatusLabel, tone: reviewStatus },
+        ]
+        : [
+            { label: '质检', value: reviewStatusLabel, tone: reviewStatus },
+        ];
+    const metaSummaryItems: Array<{ label: string; value: string }> = readOnlyDisplay
+        ? [
+            { label: '邮件', value: `${mailStatusLabel} / ${handlingStatusLabel}` },
+            { label: '客服', value: reviewedHandlerLabel },
+            { label: '质检', value: reviewerLabel },
+            { label: '来源', value: sourceLabel },
+            { label: '类型', value: categoryLabel },
+            { label: '完成', value: reviewTimeLabel },
+        ]
+        : [
+            { label: '邮件', value: `${mailStatusLabel} / ${handlingStatusLabel}` },
+            { label: '客服', value: reviewedHandlerLabel },
+            { label: '类型', value: categoryLabel },
+        ];
     const isBodyCollapsed = (email?: QualityReviewCaseDetail['primaryEmail']) => {
         if (!email || !isLongEmailBody(email)) return false;
         if (expandedBodies.primaryEmailId !== (primaryEmail?.id ?? null)) return true;
@@ -180,18 +267,31 @@ export default function ReviewReadingPanel({
 
     return (
         <section className="qr-reading-panel" aria-label="质检详情">
-            <header className="qr-reading-header">
+            <header className={`qr-reading-header ${readOnlyDisplay ? 'detail-mode' : 'workbench-mode'}`}>
                 <div className="qr-reading-title">
                     <span className="qr-overline">质检详情</span>
                     <h3>{primaryEmail?.subject || `质检任务 #${detail.case.id}`}</h3>
                     <p>{getSenderLabel(primaryEmail)} · {formatDate(primaryEmail?.receivedAt)}</p>
                 </div>
-                <div className="qr-reading-tools">
-                    <div className="qr-detail-chips">
-                        {metaChips.map(([label, value]) => (
-                            <span key={label}><strong>{label}</strong>{value}</span>
-                        ))}
+                <div className="qr-reading-meta-strip">
+                    <div className="qr-reading-meta-row">
+                        <div className="qr-reading-meta-text" title={metaSummaryItems.map(item => `${item.label}：${item.value}`).join(' · ')}>
+                            {metaSummaryItems.map(item => (
+                                <span key={item.label} className="qr-reading-meta-item">
+                                    <strong>{item.label}</strong>
+                                    <em>{item.value}</em>
+                                </span>
+                            ))}
+                        </div>
                     </div>
+                    {readOnlyReviewSummary && (
+                        <div className={`qr-reading-note-inline tone-${readOnlyReviewSummary.tone}`}>
+                            <strong>{readOnlyReviewSummary.label}</strong>
+                            <ClampedPreviewText text={readOnlyReviewSummary.text} />
+                        </div>
+                    )}
+                </div>
+                <div className="qr-reading-tools">
                     {primaryEmail && (
                         <button
                             type="button"
@@ -203,6 +303,13 @@ export default function ReviewReadingPanel({
                             <ExternalLink size={13} /> 打开原邮件
                         </button>
                     )}
+                    <div className="qr-reading-primary-chips">
+                        {priorityChips.map(item => (
+                            <span key={item.label} className={`tone-${item.tone}`}>
+                                <strong>{item.label}</strong>{item.value}
+                            </span>
+                        ))}
+                    </div>
                 </div>
             </header>
 
@@ -319,17 +426,19 @@ export default function ReviewReadingPanel({
                 </section>
             </div>
 
-            <ReviewDecisionBar
-                reviewStatus={reviewStatus}
-                reviewResult={reviewResult}
-                reviewNotes={reviewNotes}
-                actionLoading={actionLoading}
-                readOnlyReason={readOnlyReason}
-                onStatusChange={onStatusChange}
-                onResultChange={onResultChange}
-                onNotesChange={onNotesChange}
-                onSave={onSave}
-            />
+            {!readOnlyDisplay && (
+                <ReviewDecisionBar
+                    reviewStatus={reviewStatus}
+                    reviewResult={reviewResult}
+                    reviewNotes={reviewNotes}
+                    actionLoading={actionLoading}
+                    readOnlyReason={readOnlyReason}
+                    onStatusChange={onStatusChange}
+                    onResultChange={onResultChange}
+                    onNotesChange={onNotesChange}
+                    onSave={onSave}
+                />
+            )}
         </section>
     );
 }

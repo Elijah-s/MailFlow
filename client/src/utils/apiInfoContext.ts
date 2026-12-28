@@ -1,10 +1,10 @@
-export interface ApiInfoAccount {
+interface ApiInfoAccount {
     id: number;
     email: string;
     externalCode: string;
 }
 
-export interface ApiInfoContext {
+interface ApiInfoContext {
     businessCode: string;
     businessName: string;
     description: string;

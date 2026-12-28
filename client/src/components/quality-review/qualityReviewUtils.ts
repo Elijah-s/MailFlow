@@ -1,13 +1,9 @@
 import type { QualityReviewCase, QualityReviewEmailSummary } from '../../api/client';
+import { stripHtmlToText } from '../../utils/htmlText';
 
 export function formatDate(value?: string | null) {
     if (!value) return '-';
     return new Date(value).toLocaleString('zh-CN', { hour12: false });
-}
-
-export function formatShortDate(value?: string | null) {
-    if (!value) return '-';
-    return new Date(value).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' });
 }
 
 export function formatPercent(value?: number | null) {
@@ -35,29 +31,11 @@ export function getQualityReviewTargetAriaLabel(item: Pick<QualityReviewCase, 't
     return `邮件 ${item.targetEmailId}`;
 }
 
-export function stripHtml(value?: string | null) {
-    if (!value) return '';
-    return value
-        .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-        .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<\/p>/gi, '\n')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/&nbsp;/g, ' ')
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/\n\s*\n\s*\n/g, '\n\n')
-        .replace(/[ \t]+/g, ' ')
-        .trim();
-}
-
 export function getEmailBodyText(email?: QualityReviewEmailSummary | null) {
     if (!email) return '';
     const body = String(email.body || '').trim();
     if (body) return body;
-    const htmlText = stripHtml(email.htmlBody);
+    const htmlText = email.htmlBody ? stripHtmlToText(email.htmlBody) : '';
     if (htmlText) return htmlText;
     return String(email.preview || '').trim();
 }
@@ -94,7 +72,7 @@ export function toQualityReviewUserMessage(message?: string | null) {
     return message;
 }
 
-export function buildEmailDetailUrl(email: QualityReviewEmailSummary) {
+function buildEmailDetailUrl(email: QualityReviewEmailSummary) {
     const params = new URLSearchParams({ emailId: String(email.id) });
     if (email.accountId) params.set('accountId', String(email.accountId));
     return `/${params.toString() ? `?${params.toString()}` : ''}`;
@@ -103,13 +81,4 @@ export function buildEmailDetailUrl(email: QualityReviewEmailSummary) {
 export function openEmailInNewTab(email: QualityReviewEmailSummary) {
     if (!email?.id) return;
     window.open(buildEmailDetailUrl(email), '_blank', 'noopener,noreferrer');
-}
-
-export function getCurrentMonthRange() {
-    const now = new Date();
-    const start = new Date(now.getFullYear(), now.getMonth(), 1);
-    return {
-        from: start.toISOString().slice(0, 10),
-        to: now.toISOString().slice(0, 10),
-    };
 }

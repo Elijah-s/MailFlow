@@ -1,23 +1,141 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Image from '@tiptap/extension-image';
 import Placeholder from '@tiptap/extension-placeholder';
-import { X, Send, Loader } from 'lucide-react';
-import type { Email } from '../api/client';
+import { X, Send, Loader, RefreshCw, AlertCircle } from 'lucide-react';
+import { OutboundSendApiError, api, type Email } from '../api/client';
+import {
+    beginScopedOutboundSendIntent,
+    getScopedOutboundSendIntent,
+    settleScopedOutboundSendIntent,
+    type OutboundSendIntent,
+    type OutboundSendLease,
+} from '../utils/outboundSendIntent';
+import { generateForwardedContent, unwrapProxiedRemoteImages } from '../utils/forwardContent';
+import { hasMailInlineImages, startInlineImageTokenRefresh } from '../utils/inlineImageUrl';
 import './RichReplyEditor.css'; // 重用回复编辑器的样式
 
 interface ForwardEditorProps {
     email: Email;
+    remoteImageToken?: string | null;
+    inlineImageToken?: string | null;
     onClose: () => void;
     onSent: () => void;
 }
 
-export default function ForwardEditor({ email, onClose, onSent }: ForwardEditorProps) {
+export default function ForwardEditor({
+    email,
+    remoteImageToken = null,
+    inlineImageToken = null,
+    onClose,
+    onSent,
+}: ForwardEditorProps) {
+    const sendIntentScope = `forward:${email.accountId}:${email.id}`;
     const [sending, setSending] = useState(false);
+    const sendInFlightRef = useRef(false);
+    const sendIntentRef = useRef<OutboundSendIntent | null>(getScopedOutboundSendIntent(sendIntentScope));
     const [error, setError] = useState<string | null>(null);
     const [toEmail, setToEmail] = useState('');
     const [showConfirmSend, setShowConfirmSend] = useState(false);
+    const needsInlinePreviewToken = useMemo(() => hasMailInlineImages(email.htmlBody), [email.htmlBody]);
+    const [localInlineTokenState, setLocalInlineTokenState] = useState<{ emailId: number; token: string } | null>(null);
+    const [inlinePreviewError, setInlinePreviewError] = useState(false);
+    const [inlineImageLoadError, setInlineImageLoadError] = useState(false);
+    const [inlinePreviewAttempt, setInlinePreviewAttempt] = useState(0);
+    const previewBodyRef = useRef<HTMLDivElement>(null);
+    const failedPreviewSrcsRef = useRef<Set<string>>(new Set());
+    const prevEmailIdRef = useRef<number>(email.id);
+
+    const localInlineToken = localInlineTokenState?.emailId === email.id ? localInlineTokenState.token : null;
+    const activeInlineToken = localInlineToken || (inlinePreviewAttempt === 0 ? inlineImageToken : null);
+    const inlineImagesPending = needsInlinePreviewToken && !activeInlineToken && !inlinePreviewError;
+    const hasInlinePreviewFailure = inlinePreviewError || inlineImageLoadError;
+
+    // P2-4: Reset stale token / image-error state cleanly only when target email actually changes
+    useEffect(() => {
+        if (prevEmailIdRef.current === email.id) return;
+        prevEmailIdRef.current = email.id;
+        failedPreviewSrcsRef.current.clear();
+        queueMicrotask(() => {
+            setLocalInlineTokenState(null);
+            setInlinePreviewAttempt(0);
+            setInlinePreviewError(false);
+            setInlineImageLoadError(false);
+        });
+    }, [email.id]);
+
+    useEffect(() => {
+        if (!needsInlinePreviewToken || (inlineImageToken && inlinePreviewAttempt === 0)) {
+            queueMicrotask(() => setInlinePreviewError(false));
+            return undefined;
+        }
+        queueMicrotask(() => setInlinePreviewError(false));
+        return startInlineImageTokenRefresh({
+            emailId: email.id,
+            requestToken: (id, signal) => api.getInlineImageToken(id, { signal }),
+            onToken: (token) => {
+                failedPreviewSrcsRef.current.clear();
+                setLocalInlineTokenState({ emailId: email.id, token });
+                setInlinePreviewError(false);
+                setInlineImageLoadError(false);
+            },
+            onError: () => {
+                setInlinePreviewError(true);
+            },
+        });
+    }, [email.id, needsInlinePreviewToken, inlineImageToken, inlinePreviewAttempt]);
+
+    const originalPreviewHtml = useMemo(
+        () => generateForwardedContent(email, remoteImageToken, activeInlineToken),
+        [email, remoteImageToken, activeInlineToken],
+    );
+    const originalPreviewMarkup = useMemo(
+        () => ({ __html: originalPreviewHtml }),
+        [originalPreviewHtml],
+    );
+
+    // P2-4: Native capture-phase listeners on the preview container catch every
+    // <img> load/error inside dangerouslySetInnerHTML without React effect races.
+    useEffect(() => {
+        const container = previewBodyRef.current;
+        if (!container) return undefined;
+
+        const onCaptureError = (event: Event) => {
+            const target = event.target as HTMLElement | null;
+            if (!target || target.tagName !== 'IMG') return;
+            const src = target.getAttribute('src') || '';
+            if (!src.includes('/api/uploads/mail-inline/')) return;
+            failedPreviewSrcsRef.current.add(src);
+            setInlineImageLoadError(true);
+        };
+
+        const onCaptureLoad = (event: Event) => {
+            const target = event.target as HTMLElement | null;
+            if (!target || target.tagName !== 'IMG') return;
+            const src = target.getAttribute('src') || '';
+            if (!src.includes('/api/uploads/mail-inline/')) return;
+            failedPreviewSrcsRef.current.delete(src);
+            setInlineImageLoadError(failedPreviewSrcsRef.current.size > 0);
+        };
+
+        container.addEventListener('error', onCaptureError, true);
+        container.addEventListener('load', onCaptureLoad, true);
+        return () => {
+            container.removeEventListener('error', onCaptureError, true);
+            container.removeEventListener('load', onCaptureLoad, true);
+        };
+    }, []);
+
+    useEffect(() => {
+        const preventUnconfirmedSendExit = (event: BeforeUnloadEvent) => {
+            if (!sendInFlightRef.current && !sendIntentRef.current) return;
+            event.preventDefault();
+            event.returnValue = '';
+        };
+        window.addEventListener('beforeunload', preventUnconfirmedSendExit);
+        return () => window.removeEventListener('beforeunload', preventUnconfirmedSendExit);
+    }, []);
 
     // 地址自动完成
     const [suggestions, setSuggestions] = useState<string[]>([]);
@@ -92,7 +210,8 @@ export default function ForwardEditor({ email, onClose, onSent }: ForwardEditorP
         return () => document.removeEventListener('mousedown', handleClickOutside);
     }, []);
 
-    // Initialize Tiptap editor with forwarded content
+    // Forward v2: Tiptap edits ONLY the lightweight user cover note; the server
+    // losslessly assembles and attaches the full original email HTML & inline images.
     const editor = useEditor({
         extensions: [
             StarterKit.configure({
@@ -102,7 +221,7 @@ export default function ForwardEditor({ email, onClose, onSent }: ForwardEditorP
             }),
             Image,
             Placeholder.configure({
-                placeholder: '添加转发留言（可选）...',
+                placeholder: '添加转发留言（可选），下方原邮件正文与图片将完整附带发送...',
             }),
         ],
         editorProps: {
@@ -110,7 +229,7 @@ export default function ForwardEditor({ email, onClose, onSent }: ForwardEditorP
                 class: 'rich-editor-content',
             },
         },
-        content: generateForwardedContent(email),
+        content: '',
     });
 
     // Show confirm dialog before sending
@@ -127,44 +246,86 @@ export default function ForwardEditor({ email, onClose, onSent }: ForwardEditorP
             return;
         }
 
+        if (inlineImagesPending) {
+            setError('原邮件内嵌图片正在加载校验中，请稍候再转发');
+            return;
+        }
+        if (hasInlinePreviewFailure) {
+            setError('原邮件内嵌图片校验或加载失败，请点击重试加载后再转发');
+            return;
+        }
+
         setShowConfirmSend(true);
     };
 
     // Actually send forward email after confirmation
     const confirmSend = async () => {
-        if (!editor) return;
+        if (!editor || sendInFlightRef.current) return;
+        if (inlineImagesPending) {
+            setShowConfirmSend(false);
+            setError('原邮件内嵌图片正在加载校验中，请稍候再转发');
+            return;
+        }
+        if (hasInlinePreviewFailure || failedPreviewSrcsRef.current.size > 0) {
+            setShowConfirmSend(false);
+            setError('原邮件内嵌图片校验或加载失败，请点击重试加载后再转发');
+            return;
+        }
+        sendInFlightRef.current = true;
+        let activeIntent: OutboundSendLease | null = null;
 
         try {
             setSending(true);
             setError(null);
             setShowConfirmSend(false);
 
-            const forwardMessage = editor.getHTML();
+            const rawCoverHtml = editor.getHTML();
+            const isEmptyCover = !rawCoverHtml || rawCoverHtml === '<p></p>' || rawCoverHtml === '<p><br></p>';
+            const forwardMessage = isEmptyCover ? '' : unwrapProxiedRemoteImages(rawCoverHtml);
 
-            const token = localStorage.getItem('token');
-            const response = await fetch(`/api/emails/${email.id}/forward`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${token}`
-                },
-                body: JSON.stringify({
-                    to: toEmail.trim(),
-                    message: forwardMessage,
-                }),
-            });
-
-            if (!response.ok) {
-                const errorData = await response.json();
-                throw new Error(errorData.error || '转发失败');
+            const forwardRequest = {
+                to: toEmail.trim(),
+                message: forwardMessage,
+                forwardVersion: 2 as const,
+            };
+            const intent = beginScopedOutboundSendIntent(
+                sendIntentScope,
+                sendIntentRef.current,
+                JSON.stringify(forwardRequest),
+            );
+            if (!intent) {
+                setError('上次发送结果尚未确认，请恢复上次内容后重试，避免重复发送');
+                return;
             }
+            activeIntent = intent;
+            sendIntentRef.current = intent;
 
+            await api.forwardEmail(
+                email.id,
+                forwardRequest.to,
+                forwardRequest.message,
+                intent.idempotencyKey,
+                { forwardVersion: 2 },
+            );
+
+            settleScopedOutboundSendIntent(sendIntentScope, intent, 'confirmed');
+            sendIntentRef.current = getScopedOutboundSendIntent(sendIntentScope);
             onSent();
             onClose();
         } catch (err) {
             console.error('Failed to forward email:', err);
+            const preserveIntent = !(err instanceof OutboundSendApiError) || err.preserveIntent;
+            if (activeIntent) {
+                settleScopedOutboundSendIntent(
+                    sendIntentScope,
+                    activeIntent,
+                    preserveIntent ? 'unknown' : 'confirmed',
+                );
+            }
+            sendIntentRef.current = getScopedOutboundSendIntent(sendIntentScope);
             setError(err instanceof Error ? err.message : '转发失败，请重试');
         } finally {
+            sendInFlightRef.current = false;
             setSending(false);
         }
     };
@@ -173,13 +334,23 @@ export default function ForwardEditor({ email, onClose, onSent }: ForwardEditorP
         setShowConfirmSend(false);
     };
 
+    const closeEditor = () => {
+        if (sendInFlightRef.current || sendIntentRef.current) return;
+        onClose();
+    };
+
     return (
         <div className="reply-editor-overlay">
             <div className="reply-editor-modal rich-editor" onClick={(e) => e.stopPropagation()}>
                 {/* Header */}
                 <div className="reply-editor-header">
                     <h3>转发邮件</h3>
-                    <button className="btn-close" onClick={onClose} title="关闭">
+                    <button
+                        className="btn-close"
+                        onClick={closeEditor}
+                        title="关闭"
+                        disabled={sending || sendIntentRef.current !== null}
+                    >
                         <X size={20} />
                     </button>
                 </div>
@@ -247,9 +418,79 @@ export default function ForwardEditor({ email, onClose, onSent }: ForwardEditorP
                     </div>
                 </div>
 
-                {/* Editor Body */}
-                <div className="reply-editor-body">
-                    <EditorContent editor={editor} />
+                {/* Editor Body (Cover Note + Read-Only Lossless Original Preview) */}
+                <div className="reply-editor-body" style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                    <div style={{ minHeight: '96px' }}>
+                        <EditorContent editor={editor} />
+                    </div>
+
+                    <div
+                        className="forward-original-preview"
+                        style={{
+                            borderTop: '1px solid var(--border-color, #e5e7eb)',
+                            paddingTop: '12px',
+                        }}
+                    >
+                        <div
+                            style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                marginBottom: '8px',
+                                fontSize: '12px',
+                                color: 'var(--text-secondary, #6b7280)',
+                            }}
+                        >
+                            <span>原邮件内容预览（发送时将原样完整附带）</span>
+                            {inlineImagesPending && (
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                    <Loader size={12} className="spinning" />
+                                    正在加载原邮件图片...
+                                </span>
+                            )}
+                            {hasInlinePreviewFailure && (
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setLocalInlineTokenState(null);
+                                        setInlinePreviewError(false);
+                                        setInlineImageLoadError(false);
+                                        setInlinePreviewAttempt(prev => prev + 1);
+                                    }}
+                                    style={{
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '4px',
+                                        border: 'none',
+                                        background: 'transparent',
+                                        color: '#dc2626',
+                                        cursor: 'pointer',
+                                        fontSize: '12px',
+                                        padding: 0,
+                                    }}
+                                >
+                                    <AlertCircle size={12} />
+                                    <span>图片加载失败</span>
+                                    <RefreshCw size={12} />
+                                    <span>重试</span>
+                                </button>
+                            )}
+                        </div>
+                        <div
+                            ref={previewBodyRef}
+                            className="forward-original-preview-body"
+                            style={{
+                                maxHeight: '240px',
+                                overflowY: 'auto',
+                                padding: '10px 12px',
+                                backgroundColor: 'var(--bg-subtle, rgba(0, 0, 0, 0.02))',
+                                borderLeft: '2px solid var(--border-color, #d1d5db)',
+                                fontSize: '13px',
+                                lineHeight: 1.5,
+                            }}
+                            dangerouslySetInnerHTML={originalPreviewMarkup}
+                        />
+                    </div>
                 </div>
 
                 {/* Error Message */}
@@ -261,7 +502,11 @@ export default function ForwardEditor({ email, onClose, onSent }: ForwardEditorP
                         提示: 可以在转发邮件前添加您的留言
                     </div>
                     <div className="action-buttons">
-                        <button className="btn-cancel" onClick={onClose} disabled={sending}>
+                        <button
+                            className="btn-cancel"
+                            onClick={closeEditor}
+                            disabled={sending || sendIntentRef.current !== null}
+                        >
                             取消
                         </button>
                         <button className="btn-send" onClick={handleSendClick} disabled={sending}>
@@ -313,7 +558,7 @@ export default function ForwardEditor({ email, onClose, onSent }: ForwardEditorP
                                 <button className="btn-cancel" onClick={cancelConfirmSend}>
                                     取消
                                 </button>
-                                <button className="btn-confirm-send" onClick={confirmSend}>
+                                <button className="btn-confirm-send" onClick={confirmSend} disabled={sending}>
                                     <Send size={16} />
                                     确认转发
                                 </button>
@@ -324,21 +569,4 @@ export default function ForwardEditor({ email, onClose, onSent }: ForwardEditorP
             </div>
         </div>
     );
-}
-
-// Generate forwarded content with proper HTML formatting
-function generateForwardedContent(email: Email): string {
-    const forwardedHeader = `
-        <p><br></p>
-        <p><br></p>
-        <p>---------- 转发邮件 ----------</p>
-        <p><strong>发件人:</strong> ${email.fromName} &lt;${email.from}&gt;</p>
-        <p><strong>时间:</strong> ${new Date(email.receivedAt).toLocaleString('zh-CN')}</p>
-        <p><strong>主题:</strong> ${email.subject}</p>
-        <p><br></p>
-    `;
-
-    const emailBody = email.htmlBody || `<pre style="white-space: pre-wrap; font-family: inherit;">${email.body || '无内容'}</pre>`;
-
-    return forwardedHeader + emailBody;
 }

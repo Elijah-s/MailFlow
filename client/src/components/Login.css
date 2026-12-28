@@ -74,16 +74,6 @@
     box-shadow: 0 0 8px var(--accent-gold-glow);
 }
 
-.login-error {
-    padding: var(--space-sm) var(--space-md);
-    background-color: rgba(205, 92, 92, 0.15);
-    border: 1px solid var(--status-error);
-    border-radius: 6px;
-    color: var(--status-error);
-    font-size: var(--font-sm);
-    text-align: center;
-}
-
 .login-box button {
     width: 100%;
     padding: var(--space-md) var(--space-lg);
@@ -125,60 +115,6 @@
     to {
         transform: rotate(360deg);
     }
-}
-
-/* External identity notice styles */
-.external-identity-notice {
-    text-align: center;
-    padding: var(--space-lg) 0;
-}
-
-.external-identity-icon {
-    margin-bottom: var(--space-xl);
-    color: var(--accent-gold);
-    opacity: 0.8;
-}
-
-.external-identity-icon svg {
-    animation: none;
-}
-
-.external-identity-message {
-    font-size: var(--font-lg);
-    color: var(--text-primary);
-    margin-bottom: var(--space-md);
-    font-weight: 500;
-}
-
-.external-identity-hint {
-    font-size: var(--font-sm);
-    color: var(--text-secondary);
-    margin-bottom: var(--space-xl);
-    line-height: 1.6;
-}
-
-.external-identity-hint strong {
-    color: var(--accent-gold);
-}
-
-.external-identity-button {
-    display: inline-block;
-    padding: var(--space-md) var(--space-xl);
-    background: linear-gradient(135deg, var(--accent-gold), var(--accent-gold-dim));
-    border: none;
-    border-radius: 6px;
-    color: var(--accent-contrast);
-    font-family: var(--font-sans);
-    font-size: var(--font-md);
-    font-weight: 500;
-    text-decoration: none;
-    cursor: pointer;
-    transition: all 0.2s ease;
-}
-
-.external-identity-button:hover {
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px var(--accent-gold-glow);
 }
 
 /* Dev Login Link */

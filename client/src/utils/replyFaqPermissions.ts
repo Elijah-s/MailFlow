@@ -1,26 +1,21 @@
+import type { PermissionKey } from '../auth/authorization';
+
 interface ReplyFaqUserLike {
-    role?: 'superadmin' | 'admin' | 'agent' | string;
+    role?: 'superadmin' | 'agent' | string;
     department?: 'operations' | 'support' | 'agent' | string;
+    authorization?: {
+        effectivePermissionKeys?: PermissionKey[] | string[];
+    };
+}
+
+function hasPermission(user: ReplyFaqUserLike | null | undefined, key: PermissionKey) {
+    return Boolean(user?.authorization?.effectivePermissionKeys?.includes(key));
 }
 
 export function canUseReplyFaq(user: ReplyFaqUserLike | null | undefined) {
-    if (!user) return false;
-    if (user.role === 'superadmin' || user.role === 'admin') return true;
-    return ['support', 'operations', 'agent'].includes(String(user.department || ''));
+    return hasPermission(user, 'reply-faq:use');
 }
 
 export function canManageReplyFaq(user: ReplyFaqUserLike | null | undefined) {
-    if (!user) return false;
-    if (user.role === 'superadmin' || user.role === 'admin') return true;
-    return user.department === 'support';
-}
-
-export function canAccessAutoReply(user: ReplyFaqUserLike | null | undefined) {
-    if (!user) return false;
-    if (user.role === 'superadmin' || user.role === 'admin') return true;
-    return user.department === 'support';
-}
-
-export function canTriggerAutoReply(user: ReplyFaqUserLike | null | undefined) {
-    return canAccessAutoReply(user);
+    return hasPermission(user, 'reply-faq:manage');
 }

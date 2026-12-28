@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Calendar, ChevronLeft, ChevronRight, X } from 'lucide-react';
+import { calendarParts, todayBeijing } from '../utils/beijingCalendar';
 import './DateRangePicker.css';
 
 interface DateRangePickerProps {
@@ -12,8 +13,6 @@ interface DateRangePickerProps {
 }
 
 export default function DateRangePicker({ startDate, endDate, onChange, maxDate, align = 'center', variant = 'default' }: DateRangePickerProps) {
-    const isValidDate = (d: unknown) => d instanceof Date && !isNaN(d.getTime());
-
     const [isOpen, setIsOpen] = useState(false);
     const [selecting, setSelecting] = useState<'start' | 'end' | null>(null);
     const [tempStart, setTempStart] = useState(startDate);
@@ -26,9 +25,8 @@ export default function DateRangePicker({ startDate, endDate, onChange, maxDate,
     }, [startDate, endDate]);
 
     const [leftMonth, setLeftMonth] = useState(() => {
-        const d = startDate ? new Date(startDate) : new Date();
-        const valid = isValidDate(d) ? d : new Date();
-        return { year: valid.getFullYear(), month: valid.getMonth() };
+        const { year, month } = calendarParts(startDate) ?? calendarParts(todayBeijing())!;
+        return { year: Number(year), month: Number(month) - 1 };
     });
     const containerRef = useRef<HTMLDivElement>(null);
 
@@ -53,13 +51,10 @@ export default function DateRangePicker({ startDate, endDate, onChange, maxDate,
 
     // Format date for display
     const formatDisplayDate = (dateStr: string) => {
-        if (!dateStr) return '选择日期';
-        const d = new Date(dateStr);
-        if (!isValidDate(d)) return '选择日期';
-        if (variant === 'compact') {
-            return `${String(d.getFullYear()).slice(2)}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
-        }
-        return `${d.getFullYear()}年${String(d.getMonth() + 1).padStart(2, '0')}月${String(d.getDate()).padStart(2, '0')}日`;
+        const parts = calendarParts(dateStr);
+        if (!parts) return '选择日期';
+        const { year, month, day } = parts;
+        return variant === 'compact' ? year.slice(2) + '.' + month + '.' + day : year + '年' + month + '月' + day + '日';
     };
 
     // Navigate months

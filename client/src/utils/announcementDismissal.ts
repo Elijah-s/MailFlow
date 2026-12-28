@@ -1,6 +1,6 @@
 export type AnnouncementPopupRule = 'daily' | 'session' | 'always' | 'once';
 
-export const ANNOUNCEMENT_STORAGE_KEYS = {
+const ANNOUNCEMENT_STORAGE_KEYS = {
   dailyDate: 'announcement_dismissed_date',
   once: 'announcement_dismissed_once',
   session: 'announcement_dismissed_session',
@@ -13,10 +13,6 @@ function getTodayISODate() {
 export function normalizePopupRule(value: unknown): AnnouncementPopupRule {
   if (value === 'daily' || value === 'session' || value === 'always' || value === 'once') return value;
   return 'daily';
-}
-
-export function resetAnnouncementSessionDismissal() {
-  sessionStorage.removeItem(ANNOUNCEMENT_STORAGE_KEYS.session);
 }
 
 export function dismissAnnouncement(rule: AnnouncementPopupRule) {

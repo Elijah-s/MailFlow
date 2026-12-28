@@ -4,7 +4,7 @@ import { buildApiInfoContext, suggestExternalCodeFromEmail } from './apiInfoCont
 
 describe('suggestExternalCodeFromEmail', () => {
     it('builds a stable external code from email domain', () => {
-        expect(suggestExternalCodeFromEmail('support@example-product.test')).toBe('EXAMPLE_PRODUCT');
+        expect(suggestExternalCodeFromEmail('support@beta.example.com')).toBe('BETA');
     });
 
     it('falls back to ACCOUNT when email is invalid', () => {
@@ -20,24 +20,24 @@ describe('buildApiInfoContext', () => {
     it('builds legacy account context', () => {
         expect(buildApiInfoContext({
             id: 1,
-            email: 'contact@example.com',
-            externalCode: 'ACCOUNT_A',
+            email: 'contact@alpha.example.com',
+            externalCode: 'ALPHA',
         })).toEqual({
-            businessCode: 'ACCOUNT_A',
-            businessName: 'ACCOUNT_A',
-            description: '查询指定邮箱是否向 contact@example.com 对应账户发送过邮件。',
+            businessCode: 'ALPHA',
+            businessName: 'ALPHA',
+            description: '查询指定邮箱是否向 contact@alpha.example.com 对应账户发送过邮件。',
         });
     });
 
     it('builds dynamic account context', () => {
         expect(buildApiInfoContext({
             id: 7,
-            email: 'ops@example-line.test',
+            email: 'ops@newline.com',
             externalCode: 'NEW_LINE',
         })).toEqual({
             businessCode: 'NEW_LINE',
             businessName: 'NEW_LINE',
-            description: '查询指定邮箱是否向 ops@example-line.test 对应账户发送过邮件。',
+            description: '查询指定邮箱是否向 ops@newline.com 对应账户发送过邮件。',
         });
     });
 });

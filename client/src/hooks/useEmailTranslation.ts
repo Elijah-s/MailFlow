@@ -1,4 +1,14 @@
-import { useState, useCallback, useRef } from 'react';
+import { pollBodyTranslation } from '../utils/translationJobPolling';
+import { useState, useCallback, useEffect, useRef } from 'react';
+import {
+    clearLocalTranslationCache,
+    computeSourceIdentity,
+    fetchTranslationCacheResult,
+    getLastKnownTargetLanguage,
+    readVerifiedLocalTranslationCache,
+    setLastKnownTargetLanguage,
+    writeLocalTranslationCache,
+} from '../utils/translationLocalCache';
 
 export interface TranslationSegment {
     original: string;
@@ -7,7 +17,7 @@ export interface TranslationSegment {
 
 interface UseEmailTranslationOptions {
     emailId: number;
-    /** Current plain-text body used for cache validation */
+    /** Authoritative plain-text body used for cache identity (must NOT be re-parsed as HTML) */
     sourceText?: string;
 }
 
@@ -18,23 +28,11 @@ interface UseEmailTranslationResult {
     statusMessage: string | null;
     showTranslation: boolean;
     translate: (force?: boolean) => Promise<void>;
+    loadCacheOnly: () => Promise<boolean>;
     setShowTranslation: (v: boolean) => void;
 }
 
-function stripHtml(value: string): string {
-    return value
-        .replace(/<\s*br\s*\/?\s*>/gi, '\n')
-        .replace(/<\/p>/gi, '\n')
-        .replace(/<[^>]*>/g, '')
-        .replace(/&nbsp;/gi, ' ')
-        .replace(/&amp;/gi, '&')
-        .replace(/&lt;/gi, '<')
-        .replace(/&gt;/gi, '>')
-        .replace(/&quot;/gi, '"')
-        .replace(/&#39;/gi, "'")
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
-}
+const LOCAL_TRANSLATION_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 
 function buildTranslationSegments(payload: unknown, originalText: string): TranslationSegment[] {
     if (Array.isArray(payload)) {
@@ -60,168 +58,205 @@ export function useEmailTranslation({ emailId, sourceText }: UseEmailTranslation
     const [statusMessage, setStatusMessage] = useState<string | null>(null);
     const [showTranslation, setShowTranslation] = useState(false);
     const abortRef = useRef<AbortController | null>(null);
+    const activeEmailIdRef = useRef<number>(emailId);
+
+    // Reset state & abort in-flight work immediately whenever emailId changes
+    // so late-resolving requests from email A can never overwrite email B or its loading state.
+    useEffect(() => {
+        activeEmailIdRef.current = emailId;
+        abortRef.current?.abort();
+        abortRef.current = null;
+        setSegments(null);
+        setLoading(false);
+        setError(null);
+        setStatusMessage(null);
+        setShowTranslation(false);
+    }, [emailId]);
+
+    useEffect(() => {
+        return () => {
+            abortRef.current?.abort();
+            abortRef.current = null;
+        };
+    }, []);
+
+    const loadCacheOnly = useCallback(async () => {
+        if (!emailId) return false;
+        const targetEmailId = emailId;
+        const bodyText = String(sourceText || '').trim();
+        const sourceIdentity = computeSourceIdentity(bodyText);
+
+        if (segments) {
+            setShowTranslation(true);
+            return true;
+        }
+
+        abortRef.current?.abort();
+        const controller = new AbortController();
+        abortRef.current = controller;
+        const isStale = () => controller.signal.aborted || activeEmailIdRef.current !== targetEmailId;
+
+        try {
+            setLoading(true);
+            setError(null);
+            setStatusMessage('读取翻译缓存...');
+
+            const token = localStorage.getItem('token');
+            if (!token) throw new Error('未登录');
+
+            const cacheResult = await fetchTranslationCacheResult(targetEmailId, token, controller.signal);
+            if (isStale() || cacheResult.kind === 'aborted') return false;
+
+            if (cacheResult.kind === 'ok') {
+                const cacheData = cacheResult.payload;
+                if (cacheData?.targetLanguage) {
+                    setLastKnownTargetLanguage(cacheData.targetLanguage);
+                }
+                if (cacheData.cached && cacheData.translation) {
+                    const src = typeof cacheData.sourceText === 'string' && cacheData.sourceText.trim()
+                        ? cacheData.sourceText
+                        : bodyText;
+                    const segs = buildTranslationSegments(cacheData.translation, src);
+                    setSegments(segs);
+                    setShowTranslation(true);
+                    writeLocalTranslationCache({
+                        emailId: targetEmailId,
+                        sourceIdentity,
+                        targetLanguage: cacheData.targetLanguage || null,
+                        sourceHash: cacheData.sourceHash || null,
+                        segments: segs,
+                    });
+                    return true;
+                }
+                // Explicit server miss -> clear stale localStorage entry and do NOT fall back.
+                clearLocalTranslationCache(targetEmailId);
+                return false;
+            }
+
+            if (cacheResult.kind === 'http_error' && cacheResult.status >= 400 && cacheResult.status < 500) {
+                clearLocalTranslationCache(targetEmailId);
+                return false;
+            }
+
+            // Transient network error or 5xx only -> verified v2 localStorage fallback
+            // strictly matching the last known active targetLanguage.
+            const localHit = readVerifiedLocalTranslationCache({
+                emailId: targetEmailId,
+                sourceIdentity,
+                targetLanguage: getLastKnownTargetLanguage(),
+                maxAgeMs: LOCAL_TRANSLATION_CACHE_TTL_MS,
+            });
+            if (localHit && !isStale()) {
+                setSegments(localHit.segments);
+                setShowTranslation(true);
+                return true;
+            }
+            return false;
+        } catch (err) {
+            if (isStale() || (err as Error).name === 'AbortError') return false;
+            const msg = err instanceof Error ? err.message : '翻译缓存读取失败';
+            setError(msg);
+            return false;
+        } finally {
+            if (abortRef.current === controller) {
+                abortRef.current = null;
+            }
+            if (!isStale()) {
+                setLoading(false);
+                setStatusMessage(null);
+            }
+        }
+    }, [emailId, segments, sourceText]);
 
     const translate = useCallback(async (force = false) => {
         if (!emailId) return;
-        const bodyText = sourceText || '';
+        const targetEmailId = emailId;
+        const bodyText = String(sourceText || '').trim();
+        const sourceIdentity = computeSourceIdentity(bodyText);
 
         if (segments && !force) {
             setShowTranslation(true);
             return;
         }
 
-        // Cancel any in-flight translation
         abortRef.current?.abort();
         const controller = new AbortController();
         abortRef.current = controller;
+        const isStale = () => controller.signal.aborted || activeEmailIdRef.current !== targetEmailId;
 
         try {
             setLoading(true);
             setError(null);
-            setStatusMessage('创建翻译任务...');
+            setStatusMessage(force ? '创建翻译任务...' : '读取翻译缓存...');
 
             const token = localStorage.getItem('token');
             if (!token) throw new Error('未登录');
 
-            // Try server cache first
             if (!force) {
-                try {
-                    const cacheResp = await fetch(`/api/translate/cache/${emailId}?t=${Date.now()}`, {
-                        headers: { Authorization: `Bearer ${token}` },
-                        signal: controller.signal,
-                    });
-                    if (cacheResp.ok) {
-                        const cacheData = await cacheResp.json();
-                        if (cacheData.cached && cacheData.translation) {
-                            const currentBody = stripHtml(bodyText).trim();
-                            const src = typeof cacheData.sourceText === 'string' && cacheData.sourceText.trim()
-                                ? cacheData.sourceText
-                                : currentBody;
-                            const segs = buildTranslationSegments(cacheData.translation, src);
-                            setSegments(segs);
-                            setShowTranslation(true);
-                            setLoading(false);
-                            setStatusMessage(null);
-                            return;
-                        }
+                const cacheResult = await fetchTranslationCacheResult(targetEmailId, token, controller.signal);
+                if (isStale() || cacheResult.kind === 'aborted') return;
+
+                if (cacheResult.kind === 'ok') {
+                    const cacheData = cacheResult.payload;
+                    if (cacheData?.targetLanguage) {
+                        setLastKnownTargetLanguage(cacheData.targetLanguage);
                     }
-                } catch (e) {
-                    if ((e as Error).name === 'AbortError') return;
-                }
-            }
-
-            // Try localStorage cache
-            if (!force) {
-                try {
-                    const cacheKey = `translation_${emailId}`;
-                    const cached = localStorage.getItem(cacheKey);
-                    if (cached) {
-                        const { segments: cachedSegs, plainBody: cachedBody, timestamp } = JSON.parse(cached);
-                        const currentBody = stripHtml(bodyText).trim();
-                        const maxAge = 7 * 24 * 60 * 60 * 1000;
-                        if ((cachedBody || '').trim() === currentBody && (Date.now() - timestamp < maxAge)) {
-                            setSegments(cachedSegs);
-                            setShowTranslation(true);
-                            setLoading(false);
-                            setStatusMessage(null);
-                            return;
-                        }
-                    }
-                } catch { /* ignore */ }
-            }
-
-            // Find existing job
-            let jobId: number | null = null;
-            if (!force) {
-                try {
-                    const byEmailResp = await fetch(`/api/translate/jobs/by-email/${emailId}?type=body&t=${Date.now()}`, {
-                        headers: { Authorization: `Bearer ${token}` },
-                        signal: controller.signal,
-                    });
-                    if (byEmailResp.ok) {
-                        const data = await byEmailResp.json().catch(() => ({}));
-                        const parsed = Number.parseInt(String(data.jobId || ''), 10);
-                        if (Number.isFinite(parsed) && parsed > 0) jobId = parsed;
-                    }
-                } catch { /* ignore */ }
-            }
-
-            // Create new job if needed
-            if (!jobId) {
-                const createResp = await fetch('/api/translate/jobs', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        Authorization: `Bearer ${token}`,
-                    },
-                    body: JSON.stringify({ emailId, force, type: 'body' }),
-                    signal: controller.signal,
-                });
-
-                if (!createResp.ok) {
-                    const errBody = await createResp.json().catch(() => ({}));
-                    throw new Error(errBody.error || '翻译任务创建失败');
-                }
-
-                const createData = await createResp.json();
-                jobId = createData.jobId;
-            }
-
-            // Poll job
-            if (jobId) {
-                setStatusMessage('翻译中...');
-                const maxPolls = 120;
-                for (let i = 0; i < maxPolls; i++) {
-                    if (controller.signal.aborted) return;
-
-                    const jobResp = await fetch(`/api/translate/jobs/${jobId}?t=${Date.now()}`, {
-                        headers: { Authorization: `Bearer ${token}` },
-                        signal: controller.signal,
-                    });
-
-                    if (!jobResp.ok) {
-                        const errText = await jobResp.text().catch(() => '');
-                        if (controller.signal.aborted) return;
-                        throw new Error(errText || '翻译任务查询失败');
-                    }
-
-                    const jobData = await jobResp.json();
-                    const jobStatus = String(jobData.status || '');
-
-                    if (jobStatus === 'completed') {
-                        const sourceTextForSegments = stripHtml(bodyText).trim();
-                        const segs = buildTranslationSegments(jobData.translation, sourceTextForSegments);
+                    if (cacheData.cached && cacheData.translation) {
+                        const src = typeof cacheData.sourceText === 'string' && cacheData.sourceText.trim()
+                            ? cacheData.sourceText
+                            : bodyText;
+                        const segs = buildTranslationSegments(cacheData.translation, src);
                         setSegments(segs);
                         setShowTranslation(true);
-
-                        try {
-                            localStorage.setItem(`translation_${emailId}`, JSON.stringify({
-                                segments: segs,
-                                plainBody: sourceTextForSegments,
-                                timestamp: Date.now(),
-                            }));
-                        } catch { /* ignore */ }
-
-                        setLoading(false);
-                        setStatusMessage(null);
+                        writeLocalTranslationCache({
+                            emailId: targetEmailId,
+                            sourceIdentity,
+                            targetLanguage: cacheData.targetLanguage || null,
+                            sourceHash: cacheData.sourceHash || null,
+                            segments: segs,
+                        });
                         return;
                     }
-
-                    if (jobStatus === 'failed' || jobStatus === 'error') {
-                        throw new Error(jobData.error || '翻译任务失败');
+                    clearLocalTranslationCache(targetEmailId);
+                } else if (cacheResult.kind === 'http_error' && cacheResult.status >= 400 && cacheResult.status < 500) {
+                    clearLocalTranslationCache(targetEmailId);
+                    throw new Error('无权读取该邮件的翻译');
+                } else {
+                    const localHit = readVerifiedLocalTranslationCache({
+                        emailId: targetEmailId,
+                        sourceIdentity,
+                        targetLanguage: getLastKnownTargetLanguage(),
+                        maxAgeMs: LOCAL_TRANSLATION_CACHE_TTL_MS,
+                    });
+                    if (localHit && !isStale()) {
+                        setSegments(localHit.segments);
+                        setShowTranslation(true);
+                        return;
                     }
-
-                    await new Promise(r => setTimeout(r, 1000));
                 }
-                throw new Error('翻译任务超时');
             }
+
+            setStatusMessage('翻译中...');
+            const job = await pollBodyTranslation({ emailId: targetEmailId, sourceIdentity, token, force,
+                signal: controller.signal, isStale, timeoutMs: 120000 });
+            if (isStale() || !job) return;
+            const segs = buildTranslationSegments(job.translation, job.sourceText?.trim() ? job.sourceText : bodyText);
+            setSegments(segs);
+            setShowTranslation(true);
+            writeLocalTranslationCache({ emailId: targetEmailId, sourceIdentity, targetLanguage: job.targetLanguage || null,
+                sourceHash: job.sourceHash || null, segments: segs });
         } catch (err) {
-            if ((err as Error).name === 'AbortError') return;
+            if (isStale() || (err as Error).name === 'AbortError') return;
             const msg = err instanceof Error ? err.message : '翻译失败';
             setError(msg);
         } finally {
-            setLoading(false);
-            setStatusMessage(null);
+            if (abortRef.current === controller) {
+                abortRef.current = null;
+            }
+            if (!isStale()) {
+                setLoading(false);
+                setStatusMessage(null);
+            }
         }
     }, [emailId, sourceText, segments]);
 
@@ -232,6 +267,7 @@ export function useEmailTranslation({ emailId, sourceText }: UseEmailTranslation
         statusMessage,
         showTranslation,
         translate,
+        loadCacheOnly,
         setShowTranslation,
     };
 }

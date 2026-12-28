@@ -1,31 +1,31 @@
-import type { Email } from '../api/client';
+import type { EmailListItem } from '../api/client';
 import { getExternalCodeDisplayLabel } from './accountDisplay';
 
 const TERMINAL_REPLY_PROCESS_STATUSES = ['replied_closed', 'replied_followup', 'on_hold'];
 
-export interface MailRowTag {
+interface MailRowTag {
     key: string;
     label: string;
     className: string;
 }
 
-export interface MailRowTagOptions {
+interface MailRowTagOptions {
     isMyTasks?: boolean;
     isMyProcessed?: boolean;
     isSearchMode?: boolean;
 }
 
-function isHandledByReplyProcess(email: Email) {
+function isHandledByReplyProcess(email: EmailListItem) {
     return Boolean(email.isReplied) || TERMINAL_REPLY_PROCESS_STATUSES.includes(email.handlingStatus || '');
 }
 
-export function shouldShowBusinessLineTag(options: MailRowTagOptions) {
+function shouldShowBusinessLineTag(options: MailRowTagOptions) {
     return !options.isSearchMode && (Boolean(options.isMyTasks) || Boolean(options.isMyProcessed));
 }
 
-export function getMailRowTags(email: Email, options: MailRowTagOptions = {}) {
+export function getMailRowTags(email: EmailListItem, options: MailRowTagOptions = {}) {
     const tags: MailRowTag[] = [];
-    if (email.disputeInfo?.hasDispute) {
+    if (email.hasDispute || email.disputeInfo?.hasDispute) {
         tags.push({ key: 'dispute', label: '争议', className: 'tag-dispute' });
     }
     if (shouldShowBusinessLineTag(options)) {
@@ -53,7 +53,7 @@ export function getMailRowTags(email: Email, options: MailRowTagOptions = {}) {
     if (email.hasAttachment) {
         tags.push({ key: 'attachment', label: '附件', className: 'tag-attachment' });
     }
-    if (email.notes) {
+    if (email.hasNotes || email.notes?.trim()) {
         tags.push({ key: 'notes', label: '备注', className: 'tag-notes' });
     }
     if (options.isSearchMode && email.folder) {

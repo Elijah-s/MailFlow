@@ -1,16 +1,9 @@
 import { useState } from 'react';
-import { Loader } from 'lucide-react';
 import { api } from '../api/client';
 import './Login.css';
 
 interface LoginProps {
-  onLoginSuccess: (user: {
-    id: number;
-    username: string;
-    displayName: string;
-    role: 'superadmin' | 'admin' | 'agent';
-    department?: 'operations' | 'support' | 'agent';
-  }) => void;
+  onLoginSuccess: () => void | Promise<void>;
 }
 
 export default function Login({ onLoginSuccess }: LoginProps) {
@@ -19,13 +12,13 @@ export default function Login({ onLoginSuccess }: LoginProps) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const handleLocalLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setLoading(true);
     try {
-      const result = await api.login(username, password);
-      onLoginSuccess(result.user);
+      await api.login(username, password);
+      await onLoginSuccess();
     } catch (err) {
       setError(err instanceof Error ? err.message : '登录失败');
     } finally {
@@ -37,11 +30,11 @@ export default function Login({ onLoginSuccess }: LoginProps) {
     <div className="login-container">
       <div className="login-box">
         <h1>MailFlow</h1>
-        <form onSubmit={handleLogin} className="login-form">
+        <form onSubmit={handleLocalLogin} className="login-form">
           <div className="form-group">
-            <label htmlFor="username">用户名</label>
+            <label htmlFor="login-username">用户名</label>
             <input
-              id="username"
+              id="login-username"
               type="text"
               value={username}
               onChange={e => setUsername(e.target.value)}
@@ -50,11 +43,10 @@ export default function Login({ onLoginSuccess }: LoginProps) {
               required
             />
           </div>
-
           <div className="form-group">
-            <label htmlFor="password">密码</label>
+            <label htmlFor="login-password">密码</label>
             <input
-              id="password"
+              id="login-password"
               type="password"
               value={password}
               onChange={e => setPassword(e.target.value)}
@@ -63,18 +55,9 @@ export default function Login({ onLoginSuccess }: LoginProps) {
               required
             />
           </div>
-
-          {error && <div className="error-message">{error}</div>}
-
+          {error && <div className="error-message" role="alert">{error}</div>}
           <button type="submit" className="login-button" disabled={loading}>
-            {loading ? (
-              <>
-                <Loader size={16} className="spinning" />
-                登录中...
-              </>
-            ) : (
-              '登录'
-            )}
+            {loading ? '登录中...' : '登录'}
           </button>
         </form>
       </div>

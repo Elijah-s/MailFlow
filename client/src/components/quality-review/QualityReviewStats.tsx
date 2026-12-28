@@ -71,11 +71,14 @@ export default function QualityReviewStats({
                 to: to || undefined,
             });
             const url = URL.createObjectURL(blob);
-            const link = document.createElement('a');
-            link.href = url;
-            link.download = 'quality-review-stats.csv';
-            link.click();
-            URL.revokeObjectURL(url);
+            try {
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = 'quality-review-stats.csv';
+                link.click();
+            } finally {
+                URL.revokeObjectURL(url);
+            }
         } catch (err) {
             onError(err instanceof Error ? err.message : '导出质检统计失败');
         }
@@ -85,30 +88,6 @@ export default function QualityReviewStats({
     const totalPassed = stats?.handlerQuality?.reduce((sum, row) => sum + row.passedCount, 0) ?? 0;
     const totalFailed = stats?.handlerQuality?.reduce((sum, row) => sum + row.failedCount, 0) ?? 0;
     const passRate = totalReviewed > 0 ? totalPassed / totalReviewed : null;
-    const handlerVolumeBars = (stats?.handlerQuality || [])
-        .map(row => ({
-            handlerId: row.handlerId,
-            handlerName: row.handlerName,
-            reviewedCount: row.reviewedCount,
-            failedRate: row.failedRate,
-        }))
-        .sort((a, b) => b.reviewedCount - a.reviewedCount)
-        .slice(0, 6);
-    const maxHandlerVolume = Math.max(1, ...handlerVolumeBars.map(row => row.reviewedCount));
-    const categoryBars = (stats?.handlerQuality || [])
-        .flatMap(row => row.topCategories.map(item => ({
-            category: reference.getCategoryLabel(item.category),
-            count: item.count,
-        })))
-        .reduce<Array<{ category: string; count: number }>>((acc, item) => {
-            const existing = acc.find(row => row.category === item.category);
-            if (existing) existing.count += item.count;
-            else acc.push({ ...item });
-            return acc;
-        }, [])
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 5);
-    const maxCategoryCount = Math.max(1, ...categoryBars.map(item => item.count));
 
     return (
         <section className="qr-section-page">
@@ -116,16 +95,19 @@ export default function QualityReviewStats({
                 <QualityReviewDropdown value={businessScope} options={businessScopeOptions} placeholder="当前业务线" header="业务线范围" onChange={value => setBusinessScope(value as 'single' | 'all')} />
                 <QualityReviewDropdown value={handlerGroup} options={handlerGroupOptions} placeholder="客服组" header="被质检客服范围" onChange={value => setHandlerGroup(value as QualityReviewHandlerGroup)} />
                 <QualityReviewDropdown value={reviewerId} options={reviewerOptions} placeholder="质检员筛选" header="质检员工作量筛选" onChange={value => setReviewerId(value as ReviewerFilter)} onClear={() => setReviewerId('')} clearLabel="清空质检员筛选" />
-                <DateRangePicker
-                    startDate={from}
-                    endDate={to}
-                    onChange={(start, end) => {
-                        setFrom(start);
-                        setTo(end);
-                    }}
-                    align="left"
-                    variant="compact"
-                />
+                <div className="qr-stats-period-filter">
+                    <span>邮件周期</span>
+                    <DateRangePicker
+                        startDate={from}
+                        endDate={to}
+                        onChange={(start, end) => {
+                            setFrom(start);
+                            setTo(end);
+                        }}
+                        align="left"
+                        variant="compact"
+                    />
+                </div>
                 <button type="button" className="qr-button ghost" onClick={loadStats} disabled={loading}><RefreshCw size={15} />刷新</button>
                 <button type="button" className="qr-button" onClick={exportCsv}><Download size={15} />导出 CSV</button>
             </div>
@@ -135,7 +117,7 @@ export default function QualityReviewStats({
                     <span className="qr-kpi-icon"><BarChart3 size={22} /></span>
                     <p>质检量</p>
                     <strong>{totalReviewed || '-'}</strong>
-                    <em>按当前筛选范围</em>
+                    <em>按所选邮件周期</em>
                 </div>
                 <div className="qr-kpi-card">
                     <span className="qr-kpi-icon success"><CheckCircle2 size={22} /></span>
@@ -149,42 +131,6 @@ export default function QualityReviewStats({
                     <strong>{totalFailed || 0}</strong>
                     <em>需关注复盘</em>
                 </div>
-            </div>
-
-            <div className="qr-stats-charts">
-                <section className="qr-chart-card trend">
-                    <div className="qr-chart-head">
-                        <h3>客服质检量排行</h3>
-                        <span>Top {handlerVolumeBars.length || 0}</span>
-                    </div>
-                    <div className="qr-rank-chart">
-                        {handlerVolumeBars.length === 0 && <p className="qr-body-empty">暂无客服质检量数据</p>}
-                        {handlerVolumeBars.map(row => (
-                            <div key={row.handlerId || row.handlerName} className="qr-rank-row">
-                                <span>{row.handlerName}</span>
-                                <div><i style={{ width: `${Math.max(8, (row.reviewedCount / maxHandlerVolume) * 100)}%` }} /></div>
-                                <strong>{row.reviewedCount}</strong>
-                                <em>不通过 {formatPercent(row.failedRate)}</em>
-                            </div>
-                        ))}
-                    </div>
-                </section>
-                <section className="qr-chart-card">
-                    <div className="qr-chart-head">
-                        <h3>问题类型分布</h3>
-                        <span>Top {categoryBars.length || 0}</span>
-                    </div>
-                    <div className="qr-bar-chart">
-                        {categoryBars.length === 0 && <p className="qr-body-empty">暂无问题类型分布数据</p>}
-                        {categoryBars.map(item => (
-                            <div key={item.category} className="qr-bar-row">
-                                <span>{item.category}</span>
-                                <div><i style={{ width: `${Math.max(8, (item.count / maxCategoryCount) * 100)}%` }} /></div>
-                                <strong>{item.count}</strong>
-                            </div>
-                        ))}
-                    </div>
-                </section>
             </div>
 
             <div className="qr-stats-grid">
@@ -236,7 +182,43 @@ export default function QualityReviewStats({
                         <tbody>
                             {(stats?.handlerQuality || []).map(row => (
                                 <tr key={row.handlerId || 'unknown'}>
-                                    <td>{row.handlerName}</td>
+                                    <td className="qr-table-agent-cell">
+                                        {(() => {
+                                            const nameInitial = row.handlerName.slice(0, 1).toUpperCase();
+                                            const ringPercent = Math.min(100, (row.reviewedCount / 3) * 100);
+                                            const ringLength = (ringPercent / 100) * 94.2;
+                                            const ringColor = row.reviewedCount === 0 ? 'var(--status-error)' : row.reviewedCount < 3 ? '#f59e0b' : 'var(--accent)';
+                                            let statusClass = 'status-danger';
+                                            if (row.reviewedCount > 0 && row.reviewedCount < 3) statusClass = 'status-warning';
+                                            else if (row.reviewedCount >= 3) statusClass = 'status-success';
+
+                                            return (
+                                                <div className="qr-agent-table-info">
+                                                    <div className="qr-agent-avatar-ring micro" title={`抽检封数: ${row.reviewedCount}`}>
+                                                        <svg width="26" height="26" viewBox="0 0 36 36" className="qr-ring-svg">
+                                                            <circle cx="18" cy="18" r="15" fill="transparent" stroke="var(--border-subtle)" strokeWidth="2.5" />
+                                                            {row.reviewedCount > 0 && (
+                                                                <circle
+                                                                    cx="18"
+                                                                    cy="18"
+                                                                    r="15"
+                                                                    fill="transparent"
+                                                                    stroke={ringColor}
+                                                                    strokeWidth="2.5"
+                                                                    strokeDasharray={`${ringLength} 94.2`}
+                                                                    transform="rotate(-90 18 18)"
+                                                                    strokeLinecap="round"
+                                                                />
+                                                            )}
+                                                        </svg>
+                                                        <div className="avatar-initial">{nameInitial}</div>
+                                                        <span className={`avatar-dot-status micro ${statusClass}`} />
+                                                    </div>
+                                                    <span className="qr-agent-table-name" title={row.handlerName}>{row.handlerName}</span>
+                                                </div>
+                                            );
+                                        })()}
+                                    </td>
                                     <td>{row.reviewedCount}</td>
                                     <td>{row.passedCount}</td>
                                     <td>{row.failedCount}</td>

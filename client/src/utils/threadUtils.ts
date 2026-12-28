@@ -245,13 +245,18 @@ function stripQuotesFromContainer(container: HTMLElement, fingerprints?: string[
  * IMPORTANT: removes <style>/<script> tags BEFORE extracting textContent,
  * otherwise CSS code (e.g. "P {margin-top:0;}") leaks into the visible text.
  */
+function parseInertHtml(html: string): Document | null {
+    if (typeof DOMParser === 'undefined') return null;
+    return new DOMParser().parseFromString(html, 'text/html');
+}
+
 function stripQuoteFromHtml(html: string, previousTexts?: string[]): string {
     const fingerprints = previousTexts?.length ? buildFingerprints(previousTexts) : undefined;
 
-    if (typeof document !== 'undefined') {
+    const inertDocument = parseInertHtml(html);
+    if (inertDocument) {
         try {
-            const container = document.createElement('div');
-            container.innerHTML = html;
+            const container = inertDocument.body;
             // Style/script content is NOT visible to the user — remove before textContent
             container.querySelectorAll('style, script, noscript').forEach(el => el.remove());
             stripQuotesFromContainer(container, fingerprints);
@@ -285,10 +290,10 @@ function stripQuoteFromHtml(html: string, previousTexts?: string[]): string {
 export function stripQuoteFromHtmlKeepMarkup(html: string, previousTexts?: string[]): string {
     const fingerprints = previousTexts?.length ? buildFingerprints(previousTexts) : undefined;
 
-    if (typeof document !== 'undefined') {
+    const inertDocument = parseInertHtml(html);
+    if (inertDocument) {
         try {
-            const container = document.createElement('div');
-            container.innerHTML = html;
+            const container = inertDocument.body;
             // Drop style/script — they have no visual content but pollute textContent checks
             container.querySelectorAll('style, script, noscript').forEach(el => el.remove());
             stripQuotesFromContainer(container, fingerprints);

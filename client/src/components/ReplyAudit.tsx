@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, ChevronLeft, ChevronRight, ExternalLink, RefreshCw, Search } from 'lucide-react';
+import { AlertCircle, ChevronLeft, ChevronRight, ExternalLink, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import type {
     MailAccount,
@@ -12,6 +12,9 @@ import type {
     UserInfo,
 } from '../api/client';
 import DateRangePicker from './DateRangePicker';
+import { DataPageTop, KpiRow, RankList, SectionLabel } from './dataPage/DataPage';
+import { StatusDot } from './settingsPage/SettingsPage';
+import type { StatusTone } from './settingsPage/SettingsPage';
 import './ReplyAudit.css';
 
 interface ReplyAuditProps {
@@ -29,7 +32,6 @@ const SOURCE_LABELS: Record<ReplyAuditSource, string> = {
 const MESSAGE_TYPE_LABELS: Record<ReplyAuditMessageType, string> = {
     reply: '回复',
     forward: '转发',
-    auto_reply_v3: 'AutoReply v3',
     direct_send: '主动发送',
     unknown: '待核对记录',
 };
@@ -57,6 +59,12 @@ function formatDateTime(value: string | null) {
         minute: '2-digit',
     }).format(new Date(value));
 }
+
+const SOURCE_TONES: Record<ReplyAuditSource, StatusTone> = {
+    system: 'ok',
+    external_client: 'info',
+    unknown: 'warn',
+};
 
 function formatCount(value: number) {
     return new Intl.NumberFormat('zh-CN').format(value);
@@ -170,27 +178,28 @@ export default function ReplyAudit({ onNavigateEmail }: ReplyAuditProps) {
     const currentPage = messages?.page || filters.page || 1;
 
     return (
-        <div className="reply-audit-page">
-            <header className="reply-audit-header">
-                <div>
-                    <p className="reply-audit-kicker">Reply Audit</p>
-                    <h1>回复审计</h1>
-                    <p>统一查看系统发送、外部客户端发送和未知来源的发送明细。</p>
-                </div>
-                <button
-                    type="button"
-                    className="reply-audit-refresh"
-                    onClick={() => setFilters(previous => ({ ...previous }))}
-                    disabled={loading}
-                >
-                    <RefreshCw size={16} />
-                    刷新
-                </button>
-            </header>
+        <div className="dp settings-audit">
+            <DataPageTop
+                title="回复审计"
+                meta={`${filters.dateFrom || '-'} 至 ${filters.dateTo || '-'}`}
+                tools={(
+                    <button
+                        type="button"
+                        className="dp-tool"
+                        onClick={() => setFilters(previous => ({ ...previous }))}
+                        disabled={loading}
+                    >
+                        <RefreshCw size={14} />
+                        刷新
+                    </button>
+                )}
+            />
 
-            <section className="reply-audit-filters" aria-label="回复审计筛选">
-                <div className="reply-audit-filter-row date-row">
-                    <span className="reply-audit-filter-label">发送时间</span>
+            <p className="audit-lede">统一查看系统发送、外部客户端发送和未知来源的发送明细。</p>
+
+            <section className="audit-filters" aria-label="回复审计筛选">
+                <div className="audit-filter">
+                    <span className="audit-filter-label">发送时间</span>
                     <DateRangePicker
                         startDate={filters.dateFrom || ''}
                         endDate={filters.dateTo || ''}
@@ -199,9 +208,10 @@ export default function ReplyAudit({ onNavigateEmail }: ReplyAuditProps) {
                         }}
                     />
                 </div>
-                <label className="reply-audit-filter-row">
-                    <span className="reply-audit-filter-label">业务线</span>
+                <label className="audit-filter">
+                    <span className="audit-filter-label">业务线</span>
                     <select
+                        className="sp-select"
                         value={filters.accountCode || ''}
                         onChange={event => updateFilter('accountCode', event.target.value)}
                     >
@@ -213,9 +223,10 @@ export default function ReplyAudit({ onNavigateEmail }: ReplyAuditProps) {
                         ))}
                     </select>
                 </label>
-                <label className="reply-audit-filter-row">
-                    <span className="reply-audit-filter-label">发送人</span>
+                <label className="audit-filter">
+                    <span className="audit-filter-label">发送人</span>
                     <select
+                        className="sp-select"
                         value={filters.senderUserId || ''}
                         onChange={event => updateFilter('senderUserId', event.target.value)}
                     >
@@ -227,9 +238,10 @@ export default function ReplyAudit({ onNavigateEmail }: ReplyAuditProps) {
                         ))}
                     </select>
                 </label>
-                <label className="reply-audit-filter-row">
-                    <span className="reply-audit-filter-label">来源</span>
+                <label className="audit-filter">
+                    <span className="audit-filter-label">来源</span>
                     <select
+                        className="sp-select"
                         value={filters.source || ''}
                         onChange={event => updateFilter('source', event.target.value as ReplyAuditSource | '')}
                     >
@@ -239,137 +251,122 @@ export default function ReplyAudit({ onNavigateEmail }: ReplyAuditProps) {
                         <option value="unknown">未知来源</option>
                     </select>
                 </label>
-                <label className="reply-audit-filter-row">
-                    <span className="reply-audit-filter-label">动作</span>
+                <label className="audit-filter">
+                    <span className="audit-filter-label">动作</span>
                     <select
+                        className="sp-select"
                         value={filters.messageType || ''}
                         onChange={event => updateFilter('messageType', event.target.value as ReplyAuditMessageType | '')}
                     >
                         <option value="">全部动作</option>
                         <option value="reply">回复</option>
                         <option value="forward">转发</option>
-                        <option value="auto_reply_v3">AutoReply v3</option>
                         <option value="direct_send">主动发送</option>
                         <option value="unknown">待核对记录</option>
                     </select>
                 </label>
-                <label className="reply-audit-filter-row search-row">
-                    <span className="reply-audit-filter-label">主题</span>
-                    <div className="reply-audit-search-input">
-                        <Search size={14} />
-                        <input
-                            type="text"
-                            placeholder="主题关键词"
-                            value={subjectKeywordDraft}
-                            onChange={event => setSubjectKeywordDraft(event.target.value)}
-                        />
-                    </div>
+                <label className="audit-filter is-search">
+                    <span className="audit-filter-label">主题</span>
+                    <input
+                        type="text"
+                        className="sp-input"
+                        placeholder="主题关键词"
+                        value={subjectKeywordDraft}
+                        onChange={event => setSubjectKeywordDraft(event.target.value)}
+                    />
                 </label>
-                <label className="reply-audit-filter-row search-row">
-                    <span className="reply-audit-filter-label">收件人</span>
-                    <div className="reply-audit-search-input">
-                        <Search size={14} />
-                        <input
-                            type="text"
-                            placeholder="收件人关键词"
-                            value={recipientKeywordDraft}
-                            onChange={event => setRecipientKeywordDraft(event.target.value)}
-                        />
-                    </div>
+                <label className="audit-filter is-search">
+                    <span className="audit-filter-label">收件人</span>
+                    <input
+                        type="text"
+                        className="sp-input"
+                        placeholder="收件人关键词"
+                        value={recipientKeywordDraft}
+                        onChange={event => setRecipientKeywordDraft(event.target.value)}
+                    />
                 </label>
-                <button type="button" className="reply-audit-reset" onClick={resetFilters}>
+                <button type="button" className="sp-btn is-ghost" onClick={resetFilters}>
                     重置
                 </button>
             </section>
 
             {error && (
-                <div className="reply-audit-error" role="alert">
+                <div className="sp-notice is-error" role="alert">
                     <AlertCircle size={16} />
                     {error}
                 </div>
             )}
 
-            <section className="reply-audit-cards" aria-label="回复审计总览">
-                <div className="reply-audit-card">
-                    <span>总发送量</span>
-                    <strong>{formatCount(summary?.total || 0)}</strong>
-                </div>
-                <div className="reply-audit-card">
-                    <span>系统发送</span>
-                    <strong>{formatCount(summary?.systemCount || 0)}</strong>
-                </div>
-                <div className="reply-audit-card">
-                    <span>外部客户端</span>
-                    <strong>{formatCount(summary?.externalClientCount || 0)}</strong>
-                </div>
-                <div className="reply-audit-card warning">
-                    <span>未知来源</span>
-                    <strong>{formatCount(summary?.unknownCount || 0)}</strong>
-                </div>
-            </section>
+            <div aria-label="回复审计总览" role="region">
+                <KpiRow
+                    items={[
+                        { key: 'total', label: '总发送量', value: formatCount(summary?.total || 0) },
+                        { key: 'system', label: '系统发送', value: formatCount(summary?.systemCount || 0) },
+                        { key: 'external', label: '外部客户端', value: formatCount(summary?.externalClientCount || 0) },
+                        {
+                            key: 'unknown',
+                            label: '未知来源',
+                            value: <span className={(summary?.unknownCount || 0) > 0 ? 'audit-warn' : undefined}>{formatCount(summary?.unknownCount || 0)}</span>,
+                        },
+                    ]}
+                />
+            </div>
 
-            <section className="reply-audit-insights">
-                <div className="reply-audit-panel">
-                    <h2>按用户</h2>
-                    {(summary?.userRanking || []).map(item => (
-                        <div className="reply-audit-bar-row" key={item.senderUserId}>
-                            <span>{item.senderName}</span>
-                            <strong>{formatCount(item.count)}</strong>
-                        </div>
-                    ))}
-                    {summary && summary.userRanking.length === 0 && <p className="reply-audit-empty">暂无数据</p>}
-                </div>
-                <div className="reply-audit-panel">
-                    <h2>按业务线</h2>
-                    {(summary?.accountRanking || []).map(item => (
-                        <div className="reply-audit-bar-row" key={item.accountCode}>
-                            <span>{item.accountCode}</span>
-                            <strong>{formatCount(item.count)}</strong>
-                        </div>
-                    ))}
-                    {summary && summary.accountRanking.length === 0 && <p className="reply-audit-empty">暂无数据</p>}
-                </div>
-                <div className="reply-audit-panel">
-                    <h2>按动作类型</h2>
-                    {(summary?.messageTypeDistribution || []).map(item => (
-                        <div className="reply-audit-bar-row" key={item.messageType}>
-                            <span>{MESSAGE_TYPE_LABELS[item.messageType]}</span>
-                            <strong>{formatCount(item.count)}</strong>
-                        </div>
-                    ))}
-                    {summary && summary.messageTypeDistribution.length === 0 && <p className="reply-audit-empty">暂无数据</p>}
-                </div>
-            </section>
+            <div className="dp-cols is-even audit-ranks">
+                <section className="dp-section">
+                    <SectionLabel title="按用户" />
+                    <RankList
+                        items={(summary?.userRanking || []).map(item => ({ key: String(item.senderUserId), label: item.senderName, value: item.count }))}
+                    />
+                    {summary && summary.userRanking.length === 0 && <p className="dp-empty">暂无数据</p>}
+                </section>
+                <section className="dp-section">
+                    <SectionLabel title="按业务线" />
+                    <RankList
+                        items={(summary?.accountRanking || []).map(item => ({ key: item.accountCode, label: item.accountCode, value: item.count }))}
+                    />
+                    {summary && summary.accountRanking.length === 0 && <p className="dp-empty">暂无数据</p>}
+                </section>
+                <section className="dp-section">
+                    <SectionLabel title="按动作类型" />
+                    <RankList
+                        items={(summary?.messageTypeDistribution || []).map(item => ({ key: item.messageType, label: MESSAGE_TYPE_LABELS[item.messageType], value: item.count }))}
+                    />
+                    {summary && summary.messageTypeDistribution.length === 0 && <p className="dp-empty">暂无数据</p>}
+                </section>
+            </div>
 
-            <section className="reply-audit-table-panel">
-                <div className="reply-audit-table-head">
-                    <div>
-                        <h2>发送明细</h2>
-                        <p>{loading ? '加载中...' : `共 ${formatCount(messages?.total || 0)} 封`}</p>
-                    </div>
-                    <div className="reply-audit-pagination">
-                        <button
-                            type="button"
-                            onClick={() => updateFilter('page', Math.max(1, currentPage - 1))}
-                            disabled={currentPage <= 1 || loading}
-                            aria-label="上一页"
-                        >
-                            <ChevronLeft size={16} />
-                        </button>
-                        <span>{currentPage} / {totalPages}</span>
-                        <button
-                            type="button"
-                            onClick={() => updateFilter('page', Math.min(totalPages, currentPage + 1))}
-                            disabled={currentPage >= totalPages || loading}
-                            aria-label="下一页"
-                        >
-                            <ChevronRight size={16} />
-                        </button>
-                    </div>
-                </div>
+            <section className="dp-section audit-detail">
+                <SectionLabel
+                    title="发送明细"
+                    meta={(
+                        <span className="audit-pager">
+                            <span>{loading ? '加载中...' : `共 ${formatCount(messages?.total || 0)} 封`}</span>
+                            <button
+                                type="button"
+                                className="sp-icon-btn"
+                                onClick={() => updateFilter('page', Math.max(1, currentPage - 1))}
+                                disabled={currentPage <= 1 || loading}
+                                aria-label="上一页"
+                            >
+                                <ChevronLeft size={16} />
+                            </button>
+                            <span>{currentPage} / {totalPages}</span>
+                            <button
+                                type="button"
+                                className="sp-icon-btn"
+                                onClick={() => updateFilter('page', Math.min(totalPages, currentPage + 1))}
+                                disabled={currentPage >= totalPages || loading}
+                                aria-label="下一页"
+                            >
+                                <ChevronRight size={16} />
+                            </button>
+                        </span>
+                    )}
+                />
 
-                <div className="reply-audit-table-scroll">
-                    <table className="reply-audit-table">
+                <div className="audit-table-scroll">
+                    <table className="dp-table audit-table">
                         <thead>
                             <tr>
                                 <th>发送时间</th>
@@ -389,24 +386,22 @@ export default function ReplyAudit({ onNavigateEmail }: ReplyAuditProps) {
                                     <td>{formatDateTime(message.effectiveSentAt)}</td>
                                     <td>{getSenderName(message)}</td>
                                     <td>
-                                        <span className={`reply-audit-chip source-${message.source}`}>
-                                            {SOURCE_LABELS[message.source]}
-                                        </span>
+                                        <StatusDot tone={SOURCE_TONES[message.source]}>{SOURCE_LABELS[message.source]}</StatusDot>
                                     </td>
                                     <td>{MESSAGE_TYPE_LABELS[message.messageType]}</td>
                                     <td>{message.accountCode}</td>
-                                    <td className="truncate-cell" title={message.to}>{message.to || '-'}</td>
-                                    <td className="truncate-cell" title={message.subject}>{message.subject}</td>
-                                    <td className="truncate-cell" title={message.replyToSubject || ''}>
+                                    <td className="audit-trunc" title={message.to}>{message.to || '-'}</td>
+                                    <td className="audit-trunc" title={message.subject}>{message.subject}</td>
+                                    <td className="audit-trunc" title={message.replyToSubject || ''}>
                                         {message.replyToSubject || '-'}
                                     </td>
                                     <td>
                                         <button
                                             type="button"
-                                            className="reply-audit-detail-btn"
+                                            className="dp-link"
                                             onClick={() => onNavigateEmail(message.detailTargetEmailId, message.detailTargetAccountId)}
                                         >
-                                            <ExternalLink size={14} />
+                                            <ExternalLink size={13} />
                                             查看
                                         </button>
                                     </td>
@@ -414,7 +409,7 @@ export default function ReplyAudit({ onNavigateEmail }: ReplyAuditProps) {
                             ))}
                             {!loading && (messages?.items || []).length === 0 && (
                                 <tr>
-                                    <td colSpan={9} className="reply-audit-empty-row">暂无发送记录</td>
+                                    <td colSpan={9} className="audit-empty-row">暂无发送记录</td>
                                 </tr>
                             )}
                         </tbody>

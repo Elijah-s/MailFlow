@@ -1,0 +1,24 @@
+{
+  "first": {
+    "results": [
+      {
+        "id": 2
+      }
+    ],
+    "limit": 1,
+    "count": 2,
+    "unreadCount": 1,
+    "offset": 0,
+    "nextCursor": "more"
+  },
+  "next": {
+    "results": [
+      {
+        "id": 1
+      }
+    ],
+    "limit": 1,
+    "offset": 0,
+    "nextCursor": null
+  }
+}

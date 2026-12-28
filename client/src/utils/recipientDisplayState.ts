@@ -8,7 +8,7 @@ interface RecipientDisplayStateInput {
     accountEmail?: string | null;
 }
 
-export interface RecipientDisplayState {
+interface RecipientDisplayState {
     showRecipientWarning: boolean;
     recipientWarningMessage: string | null;
     recipientFallbackNote: string | null;

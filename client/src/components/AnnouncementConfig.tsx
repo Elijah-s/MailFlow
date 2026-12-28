@@ -79,20 +79,21 @@ function SortableItem({ id, item, index, sectionIndex, onUpdate, onRemove }: Sor
         <div ref={setNodeRef} style={style} className="item-row">
             <button
                 type="button"
-                className="btn-drag-handle"
+                className="sp-icon-btn btn-drag-handle"
                 {...attributes}
                 {...listeners}
             >
                 <GripVertical size={14} />
             </button>
             <textarea
+                className="sp-textarea"
                 value={item}
                 onChange={(e) => onUpdate(sectionIndex, index, e.target.value)}
                 placeholder="输入更新项..."
                 rows={Math.min(8, Math.max(1, item.split('\n').length))}
                 aria-label={`更新项 ${index + 1}`}
             />
-            <button className="btn-remove-item" onClick={() => onRemove(sectionIndex, index)}>
+            <button type="button" className="sp-icon-btn is-danger btn-remove-item" title="删除条目" aria-label={`删除更新项 ${index + 1}`} onClick={() => onRemove(sectionIndex, index)}>
                 <Trash2 size={12} />
             </button>
         </div>
@@ -278,7 +279,7 @@ export default function AnnouncementConfig() {
     if (loading) {
         return (
             <div className="announcement-config">
-                <div className="config-loading">
+                <div className="sp-empty config-loading">
                     <Loader size={24} className="spinning" /> 加载中...
                 </div>
             </div>
@@ -287,9 +288,9 @@ export default function AnnouncementConfig() {
 
     return (
         <div className="announcement-config">
-            <header className="config-header">
+            <header className="announcement-head">
                 <div className="header-left">
-                    <h2>📢 公告管理</h2>
+                    <h3>公告管理</h3>
                     {updatedAt && (
                         <span className="last-updated">
                             上次更新: {new Date(updatedAt).toLocaleString('zh-CN')}
@@ -298,13 +299,14 @@ export default function AnnouncementConfig() {
                 </div>
                 <div className="header-actions">
                     <button
-                        className={`btn-toggle ${enabled ? 'active' : ''}`}
+                        type="button"
+                        className={`sp-btn btn-toggle ${enabled ? 'active' : ''}`}
                         onClick={() => setEnabled(!enabled)}
                     >
                         {enabled ? <Eye size={16} /> : <EyeOff size={16} />}
                         {enabled ? '公告已启用' : '公告已禁用'}
                     </button>
-                    <button className="btn-save" onClick={handleSave} disabled={saving}>
+                    <button type="button" className="sp-btn is-primary" onClick={handleSave} disabled={saving}>
                         {saving ? <Loader size={16} className="spinning" /> : <Save size={16} />}
                         保存
                     </button>
@@ -312,31 +314,32 @@ export default function AnnouncementConfig() {
             </header>
 
             {error && (
-                <div className="config-error">
+                <div className="sp-notice is-error" role="alert">
                     <AlertCircle size={16} /> {error}
                 </div>
             )}
 
             {success && (
-                <div className="config-success">
+                <div className="sp-notice is-ok" role="status">
                     <Check size={16} /> 保存成功！
                 </div>
             )}
 
             <div className="config-body">
                 <div className="announcement-top-grid">
-                    <div className="form-group title-field">
-                        <label>公告标题</label>
+                    <div className="sp-field title-field">
+                        <label className="sp-field-label">公告标题</label>
                         <input
+                            className="sp-input"
                             type="text"
                             value={title}
                             onChange={(e) => setTitle(e.target.value)}
-                            placeholder="例如: 2025-12-18 系统更新日志"
+                            placeholder="例如: 系统更新日志"
                         />
                     </div>
 
-                    <div className="form-group rule-field">
-                        <label>弹出频率</label>
+                    <div className="sp-field rule-field">
+                        <label className="sp-field-label">弹出频率</label>
                         <div className="popup-rule-dropdown" ref={popupRuleRef}>
                             <button
                                 type="button"
@@ -371,8 +374,8 @@ export default function AnnouncementConfig() {
                         </div>
                     </div>
 
-                    <div className="form-group date-field">
-                        <label>有效期</label>
+                    <div className="sp-field date-field">
+                        <label className="sp-field-label">有效期</label>
                         <DateRangePicker
                             startDate={startDate || ''}
                             endDate={endDate || ''}
@@ -387,7 +390,7 @@ export default function AnnouncementConfig() {
                 <div className="sections-container">
                     <div className="sections-header">
                         <h3>分类内容</h3>
-                        <button className="btn-add-section" onClick={addSection}>
+                        <button type="button" className="sp-btn" onClick={addSection}>
                             <Plus size={14} /> 添加分类
                         </button>
                     </div>
@@ -401,29 +404,30 @@ export default function AnnouncementConfig() {
                         const endIndex = Math.min(startIndex + visibleItems.length, totalItems);
 
                         return (
-                            <div className="section-card" key={sIndex}>
+                            <div className="announcement-section" key={sIndex}>
                                 <div className="section-header">
                                     <input
                                         type="text"
                                         value={section.category}
                                         onChange={(e) => updateSection(sIndex, 'category', e.target.value)}
                                         placeholder="分类名称"
-                                        className="section-title-input"
+                                        className="sp-input section-title-input"
                                     />
                                     <select
+                                        className="sp-select"
                                         value={section.icon}
                                         onChange={(e) => updateSection(sIndex, 'icon', e.target.value)}
                                     >
-                                        <option value="plus">➕ 新功能</option>
-                                        <option value="palette">🎨 优化</option>
-                                        <option value="wrench">🔧 修复</option>
+                                        <option value="plus">新功能</option>
+                                        <option value="palette">优化</option>
+                                        <option value="wrench">修复</option>
                                     </select>
-                                    <button className="btn-remove" onClick={() => removeSection(sIndex)}>
+                                    <button type="button" className="sp-icon-btn is-danger" title="删除分类" aria-label={`删除分类 ${section.category}`} onClick={() => removeSection(sIndex)}>
                                         <Trash2 size={14} />
                                     </button>
                                 </div>
                                 <div className="section-items">
-                                    <button className="btn-add-item" onClick={() => addItem(sIndex)}>
+                                    <button type="button" className="sp-btn is-ghost btn-add-item" onClick={() => addItem(sIndex)}>
                                         <Plus size={12} /> 添加条目
                                     </button>
                                     <DndContext
@@ -459,7 +463,7 @@ export default function AnnouncementConfig() {
                                             <div className="items-page-controls">
                                                 <button
                                                     type="button"
-                                                    className="items-page-btn"
+                                                    className="sp-btn items-page-btn"
                                                     disabled={currentPage <= 1}
                                                     onClick={() => setSectionPage(sIndex, currentPage - 1, totalItems)}
                                                 >
@@ -470,7 +474,7 @@ export default function AnnouncementConfig() {
                                                 </span>
                                                 <button
                                                     type="button"
-                                                    className="items-page-btn"
+                                                    className="sp-btn items-page-btn"
                                                     disabled={currentPage >= totalPages}
                                                     onClick={() => setSectionPage(sIndex, currentPage + 1, totalItems)}
                                                 >

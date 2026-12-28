@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Sparkles, Check, Plus, Palette, Wrench, Loader } from 'lucide-react';
+import { getAuthHeaders } from '../api/shared';
 import './AnnouncementModal.css';
 import {
     dismissAnnouncement,
@@ -14,7 +15,7 @@ interface Section {
     items: string[];
 }
 
-interface Announcement {
+export interface Announcement {
     enabled: boolean;
     title: string;
     popupRule: AnnouncementPopupRule;
@@ -28,6 +29,7 @@ interface AnnouncementModalProps {
     isOpen: boolean;
     onClose: () => void;
     forceShow?: boolean; // When true, skip dismiss check (for manual opening)
+    initialAnnouncement?: Announcement | null;
 }
 
 const getIconForCategory = (icon: string) => {
@@ -61,7 +63,12 @@ const shouldShowAnnouncement = (announcement: Announcement): boolean => {
     return !isAnnouncementDismissed(popupRule);
 };
 
-export const AnnouncementModal: React.FC<AnnouncementModalProps> = ({ isOpen, onClose, forceShow = false }) => {
+export const AnnouncementModal: React.FC<AnnouncementModalProps> = ({
+    isOpen,
+    onClose,
+    forceShow = false,
+    initialAnnouncement = null,
+}) => {
     const [dontShowAgain, setDontShowAgain] = useState(false);
     const [announcement, setAnnouncement] = useState<Announcement | null>(null);
     const [loading, setLoading] = useState(true);
@@ -101,35 +108,61 @@ export const AnnouncementModal: React.FC<AnnouncementModalProps> = ({ isOpen, on
             return;
         }
 
-        // Fetch announcement data
-        fetch('/api/announcement')
-            .then(res => res.json())
-            .then((raw: Announcement) => {
-                const data: Announcement = {
-                    ...raw,
-                    popupRule: normalizePopupRule(raw.popupRule),
-                };
-                setAnnouncement(data);
-                setLoading(false);
+        let closeTimer: number | null = null;
+        const applyAnnouncement = (raw: Announcement) => {
+            const data: Announcement = {
+                ...raw,
+                popupRule: normalizePopupRule(raw.popupRule),
+            };
+            setAnnouncement(data);
+            setLoading(false);
 
-                // Check if should show (skip dismiss check if forceShow is true)
-                const hasContent = data.enabled && data.sections?.length > 0;
-                const show = forceShow
-                    ? hasContent
-                    : hasContent && shouldShowAnnouncement(data);
-                setVisible(show);
+            // Check if should show (skip dismiss check if forceShow is true)
+            const hasContent = data.enabled && data.sections?.length > 0;
+            const show = forceShow
+                ? hasContent
+                : hasContent && shouldShowAnnouncement(data);
+            setVisible(show);
 
-                // If shouldn't show, close silently after a short delay
-                if (!show) {
-                    setTimeout(() => onClose(), 100);
-                }
+            // If shouldn't show, close silently after a short delay
+            if (!show) {
+                closeTimer = window.setTimeout(() => onClose(), 100);
+            }
+        };
+
+        if (initialAnnouncement) {
+            applyAnnouncement(initialAnnouncement);
+            return () => {
+                if (closeTimer !== null) window.clearTimeout(closeTimer);
+            };
+        }
+
+        const controller = new AbortController();
+        // Fetch announcement data only when not already supplied by Shell
+        fetch('/api/announcement', {
+            headers: getAuthHeaders(),
+            signal: controller.signal,
+        })
+            .then(res => {
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                return res.json();
             })
-            .catch(() => {
+            .then((raw: Announcement) => {
+                if (controller.signal.aborted) return;
+                applyAnnouncement(raw);
+            })
+            .catch((err) => {
+                if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
                 setLoading(false);
                 setVisible(false);
                 onClose();
             });
-    }, [isOpen, onClose, forceShow]);
+
+        return () => {
+            controller.abort();
+            if (closeTimer !== null) window.clearTimeout(closeTimer);
+        };
+    }, [isOpen, onClose, forceShow, initialAnnouncement]);
 
     // Early return if not open
     if (!isOpen) return null;

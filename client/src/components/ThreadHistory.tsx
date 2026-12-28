@@ -1,14 +1,25 @@
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
 import { ChevronRight, Loader, Languages } from 'lucide-react';
 import type { Email, ThreadSummaryResponse } from '../api/client';
+import type { ThreadItem } from '../api/types/mail';
 import { api } from '../api/client';
 import { extractLatestVisibleBody } from '../utils/threadUtils';
+import { extractEmailTranslationSourceText } from '../utils/htmlText';
 import { useEmailTranslation } from '../hooks/useEmailTranslation';
 import type { TranslationSegment } from '../hooks/useEmailTranslation';
 import './ThreadHistory.css';
 
+export interface PrefetchedThreadState {
+    emailId: number;
+    items: ThreadItem[];
+    loading: boolean;
+    error: string | null;
+}
+
 interface ThreadHistoryProps {
     emailId: number;
+    onRetry?: () => void;
+    prefetchedThread?: PrefetchedThreadState | null;
 }
 
 interface SummaryState {
@@ -23,39 +34,58 @@ interface ThreadSummaryState {
     error: string | null;
 }
 
-function formatSender(email: Email) {
+function formatSender(email: ThreadItem) {
     if (email.direction === 'outgoing') {
         return email.MailAccount?.email || email.from || '已发送';
     }
     return email.fromName || email.from || '未知发件人';
 }
 
-function formatRecipient(email: Email) {
+function formatRecipient(email: ThreadItem) {
     return email.to || email.MailAccount?.email || '未知收件人';
 }
 
 function getSnippet(text: string, maxLen = 140) {
-    const cleaned = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+    const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
     if (cleaned.length <= maxLen) return cleaned;
     return cleaned.slice(0, maxLen) + '…';
 }
 
 function ThreadCard({
-    item,
+    item: entry, seedId,
     isCurrent,
     summaryState,
     onToggle,
     isExpanded,
 }: {
-    item: Email;
+    item: ThreadItem;
+    seedId: number;
     isCurrent: boolean;
     summaryState: SummaryState;
     onToggle: () => void;
     isExpanded: boolean;
 }) {
+    const [loaded,setLoaded] = useState<Email|null>(null);
+    const [failure,setFailure] = useState(false);
+    const [retry,setRetry] = useState(0);
+    const item = loaded || entry;
+    const detail = 'summaryOnly' in item ? null : item;
+    useEffect(() => {
+        if (!isExpanded || detail) return;
+        const controller = new AbortController();
+        api.getThreadItem(seedId,entry.id,controller.signal).then(result => {
+            if (controller.signal.aborted) return;
+            if (result.accountId !== entry.accountId) throw new Error('历史邮件已变更');
+            setLoaded(result);
+        }).catch(() => { if (!controller.signal.aborted) setFailure(true); });
+        return () => controller.abort();
+    }, [isExpanded, detail, seedId,entry.id,entry.accountId,retry]);
     const isOutgoing = item.direction === 'outgoing';
-    const visibleBody = useMemo(() => extractLatestVisibleBody(item), [item]);
-    const sourceText = visibleBody || item.body || '';
+    const visibleBody = useMemo(() => detail ? extractLatestVisibleBody(detail) : entry.preview, [detail,entry.preview]);
+    const sourceText = useMemo(
+        () => detail ? extractEmailTranslationSourceText(detail) || visibleBody || detail.body || '' : '',
+        [detail, visibleBody],
+    );
 
     const {
         segments,
@@ -72,10 +102,10 @@ function ThreadCard({
     const autoTranslateStartedRef = useRef(false);
 
     useEffect(() => {
-        if (!isExpanded || autoTranslateStartedRef.current) return;
+        if (!detail || !isExpanded || autoTranslateStartedRef.current) return;
         autoTranslateStartedRef.current = true;
         translate();
-    }, [isExpanded, translate]);
+    }, [detail, isExpanded, translate]);
 
     const handleToggleTranslation = useCallback((e: React.MouseEvent) => {
         e.stopPropagation();
@@ -115,7 +145,7 @@ function ThreadCard({
                 <div className="thread-collapsed-preview">
                     <div className="thread-preview-left">
                         <span className="thread-preview-label">原文</span>
-                        <span className="thread-preview-text">{getSnippet(visibleBody || item.body || '')}</span>
+                        <span className="thread-preview-text">{getSnippet(visibleBody || detail?.body || '')}</span>
                     </div>
                     <div className="thread-preview-right">
                         <span className="thread-preview-label">摘要</span>
@@ -133,7 +163,10 @@ function ThreadCard({
             )}
 
             {/* Expanded: full body + translation */}
-            {isExpanded && (
+            {isExpanded && !detail && <div className="thread-body-expanded">
+                {failure ? <button type="button" onClick={() => { setFailure(false); setRetry(value=>value+1); }}>加载失败，重试</button> : '加载历史邮件…'}
+            </div>}
+            {isExpanded && detail && (
                 <div className="thread-body-expanded">
                     <div className="thread-body-subject">
                         {isCurrent && <strong>当前</strong>}
@@ -144,7 +177,7 @@ function ThreadCard({
                         {item.to && <span>收件人：{item.to}</span>}
                     </div>
                     <div className="thread-body-text">
-                        {(visibleBody || item.body || '暂无内容')
+                        {(visibleBody || detail?.body || '暂无内容')
                             .split('\n')
                             .map((line, i) => <p key={i}>{line || ' '}</p>)}
                     </div>
@@ -205,10 +238,11 @@ function ThreadCard({
     );
 }
 
-export default function ThreadHistory({ emailId }: ThreadHistoryProps) {
-    const [items, setItems] = useState<Email[]>([]);
-    const [loading, setLoading] = useState(false);
-    const [error, setError] = useState<string | null>(null);
+export default function ThreadHistory({ emailId, prefetchedThread, onRetry }: ThreadHistoryProps) {
+    const [attempt, setAttempt] = useState(0);
+    const [fetchedItems, setFetchedItems] = useState<ThreadItem[]>([]);
+    const [fetchedLoading, setFetchedLoading] = useState(false);
+    const [fetchedError, setFetchedError] = useState<string | null>(null);
     const [expandedId, setExpandedId] = useState<number | null>(emailId);
     const [summaries, setSummaries] = useState<Record<number, SummaryState>>({});
     const [threadSummary, setThreadSummary] = useState<ThreadSummaryState>({
@@ -217,28 +251,43 @@ export default function ThreadHistory({ emailId }: ThreadHistoryProps) {
         error: null,
     });
 
+    const hasPrefetched = prefetchedThread !== undefined;
+    const isPrefetchedCurrent = hasPrefetched && prefetchedThread?.emailId === emailId;
+    const items = useMemo(
+        () => (hasPrefetched ? (isPrefetchedCurrent ? prefetchedThread.items : []) : fetchedItems),
+        [hasPrefetched, isPrefetchedCurrent, prefetchedThread, fetchedItems],
+    );
+    const loading = hasPrefetched ? (!isPrefetchedCurrent || prefetchedThread.loading) : fetchedLoading;
+    const error = hasPrefetched ? (isPrefetchedCurrent ? prefetchedThread.error : null) : fetchedError;
+
     useEffect(() => {
-        let cancelled = false;
+        setExpandedId(emailId);
+    }, [emailId]);
+
+    useEffect(() => {
+        if (hasPrefetched) return;
+
+        const controller = new AbortController();
 
         const loadThread = async () => {
             try {
-                setLoading(true);
-                setError(null);
-                const data = await api.getEmailThread(emailId);
-                if (cancelled) return;
-                setItems(data.results || []);
+                setFetchedLoading(true);
+                setFetchedError(null);
+                const data = await api.getEmailThread(emailId, { signal: controller.signal });
+                if (controller.signal.aborted) return;
+                setFetchedItems(data.results || []);
                 setExpandedId(emailId);
             } catch (err) {
-                if (cancelled) return;
-                setError(err instanceof Error ? err.message : '会话加载失败');
+                if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
+                setFetchedError(err instanceof Error ? err.message : '会话加载失败');
             } finally {
-                if (!cancelled) setLoading(false);
+                if (!controller.signal.aborted) setFetchedLoading(false);
             }
         };
 
-        loadThread();
-        return () => { cancelled = true; };
-    }, [emailId]);
+        void loadThread();
+        return () => { controller.abort(); };
+    }, [emailId, hasPrefetched, attempt]);
 
     // Fetch backend-owned Chinese summaries for the thread.
     useEffect(() => {
@@ -256,12 +305,12 @@ export default function ThreadHistory({ emailId }: ThreadHistoryProps) {
         setSummaries(initStates);
         setThreadSummary({ data: null, loading: true, error: null });
 
-        let cancelled = false;
+        const controller = new AbortController();
 
         const fetchSummary = async () => {
             try {
-                const result = await api.getThreadSummary(emailId);
-                if (cancelled) return;
+                const result = await api.getThreadSummary(emailId, { signal: controller.signal });
+                if (controller.signal.aborted) return;
 
                 setThreadSummary({ data: result, loading: false, error: null });
                 setSummaries(prev => {
@@ -277,7 +326,7 @@ export default function ThreadHistory({ emailId }: ThreadHistoryProps) {
                     return next;
                 });
             } catch (err) {
-                if (cancelled) return;
+                if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
                 setThreadSummary({
                     data: null,
                     loading: false,
@@ -297,8 +346,8 @@ export default function ThreadHistory({ emailId }: ThreadHistoryProps) {
             }
         };
 
-        fetchSummary();
-        return () => { cancelled = true; };
+        void fetchSummary();
+        return () => { controller.abort(); };
     }, [emailId, items]);
 
     if (loading) {
@@ -312,7 +361,13 @@ export default function ThreadHistory({ emailId }: ThreadHistoryProps) {
         );
     }
 
-    if (error || items.length <= 1) return null;
+    if (error) return (
+        <section className="thread-history thread-history-header" role="alert">
+            往来记录加载失败，当前邮件仍可阅读。
+            <button type="button" onClick={hasPrefetched ? onRetry : () => setAttempt(value => value + 1)}>重试</button>
+        </section>
+    );
+    if (items.length <= 1) return null;
 
     return (
         <section className="thread-history">
@@ -366,7 +421,8 @@ export default function ThreadHistory({ emailId }: ThreadHistoryProps) {
 
                     return (
                         <ThreadCard
-                            key={item.id}
+                            key={emailId + ':' + item.id}
+                            seedId={emailId}
                             item={item}
                             isCurrent={isCurrent}
                             isExpanded={isExpanded}

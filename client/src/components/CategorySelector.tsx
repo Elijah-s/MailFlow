@@ -1,13 +1,14 @@
 import { useState, useEffect, useRef } from 'react';
 import { Tag, ChevronDown, Check } from 'lucide-react';
+import { getCachedCategories } from '../api/categoriesCache';
 // Uses shared custom-dropdown styles from index.css
 
 interface Category {
     id: number;
     name: string;
     displayName: string;
-    color?: string;
-    icon?: string;
+    color?: string | null;
+    icon?: string | null;
 }
 
 interface CategorySelectorProps {
@@ -15,17 +16,48 @@ interface CategorySelectorProps {
     onChange: (category: string) => void;
     ticketId?: number;
     disabled?: boolean;
+    categories?: Category[];
 }
 
-export default function CategorySelector({ value, onChange, disabled }: CategorySelectorProps) {
-    const [categories, setCategories] = useState<Category[]>([]);
-    const [loading, setLoading] = useState(false);
+export default function CategorySelector({
+    value,
+    onChange,
+    disabled,
+    categories: providedCategories,
+}: CategorySelectorProps) {
+    const hasProvidedCategories = providedCategories !== undefined;
+    const [fetchedCategories, setFetchedCategories] = useState<Category[]>([]);
+    const [loading, setLoading] = useState(!hasProvidedCategories);
     const [showDropdown, setShowDropdown] = useState(false);
     const dropdownRef = useRef<HTMLDivElement>(null);
 
+    const categories = hasProvidedCategories ? providedCategories : fetchedCategories;
+
     useEffect(() => {
-        loadCategories();
-    }, []);
+        if (hasProvidedCategories) return;
+
+        let cancelled = false;
+        getCachedCategories()
+            .then(data => {
+                if (!cancelled) {
+                    setFetchedCategories(data);
+                }
+            })
+            .catch(error => {
+                if (!cancelled) {
+                    console.error('Failed to load categories:', error);
+                }
+            })
+            .finally(() => {
+                if (!cancelled) {
+                    setLoading(false);
+                }
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [hasProvidedCategories]);
 
     useEffect(() => {
         const handleClickOutside = (event: MouseEvent) => {
@@ -43,25 +75,6 @@ export default function CategorySelector({ value, onChange, disabled }: Category
         };
     }, [showDropdown]);
 
-    const loadCategories = async () => {
-        try {
-            setLoading(true);
-            const token = localStorage.getItem('token');
-            const response = await fetch('/api/categories', {
-                headers: {
-                    'Authorization': `Bearer ${token}`,
-                },
-            });
-            if (!response.ok) throw new Error('Failed to fetch categories');
-            const data = await response.json();
-            setCategories(data);
-        } catch (error) {
-            console.error('Failed to load categories:', error);
-        } finally {
-            setLoading(false);
-        }
-    };
-
     const handleSelectCategory = async (categoryName: string) => {
         onChange(categoryName);
         setShowDropdown(false);
@@ -74,7 +87,7 @@ export default function CategorySelector({ value, onChange, disabled }: Category
             <button
                 className={`custom-select-trigger ${value ? 'active' : ''} ${disabled ? 'readonly' : ''}`}
                 onClick={() => !disabled && setShowDropdown(!showDropdown)}
-                disabled={loading || disabled}
+                disabled={(!hasProvidedCategories && loading) || disabled}
                 style={{ height: '32px' }}
             >
                 <Tag size={14} />

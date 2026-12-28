@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { History, Plus, RotateCcw, Save, Search, Trash2 } from 'lucide-react';
+import { Copy, GripVertical, History, Plus, RotateCcw, Save, Search, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
     MailAccount,
     ReplyFaqItem,
     ReplyFaqRevision,
 } from '../api/client';
+import type { ReplyFaqCopyResponse } from '../api/types/replyFaq';
 import {
     createEmptyReplyFaqForm,
     createReplyFaqFormFromItem,
@@ -15,6 +16,9 @@ import {
     reconcileReplyFaqWorkspace,
 } from '../utils/replyFaqForm';
 import type { ReplyFaqFormState, ReplyFaqWorkspaceState } from '../utils/replyFaqForm';
+import { DataPageTop } from './dataPage/DataPage';
+import { Field, StatusDot } from './settingsPage/SettingsPage';
+import ReplyFaqCopyModal from './ReplyFaqCopyModal';
 import './ReplyFaqConfig.css';
 
 interface ReplyFaqConfigProps {
@@ -36,7 +40,7 @@ function formatRevisionType(type: string) {
         case 'delete':
             return '删除';
         case 'reorder':
-            return '排序';
+            return '调整顺序';
         case 'rollback':
             return '回滚';
         default:
@@ -59,6 +63,10 @@ export default function ReplyFaqConfig({ accounts }: ReplyFaqConfigProps) {
     const [historyLoading, setHistoryLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [success, setSuccess] = useState<string | null>(null);
+    const [reordering, setReordering] = useState(false);
+    const [dragId, setDragId] = useState<number | null>(null);
+    const [dropTarget, setDropTarget] = useState<{ index: number; after: boolean } | null>(null);
+    const [copyModalOpen, setCopyModalOpen] = useState(false);
     const workspaceRef = useRef(workspace);
 
     const selectedItem = items.find(item => item.id === workspace.selectedId) || null;
@@ -269,105 +277,197 @@ export default function ReplyFaqConfig({ accounts }: ReplyFaqConfigProps) {
         }
     };
 
+    // The list is the order agents see in the reply popup; drag (or Alt+Up/Down) rewrites sortOrder as 0..n-1.
+    // Only the full list can be reordered, otherwise hidden items would be renumbered blindly.
+    const isFiltered = Boolean(search || category || enabled !== 'all');
+    const knownCategories = useMemo(() => [...new Set(items.map(item => item.category).filter((name): name is string => Boolean(name)))].sort(), [items]);
+    const canReorder = !isFiltered && !loading && !reordering && !saving && items.length > 1;
+    const selectedIndex = selectedItem ? items.findIndex(item => item.id === selectedItem.id) : -1;
+    const lastSortOrder = items.reduce((max, item) => Math.max(max, item.sortOrder), 0);
+
+    const persistOrder = async (next: ReplyFaqItem[]) => {
+        const changed = next.map((item, order) => ({ item, order })).filter(({ item, order }) => item.sortOrder !== order);
+        if (changed.length === 0) return;
+        setItems(next.map((item, order) => ({ ...item, sortOrder: order })));
+        setReordering(true);
+        setError(null);
+        setSuccess(null);
+        try {
+            for (const { item, order } of changed) {
+                await api.updateReplyFaq(item.id, { sortOrder: order });
+            }
+            const selectedChange = changed.find(({ item }) => item.id === workspaceRef.current.selectedId);
+            if (selectedChange && workspaceRef.current.mode === 'edit') {
+                setForm(prev => ({ ...prev, sortOrder: String(selectedChange.order) }));
+                void loadRevisions(selectedChange.item.id);
+            }
+            setSuccess('已调整顺序，回复弹窗里的 FAQ 会按新顺序显示。');
+        } catch (reorderError) {
+            setError(reorderError instanceof Error ? reorderError.message : '调整顺序失败');
+            await loadItems();
+        } finally {
+            setReordering(false);
+        }
+    };
+
+    const moveItem = (fromId: number, toIndex: number) => {
+        const fromIndex = items.findIndex(item => item.id === fromId);
+        if (fromIndex < 0) return;
+        const target = Math.max(0, Math.min(items.length - 1, toIndex > fromIndex ? toIndex - 1 : toIndex));
+        if (target === fromIndex) return;
+        const next = [...items];
+        const [moved] = next.splice(fromIndex, 1);
+        next.splice(target, 0, moved);
+        void persistOrder(next);
+    };
+
+    const handleCopied = async (result: ReplyFaqCopyResponse) => {
+        setCopyModalOpen(false);
+        setError(null);
+        const sourceLabel = result.sourceAccount.externalCode || result.sourceAccount.email;
+        const skippedText = result.skippedCount > 0 ? `，跳过 ${result.skippedCount} 条同名记录` : '';
+        const filterHint = isFiltered ? '（当前列表存在筛选条件，可清除筛选查看全部新条目）' : '';
+        setSuccess(`已从 ${sourceLabel} 搬运 ${result.createdCount} 条 FAQ${skippedText}。${filterHint}`);
+        const firstCreated = result.items[0];
+        if (firstCreated) {
+            const nextWorkspace = { mode: 'edit' as const, selectedId: firstCreated.id };
+            workspaceRef.current = nextWorkspace;
+            setWorkspace(nextWorkspace);
+            setDetailTab('edit');
+            await loadItems({ preferredSelectedId: firstCreated.id, syncFormItem: firstCreated });
+        } else {
+            await loadItems();
+        }
+    };
+
     const isCreateMode = workspace.mode === 'create';
     const isEditMode = workspace.mode === 'edit';
     const canViewHistory = isEditMode && Boolean(workspace.selectedId);
 
     return (
-        <section className="reply-faq-config-page">
-            <header className="reply-faq-config-header">
-                <div>
-                    <h2>FAQ 配置</h2>
-                    <p>集中维护当前业务线话术；客服和运营只在回复弹窗使用。</p>
-                </div>
-                <button className="reply-faq-config-primary" onClick={handleNew} type="button">
-                    <Plus size={16} />
-                    新增 FAQ
-                </button>
-            </header>
+        <div className="dp settings-faq">
+            <DataPageTop
+                title="FAQ 配置"
+                meta={`${selectedAccount?.externalCode || selectedAccount?.email || '业务线'} · ${loading ? '加载中...' : `${items.length} 条话术`}`}
+                tools={(
+                    <div className="faq-top-tools">
+                        <button
+                            className="sp-btn"
+                            onClick={() => setCopyModalOpen(true)}
+                            disabled={!selectedAccount || accounts.length < 2}
+                            type="button"
+                        >
+                            <Copy size={15} />
+                            从其他业务线搬运
+                        </button>
+                        <button className="sp-btn is-primary" onClick={handleNew} type="button">
+                            <Plus size={15} />
+                            新增 FAQ
+                        </button>
+                    </div>
+                )}
+            />
+            <p className="faq-lede">集中维护当前业务线话术；客服和运营只在回复弹窗使用。</p>
 
-            <div className="reply-faq-config-toolbar">
-                <label>
-                    <span>业务线</span>
-                    <select value={accountId} onChange={(event) => handleAccountChange(event.target.value)}>
+            <div className="faq-filters">
+                <Field label="业务线">
+                    <select className="sp-select" value={accountId} onChange={(event) => handleAccountChange(event.target.value)}>
                         {accounts.map(account => (
                             <option key={account.id} value={account.id}>
                                 {account.externalCode || account.email}
                             </option>
                         ))}
                     </select>
-                </label>
-                <label className="reply-faq-config-search">
-                    <span>搜索</span>
-                    <div>
+                </Field>
+                <Field label="搜索">
+                    <span className="faq-search">
                         <Search size={14} />
                         <input
+                            className="sp-input"
                             type="text"
                             value={search}
                             onChange={(event) => setSearch(event.target.value)}
                             placeholder="搜标题、类型、内容"
                         />
-                    </div>
-                </label>
-                <label>
-                    <span>问题类型</span>
+                    </span>
+                </Field>
+                <Field label="问题类型">
                     <input
+                        className="sp-input"
                         type="text"
                         value={category}
+                        list="faq-category-options"
                         onChange={(event) => setCategory(event.target.value)}
                         placeholder="筛选问题类型"
                     />
-                </label>
-                <label>
-                    <span>状态</span>
-                    <select value={enabled} onChange={(event) => setEnabled(event.target.value as 'all' | 'true' | 'false')}>
+                </Field>
+                <Field label="状态">
+                    <select className="sp-select" value={enabled} onChange={(event) => setEnabled(event.target.value as 'all' | 'true' | 'false')}>
                         <option value="all">全部状态</option>
                         <option value="true">仅启用</option>
                         <option value="false">仅停用</option>
                     </select>
-                </label>
+                </Field>
             </div>
 
-            {error && <div className="reply-faq-config-error">{error}</div>}
-            {success && <div className="reply-faq-config-success">{success}</div>}
+            <datalist id="faq-category-options">{knownCategories.map(name => <option key={name} value={name} />)}</datalist>
+            {error && <div className="sp-notice is-error">{error}</div>}
+            {success && <div className="sp-notice is-ok">{success}</div>}
 
-            <div className="reply-faq-config-layout">
-                <aside className="reply-faq-config-list">
-                    <div className="reply-faq-config-list-header">
-                        <div>
-                            <strong>{selectedAccount?.externalCode || selectedAccount?.email || '业务线'}</strong>
-                            <span>{loading ? '加载中...' : `${items.length} 条话术`}</span>
-                        </div>
+            <div className="faq-layout">
+                <aside className="faq-list" aria-label="话术列表">
+                    <div className="faq-list-head">
+                        <span>{reordering ? '正在保存顺序…' : canReorder ? '按回复弹窗中的顺序排列，拖动可调整' : isFiltered ? '按回复弹窗中的顺序排列，清除筛选后可拖动调整' : '按回复弹窗中的顺序排列'}</span>
                     </div>
-                    <div className="reply-faq-config-list-body">
-                        {items.map(item => (
-                            <button
-                                key={item.id}
-                                className={`reply-faq-config-list-item ${workspace.selectedId === item.id ? 'active' : ''}`}
-                                onClick={() => applyEditSelection(item)}
-                                type="button"
-                            >
-                                <div className="reply-faq-config-list-item-top">
+                    {items.map((item, index) => (
+                        <button
+                            key={item.id}
+                            className={`faq-item${workspace.selectedId === item.id ? ' is-active' : ''}${dragId === item.id ? ' is-dragging' : ''}${dropTarget?.index === index ? (dropTarget.after ? ' is-drop-after' : ' is-drop-before') : ''}${canReorder ? ' can-drag' : ''}`}
+                            onClick={() => applyEditSelection(item)}
+                            type="button"
+                            draggable={canReorder}
+                            title={canReorder ? '拖动调整顺序，或按 Alt + 上/下方向键' : undefined}
+                            onDragStart={(event) => { setDragId(item.id); event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', String(item.id)); }}
+                            onDragOver={(event) => {
+                                if (dragId === null) return;
+                                event.preventDefault();
+                                const rect = event.currentTarget.getBoundingClientRect();
+                                const after = event.clientY > rect.top + rect.height / 2;
+                                if (dropTarget?.index !== index || dropTarget.after !== after) setDropTarget({ index, after });
+                            }}
+                            onDrop={(event) => {
+                                event.preventDefault();
+                                if (dragId !== null && dropTarget) moveItem(dragId, dropTarget.index + (dropTarget.after ? 1 : 0));
+                                setDragId(null);
+                                setDropTarget(null);
+                            }}
+                            onDragEnd={() => { setDragId(null); setDropTarget(null); }}
+                            onKeyDown={(event) => {
+                                if (!canReorder || !event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+                                event.preventDefault();
+                                moveItem(item.id, event.key === 'ArrowUp' ? index - 1 : index + 2);
+                            }}
+                        >
+                            <span className="faq-item-index" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span>
+                            <span className="faq-item-body">
+                                <span className="faq-item-top">
                                     <strong>{item.title}</strong>
-                                    <span className={item.enabled ? 'enabled' : 'disabled'}>
-                                        {item.enabled ? '启用' : '停用'}
-                                    </span>
-                                </div>
-                                <div className="reply-faq-config-list-item-meta">
-                                    {item.category || '未分类'} · 排序 {item.sortOrder}
-                                </div>
-                                <p>{formatReplyFaqSnippet(getReplyFaqBody(item), 64)}</p>
-                            </button>
-                        ))}
-                        {!loading && items.length === 0 && (
-                            <div className="reply-faq-config-empty">当前筛选下暂无 FAQ</div>
-                        )}
-                    </div>
+                                    <StatusDot tone={item.enabled ? 'ok' : 'off'}>{item.enabled ? '启用' : '停用'}</StatusDot>
+                                </span>
+                                <span className="faq-item-meta">{item.category || '未分类'}</span>
+                                <span className="faq-item-snippet">{formatReplyFaqSnippet(getReplyFaqBody(item), 64)}</span>
+                            </span>
+                            {canReorder && <GripVertical className="faq-item-grip" size={14} aria-hidden="true" />}
+                        </button>
+                    ))}
+                    {!loading && items.length === 0 && (
+                        <div className="sp-empty">当前筛选下暂无 FAQ</div>
+                    )}
                 </aside>
 
-                <section className="reply-faq-config-editor">
-                    <div className="reply-faq-config-panel-header">
-                        <div>
+                <section className="faq-editor">
+                    <div className="faq-editor-head">
+                        <div className="faq-editor-title">
                             <strong>{isCreateMode ? '新增 FAQ' : isEditMode ? '编辑 FAQ' : '选择或新增 FAQ'}</strong>
                             <span>
                                 {isCreateMode && '正在创建新话术'}
@@ -376,28 +476,32 @@ export default function ReplyFaqConfig({ accounts }: ReplyFaqConfigProps) {
                                 {workspace.mode === 'idle' && '从左侧选择话术，或点击新增 FAQ'}
                             </span>
                         </div>
-                        <div className="reply-faq-config-panel-tools">
+                        <div className="faq-editor-tools">
                             {detailTab === 'edit' && workspace.mode !== 'idle' && (
-                                <label className={`reply-faq-config-status-switch ${form.enabled ? 'enabled' : 'disabled'}`}>
+                                <label className="sp-switch">
                                     <input
                                         type="checkbox"
                                         checked={form.enabled}
                                         onChange={(event) => setForm(prev => ({ ...prev, enabled: event.target.checked }))}
                                     />
-                                    <span aria-hidden="true" />
-                                    <strong>{form.enabled ? '启用' : '停用'}</strong>
+                                    <span className="sp-switch-track" aria-hidden="true" />
+                                    <span>{form.enabled ? '启用' : '停用'}</span>
                                 </label>
                             )}
-                            <div className="reply-faq-config-tabs">
+                            <div className="faq-tabs" role="tablist" aria-label="FAQ 详情">
                                 <button
-                                    className={detailTab === 'edit' ? 'active' : ''}
+                                    className="faq-tab"
+                                    role="tab"
+                                    aria-selected={detailTab === 'edit'}
                                     onClick={() => setDetailTab('edit')}
                                     type="button"
                                 >
                                     编辑
                                 </button>
                                 <button
-                                    className={detailTab === 'history' ? 'active' : ''}
+                                    className="faq-tab"
+                                    role="tab"
+                                    aria-selected={detailTab === 'history'}
                                     onClick={() => setDetailTab('history')}
                                     disabled={!canViewHistory}
                                     type="button"
@@ -411,95 +515,109 @@ export default function ReplyFaqConfig({ accounts }: ReplyFaqConfigProps) {
 
                     {detailTab === 'edit' ? (
                         <>
-                            <div className="reply-faq-config-form">
-                                <label>
-                                    <span>标题</span>
+                            <div className="faq-form">
+                                <Field label="标题">
                                     <input
+                                        className="sp-input faq-title-input"
                                         type="text"
                                         value={form.title}
                                         onChange={(event) => setForm(prev => ({ ...prev, title: event.target.value }))}
                                         placeholder="例如：退款婉拒首次回复"
                                     />
-                                </label>
-                                <label>
-                                    <span>问题类型</span>
+                                </Field>
+                                <div className="faq-meta-row">
+                                    <Field label="问题类型">
+                                        <input
+                                            className="sp-input"
+                                            type="text"
+                                            value={form.category}
+                                            list="faq-category-options"
+                                            onChange={(event) => setForm(prev => ({ ...prev, category: event.target.value }))}
+                                            placeholder="例如：退款"
+                                        />
+                                    </Field>
+                                    <Field label="关键词">
+                                        <input
+                                            className="sp-input"
+                                            type="text"
+                                            value={form.keywords}
+                                            onChange={(event) => setForm(prev => ({ ...prev, keywords: event.target.value }))}
+                                            placeholder="逗号分隔"
+                                        />
+                                    </Field>
+                                    {isCreateMode ? (
+                                        <Field label="放在列表">
+                                            <select
+                                                className="sp-select"
+                                                value={form.sortOrder === '0' ? 'top' : 'bottom'}
+                                                onChange={(event) => setForm(prev => ({ ...prev, sortOrder: event.target.value === 'top' ? '0' : String(lastSortOrder + 1) }))}
+                                            >
+                                                <option value="top">最前面</option>
+                                                <option value="bottom">最后面</option>
+                                            </select>
+                                        </Field>
+                                    ) : (
+                                        <Field label="位置" hint={selectedIndex >= 0 ? '在左侧列表拖动调整' : undefined}>
+                                            <span className="faq-position">
+                                                {selectedIndex >= 0 ? <>第 <b>{selectedIndex + 1}</b> 条</> : '—'}
+                                            </span>
+                                        </Field>
+                                    )}
+                                </div>
+                                <div className="faq-body-field">
+                                    <Field label="话术内容">
+                                        <textarea
+                                            className="sp-textarea"
+                                            value={form.body}
+                                            onChange={(event) => setForm(prev => ({ ...prev, body: event.target.value }))}
+                                            placeholder="填写可直接插入回复框的话术"
+                                            rows={14}
+                                        />
+                                    </Field>
+                                </div>
+                                <Field label="本次变更说明">
                                     <input
-                                        type="text"
-                                        value={form.category}
-                                        onChange={(event) => setForm(prev => ({ ...prev, category: event.target.value }))}
-                                        placeholder="例如：退款"
-                                    />
-                                </label>
-                                <label>
-                                    <span>关键词</span>
-                                    <input
-                                        type="text"
-                                        value={form.keywords}
-                                        onChange={(event) => setForm(prev => ({ ...prev, keywords: event.target.value }))}
-                                        placeholder="逗号分隔"
-                                    />
-                                </label>
-                                <label>
-                                    <span>排序</span>
-                                    <input
-                                        type="number"
-                                        value={form.sortOrder}
-                                        onChange={(event) => setForm(prev => ({ ...prev, sortOrder: event.target.value }))}
-                                        placeholder="0"
-                                    />
-                                </label>
-                                <label className="reply-faq-config-body-field">
-                                    <span>话术内容</span>
-                                    <textarea
-                                        value={form.body}
-                                        onChange={(event) => setForm(prev => ({ ...prev, body: event.target.value }))}
-                                        placeholder="填写可直接插入回复框的话术"
-                                        rows={14}
-                                    />
-                                </label>
-                                <label className="reply-faq-config-summary-field">
-                                    <span>本次变更说明</span>
-                                    <input
+                                        className="sp-input"
                                         type="text"
                                         value={form.changeSummary}
                                         onChange={(event) => setForm(prev => ({ ...prev, changeSummary: event.target.value }))}
                                         placeholder="可选，例如：修正退款话术"
                                     />
-                                </label>
+                                </Field>
                             </div>
-                            <div className="reply-faq-config-actions">
+                            <div className="faq-actions">
                                 {isEditMode && selectedItem && (
-                                    <button className="reply-faq-config-danger" onClick={handleDelete} disabled={saving} type="button">
-                                        <Trash2 size={16} />
+                                    <button className="sp-btn is-danger faq-delete" onClick={handleDelete} disabled={saving} type="button">
+                                        <Trash2 size={15} />
                                         删除
                                     </button>
                                 )}
-                                <button className="reply-faq-config-secondary" onClick={handleNew} disabled={saving} type="button">
+                                <button className="sp-btn" onClick={handleNew} disabled={saving} type="button">
                                     重新新建
                                 </button>
-                                <button className="reply-faq-config-primary" onClick={handleSave} disabled={saving} type="button">
-                                    <Save size={16} />
+                                <button className="sp-btn is-primary" onClick={handleSave} disabled={saving} type="button">
+                                    <Save size={15} />
                                     {saving ? '保存中...' : isCreateMode ? '创建 FAQ' : '保存修改'}
                                 </button>
                             </div>
                         </>
                     ) : (
-                        <div className="reply-faq-config-history-body">
+                        <div className="faq-history">
                             {revisions.map(revision => (
-                                <div key={revision.id} className="reply-faq-config-history-item">
-                                    <div className="reply-faq-config-history-top">
-                                        <strong>v{revision.revision}</strong>
-                                        <span>{formatRevisionType(revision.changeType)}</span>
+                                <div key={revision.id} className="faq-rev">
+                                    <div className="faq-rev-main">
+                                        <div className="faq-rev-top">
+                                            <strong>v{revision.revision}</strong>
+                                            <span>{formatRevisionType(revision.changeType)}</span>
+                                            <small>{revision.actor?.displayName || '未知'} · {new Date(revision.createdAt).toLocaleString('zh-CN')}</small>
+                                        </div>
+                                        {revision.changeSummary && (
+                                            <div className="faq-rev-summary">{revision.changeSummary}</div>
+                                        )}
                                     </div>
-                                    <div className="reply-faq-config-history-meta">
-                                        {revision.actor?.displayName || '未知'} · {new Date(revision.createdAt).toLocaleString('zh-CN')}
-                                    </div>
-                                    {revision.changeSummary && (
-                                        <div className="reply-faq-config-history-summary">{revision.changeSummary}</div>
-                                    )}
                                     {revision.revision !== revisions[0]?.revision && (
                                         <button
-                                            className="reply-faq-config-secondary history"
+                                            className="sp-btn"
                                             onClick={() => handleRollback(revision)}
                                             disabled={saving}
                                             type="button"
@@ -510,14 +628,23 @@ export default function ReplyFaqConfig({ accounts }: ReplyFaqConfigProps) {
                                     )}
                                 </div>
                             ))}
-                            {historyLoading && <div className="reply-faq-config-empty">历史加载中...</div>}
+                            {historyLoading && <div className="sp-empty">历史加载中...</div>}
                             {!historyLoading && revisions.length === 0 && (
-                                <div className="reply-faq-config-empty">选择 FAQ 后可查看版本历史</div>
+                                <div className="sp-empty">选择 FAQ 后可查看版本历史</div>
                             )}
                         </div>
                     )}
                 </section>
             </div>
-        </section>
+
+            {copyModalOpen && selectedAccount && (
+                <ReplyFaqCopyModal
+                    accounts={accounts}
+                    targetAccount={selectedAccount}
+                    onClose={() => setCopyModalOpen(false)}
+                    onCopied={handleCopied}
+                />
+            )}
+        </div>
     );
 }

@@ -1,19 +1,17 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
-import { Zap, TrendingUp, BarChart3, Database, RefreshCw } from 'lucide-react';
-import {
-    AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer,
-} from 'recharts';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
+import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { DataPageTop, Hero, RankList, SectionLabel, StackBar } from './dataPage/DataPage';
+import { chartTooltip, formatCount, formatShare } from './dataPage/format';
 
-/* ────────────────────── 常量 ────────────────────── */
-
-// Token 数量格式化
+/** Compact token count: 1.2M, 34.5K. */
 const fmt = (n: number): string => {
-    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-    return String(n);
+    const short = (value: number, unit: string) => `${value.toFixed(1).replace(/\.0$/, '')}${unit}`;
+    if (n >= 1_000_000) return short(n / 1_000_000, 'M');
+    if (n >= 1_000) return short(n / 1_000, 'K');
+    return String(Math.round(n));
 };
 
-// 功能场景中文映射
 const LABELS: Record<string, string> = {
     translation: '翻译',
     translation_subject: '标题翻译',
@@ -23,487 +21,190 @@ const LABELS: Record<string, string> = {
     chat: '聊天',
     polish: '润色',
     thread_summary: '线程摘要',
+    knowledge_answer: '知识库问答',
+    knowledge_edit: '知识库更新',
+    knowledge_gap: '知识库缺口整理',
+    reply_suggestion: 'AI 建议回复',
 };
+const label = (feature: string) => LABELS[feature] || feature;
 
-// 时间筛选选项（24小时在前）
 const TIME_OPTIONS = [
-    { label: '24小时', value: 1 },
-    { label: '7天', value: 7 },
-    { label: '30天', value: 30 },
+    { label: '24 小时', value: 1 },
+    { label: '7 天', value: 7 },
+    { label: '30 天', value: 30 },
     { label: '全部', value: 365 },
 ];
 
-/**
- * 从 CSS 变量读取主题感知的数据可视化颜色
- * 适配 Obsidian 黑金 / White 白金 双主题
- */
-function getThemeColors(): Record<string, string> {
-    const style = getComputedStyle(document.documentElement);
-    const rgb = (v: string, fb: string) => {
-        const val = style.getPropertyValue(v).trim();
-        return val ? `rgb(${val})` : fb;
-    };
-    return {
-        translation: rgb('--accent-blue-rgb', '#4facfe'),
-        translation_subject: rgb('--accent-blue-rgb', '#4facfe'),
-        translation_body: '#5bc0eb',
-        spam_filter: rgb('--accent-orange-rgb', '#f39c12'),
-        analytics: rgb('--accent-green-rgb', '#43e97b'),
-        chat: rgb('--accent-gold', '#c5a059'),
-        polish: rgb('--accent-purple-rgb', '#a18cd1'),
-        thread_summary: '#f093fb',
-    };
-}
+// Ink-and-accent palette: the largest feature takes the accent, the rest step through quiet hues.
+const PALETTE = ['var(--accent)', 'oklch(70% 0.10 268)', 'oklch(68% 0.11 60)', 'oklch(62% 0.09 160)', 'oklch(66% 0.10 320)', 'oklch(72% 0.08 220)',
+    'oklch(60% 0.06 30)', 'oklch(78% 0.06 100)', 'oklch(55% 0.03 268)', 'oklch(82% 0.02 68)'];
 
-/* ────────────────────── 类型 ────────────────────── */
-
+const stageNames: Record<string, string> = { issues: '提取问题', draft: '起草', classify: '分类', answer: '回答',
+    body_chunk: '正文分块', plain: '文本翻译', paragraph: '逐段翻译', markers: '分段校准', grouping: '归类', edit: '编辑',
+    shadow_translation: '评估前翻译', shadow_judge: '质量评估' };
+const sourceNames: Record<string,string> = { actual: '提供商返回', estimated: '估算', unknown: '用量未知' };
 interface TokenSummary {
-    totals: {
-        totalTokens: number;
-        promptTokens: number;
-        completionTokens: number;
-        callCount: number;
-    };
-    byFeature: Array<{
-        feature: string;
-        totalTokens: number;
-        callCount: number;
-    }>;
-    byModel: Array<{
-        model: string;
-        providerId: string;
-        feature: string;
-        totalTokens: number;
-        promptTokens: number;
-        completionTokens: number;
-        callCount: number;
-    }>;
-    dailyTrend: Array<{
-        date: string;
-        feature: string;
-        totalTokens: number;
-        callCount: number;
-    }>;
+    providers?: string[];
+    byStage?: Array<{providerId:string | null; feature:string; stage:string | null; usageSource:string | null;
+        callCount:number; totalTokens:number; durationMs:number | null; queueWaitMs:number | null; fallbackCount:number}>;
+    totals: { totalTokens: number; promptTokens: number; completionTokens: number; callCount: number };
+    byFeature: Array<{ feature: string; totalTokens: number; callCount: number }>;
+    byModel: Array<{ model: string; providerId: string; feature: string; totalTokens: number; promptTokens: number; completionTokens: number; callCount: number }>;
+    dailyTrend: Array<{ date: string; feature: string; totalTokens: number; callCount: number }>;
 }
-
-interface TooltipPayloadEntry {
-    dataKey?: string | number;
-    value?: string | number;
-}
-
-interface CustomTooltipProps {
-    active?: boolean;
-    payload?: TooltipPayloadEntry[];
-    label?: string | number;
-    colors: Record<string, string>;
-}
-
-type TrendRow = {
-    date: string;
-    total: number;
-} & Record<string, string | number>;
-
-/* ────────────────────── 子组件 ────────────────────── */
-
-// 自定义 Tooltip — 暗色玻璃风格
-const CustomTooltip = ({ active, payload, label, colors }: CustomTooltipProps) => {
-    if (!active || !payload?.length) return null;
-    return (
-        <div style={{
-            background: 'var(--chart-tooltip-bg, rgba(23,23,23,0.95))',
-            border: '1px solid var(--chart-tooltip-border, rgba(255,255,255,0.1))',
-            borderRadius: '8px',
-            padding: '10px 14px',
-            boxShadow: 'var(--chart-tooltip-shadow, 0 8px 32px rgba(0,0,0,0.4))',
-            fontSize: '12px',
-        }}>
-            <div style={{ color: 'var(--text-muted)', marginBottom: '6px' }}>{label}</div>
-            {payload.map((entry) => {
-                const dataKey = String(entry.dataKey || '');
-                return (
-                <div key={dataKey} style={{
-                    display: 'flex', justifyContent: 'space-between', gap: '16px',
-                    color: colors[dataKey] || 'var(--text-secondary)',
-                    lineHeight: '20px',
-                }}>
-                    <span>{LABELS[dataKey] || dataKey}</span>
-                    <span style={{ fontWeight: 600 }}>{fmt(Number(entry.value) || 0)}</span>
-                </div>
-                );
-            })}
-        </div>
-    );
-};
-
-/* ────────────────────── 主组件 ────────────────────── */
 
 export default function TokenUsageModule() {
     const [data, setData] = useState<TokenSummary | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
+    const [provider, setProvider] = useState('');
     const [days, setDays] = useState(1);
-    const [colors, setColors] = useState<Record<string, string>>(getThemeColors);
-
-    // 监听主题切换
-    useEffect(() => {
-        const obs = new MutationObserver(() => setColors(getThemeColors()));
-        obs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-        return () => obs.disconnect();
-    }, []);
+    const [loadedDays, setLoadedDays] = useState(1);
+    const fetchSeqRef = useRef(0);
 
     const fetchData = useCallback(async () => {
+        const fetchSeq = fetchSeqRef.current + 1;
+        fetchSeqRef.current = fetchSeq;
+        const requestedDays = days;
         setLoading(true);
         setError(null);
         try {
-            const token = localStorage.getItem('token');
-            const res = await fetch(`/api/token-usage/summary?days=${days}`, {
-                headers: { 'Authorization': `Bearer ${token}` },
-            });
+            const res = await fetch(`/api/token-usage/summary?days=${requestedDays}${provider ? '&providerId=' + encodeURIComponent(provider) : ''}`, { headers: { Authorization: `Bearer ${localStorage.getItem('token')}` } });
             if (!res.ok) throw new Error('获取数据失败');
-            setData(await res.json());
+            const json = await res.json();
+            if (fetchSeq !== fetchSeqRef.current) return;
+            setData(json);
+            setLoadedDays(requestedDays);
         } catch (err: unknown) {
+            if (fetchSeq !== fetchSeqRef.current) return;
             setError(err instanceof Error ? err.message : '获取数据失败');
         } finally {
-            setLoading(false);
+            if (fetchSeq === fetchSeqRef.current) setLoading(false);
         }
-    }, [days]);
+    }, [days, provider]);
 
-    useEffect(() => { fetchData(); }, [fetchData]);
+    useEffect(() => { void fetchData(); }, [fetchData]);
 
-    // 按日期聚合趋势数据
-    const trendData = useMemo(() => {
-        if (!data?.dailyTrend?.length) return [];
-        const map = new Map<string, TrendRow>();
-        for (const item of data.dailyTrend) {
-            // 小时粒度: "2026-03-24 14:00" → "14:00"；日粒度: "2026-03-24" → "03-24"
-            const dateShort = item.date.includes(' ')
-                ? item.date.split(' ')[1]    // 小时粒度：取 "HH:00"
-                : item.date.substring(5);     // 日粒度：取 "MM-DD"
-            if (!map.has(item.date)) map.set(item.date, { date: dateShort, total: 0 });
+    const features = useMemo(() => [...(data?.byFeature || [])].sort((a, b) => b.totalTokens - a.totalTokens), [data]);
+    const colorOf = useMemo(() => {
+        const map = new Map(features.map((item, index) => [item.feature, PALETTE[index % PALETTE.length]]));
+        return (feature: string) => map.get(feature) || PALETTE[PALETTE.length - 1];
+    }, [features]);
+
+    // One row per day (or hour for 24 小时), one stacked series per feature.
+    const trend = useMemo(() => {
+        const map = new Map<string, Record<string, number | string>>();
+        for (const item of data?.dailyTrend || []) {
+            const short = item.date.includes(' ') ? item.date.split(' ')[1] : item.date.substring(5);
+            if (!map.has(item.date)) map.set(item.date, { date: short });
             const row = map.get(item.date)!;
-            row[item.feature] = Number(item.totalTokens) || 0;
-            row.total += Number(item.totalTokens) || 0;
+            row[item.feature] = (Number(row[item.feature]) || 0) + (Number(item.totalTokens) || 0);
         }
-        return Array.from(map.values());
+        return [...map.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, row]) => row);
     }, [data]);
 
-    const features = useMemo(() => {
-        if (!data?.byFeature?.length) return [];
-        return data.byFeature.map(f => f.feature);
-    }, [data]);
+    const tools = <>
+        <select aria-label="服务商" className="dp-tool" value={provider} onChange={e => setProvider(e.target.value)}>
+            <option value="">全部服务商</option>
+            {[...new Set([...(data?.providers || []), provider])].filter(Boolean).map(id => <option key={id} value={id}>{id}</option>)}
+        </select>
+        {TIME_OPTIONS.map(option => <button key={option.value} type="button" className="dp-tool" aria-pressed={loadedDays === option.value}
+            disabled={loading && days === option.value} onClick={() => setDays(option.value)}>{option.label}</button>)}
+        <button type="button" className="dp-tool" title="刷新" aria-label="刷新" disabled={loading} onClick={() => void fetchData()}>
+            <RefreshCw size={13} className={loading ? 'spinning' : undefined} /></button>
+    </>;
+    const period = TIME_OPTIONS.find(option => option.value === loadedDays)?.label || `${loadedDays} 天`;
 
-    // 场景分布数据（降序排列）
-    const breakdownData = useMemo(() => {
-        if (!data?.byFeature?.length) return [];
-        return [...data.byFeature]
-            .sort((a, b) => b.totalTokens - a.totalTokens)
-            .map(f => ({
-                name: LABELS[f.feature] || f.feature,
-                tokens: f.totalTokens,
-                feature: f.feature,
-            }));
-    }, [data]);
-
-    /* ── 状态渲染 ── */
-
-    if (loading) {
-        return (
-            <div className="module-loading">
-                <RefreshCw className="spinning" size={20} />
-                <span>加载 Token 统计数据...</span>
-            </div>
-        );
-    }
-
-    if (error) {
-        return (
-            <div className="module-error">
-                <p>{error}</p>
-                <button onClick={fetchData} className="retry-btn">重试</button>
-            </div>
-        );
-    }
-
+    if (loading && !data) return <div className="dp"><DataPageTop title="Token 消耗" tools={tools} /><p className="dp-empty">加载 Token 统计数据…</p></div>;
+    if (error) return <div className="dp"><DataPageTop title="Token 消耗" tools={tools} /><p className="dp-empty">{error} <button type="button" className="dp-link" onClick={() => void fetchData()}>重试</button></p></div>;
     if (!data || data.totals.callCount === 0) {
-        return (
-            <div className="analytics-module">
-                <div className="analytics-header">
-                    <h2><Zap size={18} /> Token 消耗</h2>
-                </div>
-                <div className="empty-state">
-                    <Zap size={40} style={{ opacity: 0.2 }} />
-                    <p>暂无 Token 使用记录</p>
-                    <p style={{ fontSize: 'var(--font-sm)', color: 'var(--text-muted)' }}>
-                        系统将在 AI 调用后自动记录消耗
-                    </p>
-                </div>
-            </div>
-        );
+        return <div className="dp"><DataPageTop title="Token 消耗" meta={period} tools={tools} /><p className="dp-empty">这段时间没有 Token 使用记录。系统会在每次 AI 调用后自动记录。</p></div>;
     }
 
-    const effectiveDays = days === 365 ? Math.max(1, data.totals.callCount > 0 ? days : 1) : days;
+    const { totals } = data;
+    const effectiveDays = Math.max(1, loadedDays === 365 ? new Set(data.dailyTrend.map(item => item.date.slice(0, 10))).size : loadedDays);
+    const top = features[0];
+    const busiest = [...features].sort((a, b) => b.callCount - a.callCount)[0];
+    const models = [...data.byModel].sort((a, b) => b.totalTokens - a.totalTokens);
 
-    return (
-        <div className="analytics-module">
+    return <div className="dp fade-in">
+        <DataPageTop title="Token 消耗" meta={loadedDays === 1 ? '最近 24 小时，按小时' : `最近 ${period}，按天`} tools={tools} />
 
-            {/* ━━ 标题栏 ━━ */}
-            <div className="analytics-header">
-                <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <Zap size={18} style={{ color: 'var(--accent-gold)' }} />
-                    Token 消耗
-                </h2>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    {/* 分段筛选器 */}
-                    <div className="token-time-selector">
-                        {TIME_OPTIONS.map(opt => (
-                            <button
-                                key={opt.value}
-                                className={`token-time-btn ${days === opt.value ? 'active' : ''}`}
-                                onClick={() => setDays(opt.value)}
-                            >
-                                {opt.label}
-                            </button>
-                        ))}
-                    </div>
-                    <button
-                        onClick={fetchData}
-                        className="token-refresh-btn"
-                        title="刷新"
-                    >
-                        <RefreshCw size={14} />
-                    </button>
-                </div>
+        <Hero value={fmt(totals.totalTokens)} unit="Token">
+            共调用 AI <b>{formatCount(totals.callCount)}</b> 次，平均每次 <b>{fmt(totals.totalTokens / Math.max(1, totals.callCount))}</b>
+            {loadedDays > 1 && <>，日均 <b>{fmt(totals.totalTokens / effectiveDays)}</b></>}。
+            {top && <>用得最多的是 <b>{label(top.feature)}</b>，占 <b>{formatShare(top.totalTokens, totals.totalTokens)}</b>；</>}
+            {busiest && <>调用最频繁的是 <b>{label(busiest.feature)}</b>（{formatCount(busiest.callCount)} 次）。</>}
+        </Hero>
+
+        <section className="dp-section">
+            <SectionLabel title="消耗趋势" meta={`${features.length} 个功能，按消耗量叠加`} />
+            <div className="dp-chart">
+                <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={trend} margin={{ top: 8, right: 4, left: -8, bottom: 0 }}>
+                        <CartesianGrid vertical={false} stroke="var(--dp-line)" />
+                        <XAxis dataKey="date" tickLine={false} axisLine={false} fontSize={12} stroke="var(--dp-muted)" minTickGap={20} />
+                        <YAxis tickLine={false} axisLine={false} fontSize={12} stroke="var(--dp-muted)" tickFormatter={fmt} width={56} />
+                        <Tooltip {...chartTooltip} formatter={(value, name) => [fmt(Number(value) || 0), label(String(name))]} />
+                        {[...features].reverse().map(item => <Area key={item.feature} type="monotone" dataKey={item.feature} stackId="tokens"
+                            stroke={colorOf(item.feature)} strokeWidth={1.2} fill={colorOf(item.feature)} fillOpacity={0.55} isAnimationActive={false} />)}
+                    </AreaChart>
+                </ResponsiveContainer>
             </div>
+        </section>
 
-            {/* ━━ KPI 卡片 ━━ */}
-            <section className="analytics-section" style={{ paddingTop: '4px' }}>
-                <div className="kpi-grid-container" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
-                    <div className="kpi-card-item data-card">
-                        <div className="kpi-label">总消耗</div>
-                        <div className="kpi-value-group">
-                            <span className="kpi-value" style={{ color: 'var(--accent-gold)' }}>
-                                {fmt(data.totals.totalTokens)}
-                            </span>
-                        </div>
-                        <div className="kpi-secondary-row">
-                            <span style={{ fontSize: 'var(--font-xs)', color: 'var(--text-muted)' }}>
-                                输入 {fmt(data.totals.promptTokens)} · 输出 {fmt(data.totals.completionTokens)}
-                            </span>
-                        </div>
-                    </div>
-                    <div className="kpi-card-item data-card">
-                        <div className="kpi-label">调用次数</div>
-                        <div className="kpi-value-group">
-                            <span className="kpi-value">{data.totals.callCount.toLocaleString()}</span>
-                        </div>
-                        <div className="kpi-secondary-row" style={{ display: 'flex', flexWrap: 'wrap', gap: '2px 8px' }}>
-                            {data.byFeature
-                                .slice()
-                                .sort((a, b) => b.callCount - a.callCount)
-                                .map(f => (
-                                    <span key={f.feature} style={{
-                                        fontSize: 'var(--font-xs)',
-                                        color: colors[f.feature] || 'var(--text-muted)',
-                                        whiteSpace: 'nowrap',
-                                    }}>
-                                        {LABELS[f.feature] || f.feature} {f.callCount}
-                                    </span>
-                                ))
-                            }
-                        </div>
-                    </div>
-                    <div className="kpi-card-item data-card">
-                        <div className="kpi-label">日均消耗</div>
-                        <div className="kpi-value-group">
-                            <span className="kpi-value">{fmt(Math.round(data.totals.totalTokens / effectiveDays))}</span>
-                        </div>
-                        <div className="kpi-secondary-row">
-                            <span style={{ fontSize: 'var(--font-xs)', color: 'var(--text-muted)' }}>
-                                均 {fmt(Math.round(data.totals.totalTokens / Math.max(1, data.totals.callCount)))} / 次
-                            </span>
-                        </div>
-                    </div>
-                </div>
+        <div className="dp-cols is-even">
+            <section className="dp-section">
+                <SectionLabel title="哪些功能最耗 Token" meta={`共 ${fmt(totals.totalTokens)}`} />
+                <ul className="dp-rank dp-rank-tokens">{features.map((item, index) => <li key={item.feature}>
+                    <em>{String(index + 1).padStart(2, '0')}</em>
+                    <span className="dp-rank-name">{label(item.feature)}</span>
+                    <i style={{ width: `${item.totalTokens / Math.max(1, top?.totalTokens || 1) * 100}%`, background: colorOf(item.feature), opacity: 1 }} />
+                    <b>{fmt(item.totalTokens)}</b>
+                    <small>{formatShare(item.totalTokens, totals.totalTokens)}</small>
+                </li>)}</ul>
             </section>
-
-            {/* ━━ 消耗趋势 ━━ */}
-            <section className="analytics-section">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-                    <h3 className="section-title" style={{ margin: 0 }}>
-                        <TrendingUp size={15} style={{ marginRight: '6px', color: 'var(--text-muted)' }} />
-                        消耗趋势
-                    </h3>
-                    {/* 图例放右侧 */}
-                    <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-                        {features.map(f => (
-                            <div key={f} style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: 'var(--font-xs)', color: 'var(--text-muted)' }}>
-                                <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: colors[f] || '#888', flexShrink: 0 }} />
-                                {LABELS[f] || f}
-                            </div>
-                        ))}
-                    </div>
-                </div>
-                <div style={{ width: '100%', height: 240 }}>
-                    <ResponsiveContainer>
-                        <AreaChart data={trendData} margin={{ top: 5, right: 10, left: -10, bottom: 5 }}>
-                            <defs>
-                                {features.map(f => (
-                                    <linearGradient key={f} id={`tg-${f}`} x1="0" y1="0" x2="0" y2="1">
-                                        <stop offset="0%" stopColor={colors[f] || '#888'} stopOpacity={0.15} />
-                                        <stop offset="100%" stopColor={colors[f] || '#888'} stopOpacity={0.02} />
-                                    </linearGradient>
-                                ))}
-                            </defs>
-                            {/* 无网格线 */}
-                            <XAxis
-                                dataKey="date"
-                                tick={{ fontSize: 10, fill: 'var(--text-secondary)' }}
-                                axisLine={false}
-                                tickLine={false}
-                            />
-                            <YAxis
-                                tick={{ fontSize: 10, fill: 'var(--text-secondary)' }}
-                                tickFormatter={fmt}
-                                axisLine={false}
-                                tickLine={false}
-                                width={40}
-                            />
-                            <Tooltip content={<CustomTooltip colors={colors} />} />
-                            {features.map(f => (
-                                <Area
-                                    key={f}
-                                    type="monotone"
-                                    dataKey={f}
-                                    stackId="1"
-                                    stroke={colors[f] || '#888'}
-                                    strokeWidth={1.5}
-                                    fill={`url(#tg-${f})`}
-                                />
-                            ))}
-                        </AreaChart>
-                    </ResponsiveContainer>
-                </div>
-            </section>
-
-            {/* ━━ 场景分布 ━━ */}
-            <section className="analytics-section">
-                <h3 className="section-title">
-                    <BarChart3 size={15} style={{ marginRight: '6px', color: 'var(--text-muted)' }} />
-                    场景分布
-                </h3>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', padding: '4px 0' }}>
-                    {breakdownData.map(item => {
-                        const maxTokens = breakdownData[0]?.tokens || 1;
-                        const pct = Math.max(3, (item.tokens / maxTokens) * 100);
-                        return (
-                            <div key={item.feature} style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                                <span style={{
-                                    width: '64px', flexShrink: 0,
-                                    fontSize: 'var(--font-sm)', color: 'var(--text-secondary)',
-                                    textAlign: 'right',
-                                }}>
-                                    {item.name}
-                                </span>
-                                <div style={{
-                                    flex: 1, height: '4px', borderRadius: '2px',
-                                    background: 'var(--border-subtle)',
-                                    overflow: 'hidden',
-                                }}>
-                                    <div style={{
-                                        width: `${pct}%`, height: '100%',
-                                        borderRadius: '2px',
-                                        background: colors[item.feature] || '#888',
-                                        transition: 'width 0.6s ease-out',
-                                    }} />
-                                </div>
-                                <span style={{
-                                    width: '48px', flexShrink: 0, textAlign: 'right',
-                                    fontSize: 'var(--font-sm)', color: 'var(--text-secondary)',
-                                }}>
-                                    {fmt(item.tokens)}
-                                </span>
-                            </div>
-                        );
-                    })}
-                </div>
-            </section>
-
-            {/* ━━ 模型明细 ━━ */}
-            <section className="analytics-section">
-                <h3 className="section-title">
-                    <Database size={15} style={{ marginRight: '6px', color: 'var(--text-muted)' }} />
-                    模型明细
-                </h3>
-                <div className="modern-table-wrapper">
-                    <table className="modern-table">
-                        <thead>
-                            <tr>
-                                <th>模型</th>
-                                <th>场景</th>
-                                <th className="text-right">次数</th>
-                                <th className="text-right">输入</th>
-                                <th className="text-right">输出</th>
-                                <th className="text-right">总计</th>
-                                <th className="text-right">占比</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {data.byModel.map((row, idx) => {
-                                const pct = data.totals.totalTokens > 0
-                                    ? Math.round((row.totalTokens / data.totals.totalTokens) * 100) : 0;
-                                const color = colors[row.feature] || '#888';
-                                return (
-                                    <tr key={idx}>
-                                        <td>
-                                            <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{row.model || '未知'}</span>
-                                        </td>
-                                        <td>
-                                            <span style={{
-                                                fontSize: 'var(--font-xs)',
-                                                padding: '2px 8px',
-                                                borderRadius: '9999px',
-                                                background: `${color}18`,
-                                                color: color,
-                                                whiteSpace: 'nowrap',
-                                            }}>
-                                                {LABELS[row.feature] || row.feature}
-                                            </span>
-                                        </td>
-                                        <td className="text-right">{row.callCount.toLocaleString()}</td>
-                                        <td className="text-right">{fmt(row.promptTokens)}</td>
-                                        <td className="text-right">{fmt(row.completionTokens)}</td>
-                                        <td className="text-right" style={{ fontWeight: 600 }}>{fmt(row.totalTokens)}</td>
-                                        <td className="text-right">
-                                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '6px' }}>
-                                                <div style={{
-                                                    width: '36px', height: '3px', borderRadius: '1.5px',
-                                                    background: 'var(--border-subtle)',
-                                                    overflow: 'hidden',
-                                                }}>
-                                                    <div style={{
-                                                        width: `${pct}%`, height: '100%',
-                                                        background: color,
-                                                        borderRadius: '1.5px',
-                                                        transition: 'width 0.4s ease-out',
-                                                    }} />
-                                                </div>
-                                                <span style={{
-                                                    fontSize: 'var(--font-xs)',
-                                                    color: 'var(--text-muted)',
-                                                    minWidth: '28px',
-                                                    textAlign: 'right',
-                                                }}>
-                                                    {pct}%
-                                                </span>
-                                            </div>
-                                        </td>
-                                    </tr>
-                                );
-                            })}
-                        </tbody>
-                    </table>
-                </div>
+            <section className="dp-section">
+                <SectionLabel title="调用次数" meta={`共 ${formatCount(totals.callCount)} 次`} />
+                <RankList items={[...features].sort((a, b) => b.callCount - a.callCount).map(item => ({ key: item.feature, label: label(item.feature), value: item.callCount }))} total={totals.callCount} />
+                <div style={{ marginTop: 32 }}><SectionLabel title="输入与输出" meta="输出通常更贵" /></div>
+                <StackBar items={[
+                    { key: 'prompt', label: '输入（发给 AI 的内容）', value: totals.promptTokens, color: 'var(--dp-c2)' },
+                    { key: 'completion', label: '输出（AI 写出的内容）', value: totals.completionTokens, color: 'var(--dp-c1)' },
+                ]} />
             </section>
         </div>
-    );
+
+        <section className="dp-section" style={{ marginTop: 'clamp(28px, 4vh, 52px)' }}>
+            {!!data.byStage?.length && <>
+                <SectionLabel title="业务阶段" meta="总量包含估算，历史记录按原口径保留" />
+                <div style={{ overflowX: 'auto', marginBottom: 30 }}><table className="dp-table">
+                    <thead><tr>{['服务商','功能','阶段','用量来源','调用','备用','平均等待','平均耗时','Token'].map(name => <th key={name}>{name}</th>)}</tr></thead>
+                    <tbody>{data.byStage.map((row,i) => <tr key={i}>
+                        <td>{row.providerId || '未记录'}</td><td>{label(row.feature)}</td>
+                        <td>{row.stage ? stageNames[row.stage] || label(row.stage) : '未细分'}</td>
+                        <td>{sourceNames[row.usageSource || ''] || '未细分'}</td><td>{formatCount(row.callCount)}</td>
+                        <td>{row.usageSource ? row.fallbackCount : '—'}</td>
+                        <td>{row.queueWaitMs == null ? '—' : row.queueWaitMs + ' ms'}</td>
+                        <td>{row.durationMs == null ? '—' : row.durationMs + ' ms'}</td>
+                        <td>{row.usageSource === 'unknown' ? '—' : fmt(row.totalTokens)}</td>
+                    </tr>)}</tbody>
+                </table></div>
+            </>}
+            <SectionLabel title="模型明细" meta={`${models.length} 条`} />
+            <div style={{ overflowX: 'auto' }}>
+                <table className="dp-table">
+                    <thead><tr><th>服务商</th><th>模型</th><th>功能</th><th className="is-num">调用</th><th className="is-num">Token</th><th>占总量</th><th className="is-num">输出占比</th></tr></thead>
+                    <tbody>{models.map((row, index) => <tr key={`${row.providerId}-${row.model}-${row.feature}-${index}`}>
+                        <td>{row.providerId || '未记录'}</td><td>{row.model || '未知模型'}</td>
+                        <td><span className="dp-swatch" style={{ background: colorOf(row.feature) }} />{label(row.feature)}</td>
+                        <td className="is-num">{formatCount(row.callCount)}</td>
+                        <td className="is-num">{fmt(row.totalTokens)}</td>
+                        <td><span className="dp-meter"><i style={{ width: `${row.totalTokens / Math.max(1, totals.totalTokens) * 100}%` }} /></span>{formatShare(row.totalTokens, totals.totalTokens, 1)}</td>
+                        <td className="is-num">{formatShare(row.completionTokens, row.totalTokens)}</td>
+                    </tr>)}</tbody>
+                </table>
+            </div>
+        </section>
+    </div>;
 }

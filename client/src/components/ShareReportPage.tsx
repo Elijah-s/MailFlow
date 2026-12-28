@@ -1,7 +1,11 @@
-import React, { useState, useEffect } from 'react';
-import { Loader2, Calendar, BarChart3, FileText, Activity, CheckCircle2, XCircle, Ban, Scale } from 'lucide-react';
-import DOMPurify from 'dompurify';
+import { useState, useEffect, useMemo } from 'react';
+import { AlertTriangle, Clock3, Loader2 } from 'lucide-react';
+import { DataPageTop, Hero, SectionLabel } from './dataPage/DataPage';
+import CategoryStatsTable, { type OverallDedupe } from './dataPage/CategoryStatsTable';
+import { formatCount, formatShare } from './dataPage/format';
+import './dataPage/ReportMarkdown.css';
 import { marked } from 'marked';
+import { sanitizeAnalysisMarkdownHtml } from '../utils/sanitizeHtml';
 import './ShareReportPage.css';
 
 interface ReportData {
@@ -55,6 +59,7 @@ interface ReportData {
                 retentionRate: string;
             };
         }[];
+        overallDedupe?: OverallDedupe | null;
         kpi?: { totalEmails: number; change: string; avgDaily: number; peakDay: string };
         currentTotal?: number;
         previousTotal?: number;
@@ -62,6 +67,7 @@ interface ReportData {
     } | null;
     analysis: string;
     model: string;
+    shareExpiresAt?: string | null;
     createdAt: string;
     updatedAt: string;
 }
@@ -69,10 +75,7 @@ interface ReportData {
 function renderMarkdown(markdown: string): string {
     if (!markdown) return '';
     const html = marked.parse(markdown, { async: false }) as string;
-    return DOMPurify.sanitize(html, {
-        ADD_TAGS: ['span'],
-        ADD_ATTR: ['class']
-    });
+    return sanitizeAnalysisMarkdownHtml(html);
 }
 
 function formatDateTime(value?: string | null): string {
@@ -91,7 +94,7 @@ export default function ShareReportPage() {
     // 从URL获取token
     const getTokenFromUrl = () => {
         const path = window.location.pathname;
-        const match = path.match(/\/share\/([a-zA-Z0-9]+)/);
+        const match = path.match(/\/share\/([A-Za-z0-9_-]+)/);
         return match ? match[1] : null;
     };
 
@@ -104,6 +107,8 @@ export default function ShareReportPage() {
 
     // 获取报告数据
     useEffect(() => {
+        const controller = new AbortController();
+
         const fetchReport = async () => {
             const shareToken = getTokenFromUrl();
             if (!shareToken) {
@@ -119,14 +124,34 @@ export default function ShareReportPage() {
                     headers['Authorization'] = `Bearer ${authToken}`;
                 }
 
-                const res = await fetch(`/api/analytics/share/${shareToken}`, { headers });
+                const res = await fetch(`/api/analytics/share/${shareToken}`, {
+                    headers,
+                    signal: controller.signal,
+                });
+                if (controller.signal.aborted) return;
+
                 if (!res.ok) {
-                    if (res.status === 401) {
+                    let errorCode: string | null = null;
+                    try {
+                        const errBody = await res.json();
+                        if (errBody && typeof errBody.code === 'string') {
+                            errorCode = errBody.code;
+                        }
+                    } catch {
+                        // ignore parse error
+                    }
+                    if (res.status === 401 || errorCode === 'AUTH_REQUIRED') {
                         setError('登录已过期，请重新登录后再打开此链接');
                     } else if (res.status === 403) {
-                        setError('当前账号无权查看此报告');
-                    } else if (res.status === 404) {
-                        setError('报告不存在或链接已失效');
+                        if (errorCode === 'ANALYTICS_ACCOUNT_SCOPE_DENIED') {
+                            setError('您没有该业务线邮箱的报表查看权限，请联系管理员授权');
+                        } else if (errorCode === 'AUTH_PERMISSION_DENIED') {
+                            setError('您没有数据分析报表查看权限，请联系管理员授权');
+                        } else {
+                            setError('您没有查看此报告的权限，请联系管理员确认授权');
+                        }
+                    } else if (res.status === 404 || errorCode === 'SHARE_LINK_UNAVAILABLE') {
+                        setError('该分享链接不存在、已过期、已被撤销，或您无权查看该业务线报表。如需继续查看，请登录系统在「数据分析 → 历史报告」中核对，或联系管理员确认权限/重新生成分享链接。');
                     } else {
                         setError('获取报告失败');
                     }
@@ -134,235 +159,84 @@ export default function ShareReportPage() {
                     return;
                 }
                 const data = await res.json();
-                setReport(data);
+                if (!controller.signal.aborted) {
+                    setReport(data);
+                }
             } catch (err) {
+                if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
                 console.error('Fetch report error:', err);
                 setError('网络错误，请稍后重试');
             } finally {
-                setLoading(false);
+                if (!controller.signal.aborted) {
+                    setLoading(false);
+                }
             }
         };
 
-        fetchReport();
+        void fetchReport();
+        return () => { controller.abort(); };
     }, []);
 
-    // 格式化日期
-    const formatDate = (dateStr: string) => {
-        const date = new Date(dateStr);
-        return date.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' });
-    };
+    // The model sometimes opens with "基于您提供的……"; the report body starts at its first heading.
+    const analysis = useMemo(
+        () => (report?.analysis ? report.analysis.replace(/^基于您提供的[^\n]*\n+/, '') : ''),
+        [report?.analysis],
+    );
+    const analysisHtml = useMemo(() => (analysis ? renderMarkdown(analysis) : ''), [analysis]);
 
-    if (loading) {
-        return (
-            <div className="share-page">
-                <div className="share-loading">
-                    <Loader2 size={32} className="spinning" />
-                    <span>加载中...</span>
-                </div>
-            </div>
-        );
-    }
+    const formatDate = (dateStr: string) => dateStr.slice(0, 10).replaceAll('-', '/');
 
-    if (error) {
-        return (
-            <div className="share-page">
-                <div className="share-error">
-                    <FileText size={48} />
-                    <h2>无法访问报告</h2>
-                    <p>{error}</p>
-                </div>
-            </div>
-        );
-    }
+    if (loading) return <div className="sr-page"><div className="dp sr"><p className="dp-empty"><Loader2 size={14} className="spinning" /> 加载中…</p></div></div>;
+    if (error) return <div className="sr-page"><div className="dp sr"><DataPageTop title="无法打开报告" /><p className="sr-error">{error}</p></div></div>;
+    if (!report) return null;
 
-    if (!report) {
-        return null;
-    }
-
-    // 从cAPI返回数据中提取KPI和分类统计
     const reportData = report.reportData;
     const categoryStats = reportData?.categoryStats || [];
-    type CategoryStat = NonNullable<NonNullable<ReportData['reportData']>['categoryStats']>[number];
-    const shouldShowDedupeStats = (dedupeStats?: CategoryStat['dedupeStats']) =>
-        !!dedupeStats && ((dedupeStats.currentRepeatSenderCount || 0) > 0 || (dedupeStats.currentExtraRepeatEmails || 0) > 0);
+    const current = reportData?.currentTotal ?? report.snapshotMeta?.baseline?.currentTotal ?? reportData?.kpi?.totalEmails ?? null;
+    const previous = reportData?.previousTotal ?? report.snapshotMeta?.baseline?.previousTotal ?? null;
+    const changeRate = reportData?.changeRate || reportData?.kpi?.change || '';
+    const changeNumber = parseFloat(String(changeRate).replace(/[^-0-9.]/g, ''));
+    const stale = report.staleness?.isStale;
 
-    return (
-        <div className="share-page">
-            {/* Header */}
-            <header className="share-header">
-                <div className="header-brand">
-                    <BarChart3 size={24} />
-                    <span>数据分析报告</span>
-                </div>
-            </header>
+    return <div className="sr-page"><article className="dp sr">
+        <DataPageTop title={`${report.accountLabel} 周度问题分析报告`} meta={`${formatDate(report.dateRangeStart)} – ${formatDate(report.dateRangeEnd)}`} />
 
-            {/* Main Content */}
-            <main className="share-content">
-                {/* Report Meta */}
-                <div className="report-meta">
-                    <h1>{report.accountLabel} 周度问题分析报告</h1>
-                    <div className="meta-info">
-                        <span className="meta-item">
-                            <Calendar size={14} />
-                            {formatDate(report.dateRangeStart)} ~ {formatDate(report.dateRangeEnd)}
-                        </span>
-                    </div>
-                </div>
+        {current !== null && <Hero value={formatCount(current)} unit="封来信">
+            {previous !== null && <>上一周期 <b>{formatCount(previous)}</b> 封</>}
+            {changeRate && <>，变化 <b className={changeNumber > 0 ? 'is-up' : changeNumber < 0 ? 'is-down' : undefined}>{changeRate}</b></>}
+            {previous !== null || changeRate ? '。' : ''}
+            {categoryStats[0] && <>来信最多的是 <b>{categoryStats[0].displayName || categoryStats[0].category}</b>（{formatCount(categoryStats[0].current)} 封，占 {formatShare(categoryStats[0].current, current || 0)}）。</>}
+        </Hero>}
 
-                <section className={`share-snapshot-banner ${report.staleness?.isStale ? 'stale' : 'fresh'}`}>
-                    <div className="share-snapshot-banner-title">
-                        这是生成于 {formatDateTime(report.snapshotMeta?.generatedAt || report.createdAt)} 的历史快照
-                    </div>
-                    <div className="share-snapshot-banner-text">
-                        {report.staleness?.isStale ? (
-                            <>
-                                当前周期快照 {report.staleness.snapshotCurrentTotal ?? '-'} 封，实时 {report.staleness.liveCurrentTotal ?? '-'} 封；
-                                对比周期快照 {report.staleness.snapshotPreviousTotal ?? '-'} 封，实时 {report.staleness.livePreviousTotal ?? '-'} 封。
-                                {report.staleness.lastDataChangeAt ? ` 最后一次相关数据变更时间 ${formatDateTime(report.staleness.lastDataChangeAt)}。` : ''}
-                            </>
-                        ) : (
-                            <>当前实时统计与该历史快照一致。</>
-                        )}
-                    </div>
-                </section>
+        <p className={`sr-note ${stale ? 'is-stale' : ''}`}>
+            {stale ? <AlertTriangle size={14} /> : <Clock3 size={14} />}
+            <span>这是 {formatDateTime(report.snapshotMeta?.generatedAt || report.createdAt)} 保存的快照。
+                {stale
+                    ? ` 之后数据有变化：本期快照 ${report.staleness?.snapshotCurrentTotal ?? '-'} 封，现在 ${report.staleness?.liveCurrentTotal ?? '-'} 封；对比期快照 ${report.staleness?.snapshotPreviousTotal ?? '-'} 封，现在 ${report.staleness?.livePreviousTotal ?? '-'} 封。${report.staleness?.lastDataChangeAt ? `最后一次变化在 ${formatDateTime(report.staleness.lastDataChangeAt)}。` : ''}`
+                    : ' 与当前实时统计一致。'}</span>
+        </p>
 
+        {categoryStats.length > 0 && <section className="dp-section sr-block">
+            <SectionLabel title="问题类型" meta="按本期来信量排序，人数按发件人去重" />
+            <CategoryStatsTable
+                rows={categoryStats}
+                total={{
+                    current: current ?? 0,
+                    previous: previous ?? 0,
+                    changeRate,
+                    overall: reportData?.overallDedupe,
+                }}
+                limit={10}
+            />
+        </section>}
 
-                {/* Section 2: Category Stats */}
-                {categoryStats.length > 0 && (
-                    <section className="report-section">
-                        <h2>问题类型统计</h2>
-                        <div className="category-table-wrapper">
-                            <table className="category-table">
-                                <thead>
-                                    <tr>
-                                        <th style={{ width: '40%' }}>问题类型</th>
-                                        <th style={{ width: '20%' }}>本周</th>
-                                        <th style={{ width: '20%' }}>上周</th>
-                                        <th style={{ width: '20%' }}>变化</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    {categoryStats.slice(0, 10).map((cat, idx) => {
-                                        const changeStr = cat.changeRate || cat.change || '0%';
-                                        // 变化率数据可能带箭头前缀（↑/↓/→），用箭头或数值判断涨跌
-                                        const changeClass = changeStr.includes('↑') ? 'up'
-                                            : changeStr.includes('↓') ? 'down'
-                                                : parseFloat(changeStr.replace(/[^-0-9.]/g, '')) > 0 ? 'up'
-                                                    : parseFloat(changeStr.replace(/[^-0-9.]/g, '')) < 0 ? 'down' : '';
-                                        return (
-                                            <React.Fragment key={idx}>
-                                                <tr>
-                                                    <td>{cat.displayName || cat.category}</td>
-                                                    <td className="number">{cat.current}</td>
-                                                    <td className="number">{cat.previous}</td>
-                                                    <td className={`change ${changeClass}`}>
-                                                        {cat.changeRate || cat.change || '0%'}
-                                                    </td>
-                                                </tr>
-                                                {shouldShowDedupeStats(cat.dedupeStats) && (() => {
-                                                    const dedupe = cat.dedupeStats!;
-                                                    return (
-                                                    <tr className="retention-stats-row dedupe-stats-row">
-                                                        <td colSpan={4}>
-                                                            <div className="analytics-dedupe-note">
-                                                                <div className="analytics-dedupe-note-head">
-                                                                    <span className="analytics-dedupe-note-kicker">去重口径</span>
-                                                                    <div className="analytics-dedupe-note-summary">
-                                                                        本周 <strong>{dedupe.currentUniqueSenders}</strong> 位用户贡献 <strong>{cat.current}</strong> 封邮件，
-                                                                        其中 <strong>{dedupe.currentRepeatSenderCount}</strong> 位用户重复跟进，
-                                                                        额外产生 <strong>{dedupe.currentExtraRepeatEmails}</strong> 封重复邮件。
-                                                                    </div>
-                                                                </div>
-                                                                <div className="analytics-dedupe-note-metrics">
-                                                                    <span className="analytics-dedupe-pill">
-                                                                        去重用户 <strong>{dedupe.currentUniqueSenders}</strong> 人
-                                                                    </span>
-                                                                    <span className="analytics-dedupe-pill">
-                                                                        重复来信 <strong>{dedupe.currentRepeatSenderCount}</strong> 人
-                                                                    </span>
-                                                                    <span className="analytics-dedupe-pill">
-                                                                        额外重复 <strong>{dedupe.currentExtraRepeatEmails}</strong> 封
-                                                                    </span>
-                                                                </div>
-                                                                <div className="analytics-dedupe-note-foot">
-                                                                    上周去重 <strong>{dedupe.previousUniqueSenders}</strong> 人；
-                                                                    本周有 <strong>{dedupe.currentEmailsFromRepeatSenders}</strong> 封邮件来自重复来信用户。
-                                                                </div>
-                                                            </div>
-                                                        </td>
-                                                    </tr>
-                                                    );
-                                                })()}
-                                                {cat.retentionStats && (
-                                                    <tr className="retention-stats-row">
-                                                        <td colSpan={4}>
-                                                            <div className="retention-stats-content">
-                                                                <div className="retention-main">
-                                                                    <Activity size={16} className="retention-icon-svg" />
-                                                                    <span className="retention-label">挽留率</span>
-                                                                    <span className={`retention-rate-badge ${parseFloat(cat.retentionStats.retentionRate) >= 70 ? 'good' : parseFloat(cat.retentionStats.retentionRate) >= 50 ? 'normal' : 'poor'}`}>
-                                                                        {cat.retentionStats.retentionRate}
-                                                                    </span>
-                                                                </div>
-                                                                <div className="retention-divider"></div>
-                                                                <div className="retention-stats-group">
-                                                                    <span className="retention-stat success">
-                                                                        <CheckCircle2 size={14} />
-                                                                        成功 <strong>{cat.retentionStats.retainedUsers}</strong> 人
-                                                                    </span>
-                                                                    <span className="retention-stat fail">
-                                                                        <XCircle size={14} />
-                                                                        失败 <strong>{cat.retentionStats.lostUsers}</strong> 人
-                                                                    </span>
-                                                                    <span className="retention-stat excluded" title="首封邮件即表示争议退款的用户，不计入挽留率计算">
-                                                                        <Ban size={14} />
-                                                                        排除 <strong>{cat.retentionStats.directDisputeUsers}</strong> 人
-                                                                    </span>
-                                                                </div>
-                                                                <div className="retention-divider"></div>
-                                                                <div className="retention-summary">
-                                                                    <span className="summary-label">
-                                                                        <Scale size={14} style={{ marginRight: 4, display: 'inline-block', verticalAlign: 'text-bottom' }} />
-                                                                        统计口径
-                                                                    </span>
-                                                                    <span className="summary-value">
-                                                                        <strong>{cat.retentionStats.totalUsers}</strong> 用户 / <strong>{cat.current}</strong> 封邮件
-                                                                    </span>
-                                                                </div>
-                                                            </div>
-                                                        </td>
-                                                    </tr>
-                                                )}
-                                            </React.Fragment>
-                                        );
-                                    })}
-                                </tbody>
-                            </table>
-                        </div>
-                    </section>
-                )}
+        {analysisHtml && <section className="dp-section sr-block sr-report">
+            <div className="analysis-markdown" dangerouslySetInnerHTML={{ __html: analysisHtml }} />
+        </section>}
 
-                {/* Section 3 & 4: AI Analysis */}
-                {report.analysis && (() => {
-                    // 过滤掉开头的说明文字（"基于您提供的..."这行）
-                    let cleanedAnalysis = report.analysis;
-                    const introPattern = /^基于您提供的[^\n]*\n+/;
-                    cleanedAnalysis = cleanedAnalysis.replace(introPattern, '');
-                    return (
-                        <section className="report-section analysis-section">
-                            <div
-                                className="analysis-content"
-                                dangerouslySetInnerHTML={{ __html: renderMarkdown(cleanedAnalysis) }}
-                            />
-                        </section>
-                    );
-                })()}
-            </main>
-
-            {/* Footer */}
-            <footer className="share-footer">
-                <span>生成时间: {new Date(report.createdAt).toLocaleString('zh-CN')}</span>
-            </footer>
-        </div>
-    );
+        <p className="sr-footer">
+            生成于 {new Date(report.createdAt).toLocaleString('zh-CN')}
+            {report.shareExpiresAt ? ` · 分享有效期至 ${formatDateTime(report.shareExpiresAt)}` : ''}
+        </p>
+    </article></div>;
 }

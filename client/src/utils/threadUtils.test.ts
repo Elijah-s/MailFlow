@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import type { Email } from '../api/client';
 import { getLatestIncomingEmail, extractLatestVisibleBody } from './threadUtils';

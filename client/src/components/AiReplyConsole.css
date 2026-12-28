@@ -1,0 +1,39 @@
+.ai-reply-console { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; overflow-y: auto; background: var(--bg-panel); color: var(--text-primary); font-size: var(--font-base); }
+.ai-reply-console button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; font: inherit; cursor: pointer; }
+.ai-reply-console button:disabled { opacity: .45; cursor: not-allowed; }
+.arc-header { display: flex; align-items: center; gap: 28px; min-height: 60px; padding: 12px 24px; border-bottom: 1px solid var(--border-subtle); }
+.arc-header h1 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 18px; font-weight: 600; }
+.arc-header h1 svg { color: var(--accent); }
+.arc-tabs, .arc-segment { display: inline-flex; gap: 3px; padding: 3px; border-radius: 8px; background: var(--bg-root); }
+.arc-tabs button, .arc-segment button { padding: 6px 14px; border: 0; border-radius: 6px; background: transparent; color: var(--text-secondary); }
+.arc-tabs button[aria-selected="true"], .arc-segment button[aria-pressed="true"] { background: var(--bg-panel); color: var(--text-primary); box-shadow: 0 1px 3px color-mix(in srgb, var(--text-primary) 8%, transparent); }
+.arc-section { width: 100%; max-width: 1600px; margin: 0 auto; padding: 22px 28px 40px; }
+.arc-toolbar { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.arc-hint { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.7; }
+.arc-section > .arc-hint { margin-bottom: 16px; }
+.arc-stats { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 1px; margin: 20px 0; border: 1px solid var(--border-subtle); border-radius: 10px; overflow: hidden; background: var(--border-subtle); }
+.arc-stats > div { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; background: var(--bg-panel); }
+.arc-stats small { color: var(--text-muted); font-size: 12px; }
+.arc-stats strong { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.arc-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.arc-table th { padding: 8px 10px; border-bottom: 1px solid var(--border-subtle); color: var(--text-muted); font-size: 12px; font-weight: 500; text-align: left; white-space: nowrap; }
+.arc-table td { padding: 10px; border-bottom: 1px solid var(--border-subtle); font-variant-numeric: tabular-nums; }
+.arc-table td:first-child { color: var(--text-secondary); }
+.arc-mailboxes { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--border-subtle); }
+.arc-mailboxes li { display: flex; align-items: center; gap: 16px; padding: 12px 4px; border-bottom: 1px solid var(--border-subtle); }
+.arc-mailbox { flex: 1; overflow-wrap: anywhere; }
+.arc-cap { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 12px; }
+.arc-cap input { width: 72px; padding: 4px 8px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--bg-core); color: var(--text-primary); font: inherit; }
+.arc-cap input:focus { outline: 0; border-color: var(--accent); }
+.ai-reply-console .arc-switch { position: relative; width: 34px; height: 20px; padding: 0; border: 0; border-radius: 10px; background: var(--border-strong); }
+.arc-switch i { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--bg-panel); box-shadow: 0 1px 2px color-mix(in srgb, var(--text-primary) 20%, transparent); }
+.ai-reply-console .arc-switch[aria-checked="true"] { background: var(--accent); }
+.arc-switch[aria-checked="true"] i { left: 16px; }
+.arc-banner { margin: 0 0 14px; padding: 10px 12px; border-radius: 8px; background: color-mix(in srgb, var(--status-warning) 9%, transparent); color: color-mix(in srgb, var(--status-warning) 80%, var(--text-primary)); font-size: 12px; }
+.arc-error { margin: 12px 24px; color: var(--status-error); font-size: 12px; }
+.arc-section .arc-error { margin: 12px 0; }
+.arc-muted { display: flex; align-items: center; gap: 6px; margin: 20px 0; color: var(--text-muted); font-size: 12px; }
+.arc-spin { animation: arc-rotate 1s linear infinite; }
+@keyframes arc-rotate { to { transform: rotate(360deg); } }
+@media (max-width: 900px) { .arc-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .arc-table { display: block; overflow-x: auto; } .arc-section { padding: 16px; } }
+@media (prefers-reduced-motion: reduce) { .arc-spin { animation: none; } }

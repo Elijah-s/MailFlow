@@ -9,7 +9,7 @@ interface ProfileSettingsProps {
         id: number;
         username: string;
         displayName: string;
-        role: 'superadmin' | 'admin' | 'agent';
+        role: 'superadmin' | 'agent';
         department?: 'operations' | 'support' | 'agent';
         avatar?: string | null;
     };

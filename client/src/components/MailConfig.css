@@ -1,577 +1,64 @@
-/* MailConfig.css - Mail Account Configuration Styles */
-
-/* Two-column layout container */
-.system-config-container {
-    flex: 1;
-    overflow-y: auto;
-    box-sizing: border-box;
-    width: 100%;
-    padding: clamp(16px, 2vw, 32px);
-    background-color: var(--bg-core);
-}
-
-.config-two-columns {
-    display: grid;
-    grid-template-columns: minmax(420px, 0.95fr) minmax(520px, 1.05fr);
-    gap: clamp(16px, 1.5vw, 24px);
-    width: 100%;
-    min-height: calc(100vh - 64px);
-    box-sizing: border-box;
-}
-
-.config-column {
-    background: var(--bg-sidebar);
-    border: 1px solid var(--border-subtle);
-    border-radius: 16px;
-    padding: clamp(18px, 1.5vw, 24px);
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    min-width: 0;
-}
-
-/* Responsive: stack on smaller screens */
-@media (max-width: 1180px) {
-    .config-two-columns {
-        grid-template-columns: 1fr;
-    }
-}
-
-/* Original container (kept for loading state) */
-.mail-config-container {
-    flex: 1;
-    overflow-y: auto;
-    padding: 48px;
-    background-color: var(--bg-core);
-}
-
-.loading-state {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    height: 400px;
-    gap: 16px;
-    color: var(--text-muted);
-}
-
-.config-header {
-    margin-bottom: 32px;
-}
-
-.config-header h1 {
-    font-size: var(--font-2xl);
-    font-weight: 600;
-    color: var(--text-primary);
-    margin-bottom: var(--space-sm);
-}
-
-.config-description {
-    font-size: var(--font-md);
-    color: var(--text-secondary);
-}
-
-.config-actions {
-    display: flex;
-    gap: 12px;
-    margin-bottom: 24px;
-}
-
-.btn-add-account {
-    display: flex;
-    align-items: center;
-    gap: var(--space-sm);
-    padding: var(--space-md) var(--space-2xl);
-    background: linear-gradient(135deg, var(--accent-gold), var(--accent-gold-dim));
-    border: none;
-    border-radius: 8px;
-    color: var(--accent-contrast);
-    font-size: var(--font-md);
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.2s ease;
-}
-
-.btn-add-account:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 6px 20px var(--accent-gold-glow);
-}
-
-.btn-sync-all {
-    display: flex;
-    align-items: center;
-    gap: var(--space-sm);
-    padding: var(--space-md) var(--space-2xl);
-    background-color: var(--bg-sidebar);
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-    color: var(--text-primary);
-    font-size: var(--font-md);
-    cursor: pointer;
-    transition: all 0.2s ease;
-}
-
-.btn-sync-all:hover:not(:disabled) {
-    border-color: var(--accent-gold);
-    background-color: var(--bg-hover);
-}
-
-.btn-sync-all:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-}
-
-/* Accounts List */
-.accounts-list {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    width: 100%;
-    min-width: 0;
-}
-
-.empty-accounts {
-    padding: 64px 20px;
-    text-align: center;
-    color: var(--text-muted);
-    border: 1px dashed var(--border-subtle);
-    border-radius: 12px;
-}
-
-.account-card {
-    background-color: var(--bg-sidebar);
-    border: 1px solid var(--border-subtle);
-    border-radius: 10px;
-    padding: 14px 16px;
-    transition: all 0.2s ease;
-}
-
-.account-card:hover {
-    border-color: var(--border-strong);
-}
-
-.account-main {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    min-width: 0;
-}
-
-.account-topline {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    min-width: 0;
-}
-
-.account-email {
-    min-width: 0;
-    flex: 1;
-    font-size: var(--font-md);
-    font-weight: 600;
-    color: var(--text-primary);
-    display: flex;
-    align-items: center;
-    gap: 10px;
-}
-
-.account-email-text {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.status-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-    padding: 3px 9px;
-    font-size: 11px;
-    border-radius: 4px;
-    font-weight: 500;
-}
-
-.status-badge.active {
-    background-color: rgba(46, 139, 87, 0.15);
-    color: var(--status-success);
-}
-
-.status-badge.inactive {
-    background-color: rgba(128, 128, 128, 0.15);
-    color: var(--text-muted);
-}
-
-.account-details {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-}
-
-.detail-row {
-    display: flex;
-    min-width: 0;
-    flex-direction: column;
-    gap: 3px;
-    padding: 8px 10px;
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-    background-color: var(--bg-core);
-    font-size: var(--font-sm);
-}
-
-.detail-label {
-    color: var(--text-muted);
-    font-size: 11px;
-    line-height: 1.2;
-}
-
-.detail-value {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text-secondary);
-    line-height: 1.35;
-}
-
-.account-actions {
-    display: flex;
-    flex-shrink: 0;
-    gap: 6px;
-}
-
-.btn-action {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-height: 34px;
-    padding: 7px 12px;
-    background-color: transparent;
-    border: 1px solid var(--border-subtle);
-    border-radius: 6px;
-    color: var(--text-secondary);
-    font-size: 12px;
-    cursor: pointer;
-    transition: all 0.2s ease;
-}
-
-.btn-action:hover:not(:disabled) {
-    background-color: var(--bg-hover);
-    border-color: var(--accent-gold);
-    color: var(--accent-gold);
-}
-
-.btn-action.danger:hover {
-    border-color: var(--status-error);
-    color: var(--status-error);
-}
-
-.btn-action:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-}
-
-@media (max-width: 760px) {
-    .system-config-container {
-        padding: 12px;
-    }
-
-    .config-column {
-        padding: 16px;
-        border-radius: 12px;
-    }
-
-    .config-actions,
-    .account-topline {
-        align-items: stretch;
-        flex-direction: column;
-    }
-
-    .account-actions {
-        width: 100%;
-    }
-
-    .btn-action {
-        justify-content: center;
-        flex: 1;
-    }
-
-    .account-details {
-        grid-template-columns: 1fr;
-    }
-}
-
-@media (min-width: 761px) and (max-width: 1380px) {
-    .account-details {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-}
-
-/* Modal Overlay */
-.modal-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background-color: rgba(0, 0, 0, 0.7);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 1000;
-}
-
-/* Modal Content */
-.modal-content {
-    background-color: var(--bg-panel);
-    border: 1px solid var(--border-strong);
-    border-radius: 12px;
-    padding: 32px;
-    width: 500px;
-    max-width: 90vw;
-    max-height: 80vh;
-    overflow-y: auto;
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
-}
-
-.modal-content h3 {
-    font-size: 18px;
-    font-weight: 500;
-    color: var(--text-primary);
-    margin-bottom: 24px;
-}
-
-/* Form Elements */
-.form-group {
-    margin-bottom: 20px;
-}
-
-.form-group:last-child {
-    margin-bottom: 0;
-}
-
-.form-group label {
-    display: block;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--text-primary);
-    margin-bottom: 8px;
-}
-
-.form-group input,
-.form-group select {
-    width: 100%;
-    padding: 10px 14px;
-    background-color: var(--bg-hover);
-    border: 1px solid var(--border-subtle);
-    border-radius: 6px;
-    color: var(--text-primary);
-    font-size: 14px;
-    font-family: inherit;
-    transition: all 0.2s ease;
-    box-sizing: border-box;
-}
-
-.form-group input:focus,
-.form-group select:focus {
-    outline: none;
-    border-color: var(--accent-gold);
-    background-color: var(--bg-active);
-}
-
-.form-group input::placeholder {
-    color: var(--text-muted);
-}
-
-.form-hint {
-    display: block;
-    font-size: 12px;
-    color: var(--text-muted);
-    margin-top: 6px;
-}
-
-/* Button Styles */
-.btn-cancel {
-    padding: 10px 20px;
-    border: 1px solid var(--border-subtle);
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 13px;
-    cursor: pointer;
-    transition: all 0.2s ease;
-}
-
-.btn-cancel:hover {
-    background-color: var(--bg-hover);
-    color: var(--text-primary);
-}
-
-.btn-save {
-    padding: 10px 20px;
-    background: linear-gradient(135deg, var(--accent-gold), var(--accent-gold-dim));
-    border: none;
-    border-radius: 6px;
-    color: var(--accent-contrast);
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.2s ease;
-}
-
-.btn-save:hover:not(:disabled) {
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px var(--accent-gold-glow);
-}
-
-.btn-save:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-    transform: none;
-}
-
-/* Modal Large Variant */
-.modal-content.large {
-    width: 600px;
-    max-width: 90vw;
-    max-height: 85vh;
-    display: flex;
-    flex-direction: column;
-}
-
-.modal-content.large h3 {
-    flex-shrink: 0;
-    margin-bottom: 20px;
-}
-
-.account-form {
-    flex: 1;
-    overflow-y: auto;
-    padding-right: 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 20px;
-}
-
-/* Custom scrollbar for form */
-.account-form::-webkit-scrollbar {
-    width: 6px;
-}
-
-.account-form::-webkit-scrollbar-track {
-    background: var(--bg-hover);
-    border-radius: 3px;
-}
-
-.account-form::-webkit-scrollbar-thumb {
-    background: var(--border-subtle);
-    border-radius: 3px;
-}
-
-.account-form::-webkit-scrollbar-thumb:hover {
-    background: var(--border-strong);
-}
-
-.form-row {
-    display: flex;
-    gap: 16px;
-}
-
-.form-row .form-group {
-    flex: 1;
-}
-
-.form-row .form-group.flex-1 {
-    flex: 1;
-}
-
-.form-row .form-group.flex-2 {
-    flex: 2;
-}
-
-.form-section-title {
-    font-size: 14px;
-    font-weight: 500;
-    color: var(--text-primary);
-    margin-top: 8px;
-    padding-bottom: 8px;
-    border-bottom: 1px solid var(--border-subtle);
-}
-
-.checkbox-group label {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    cursor: pointer;
-}
-
-.checkbox-group input[type="checkbox"] {
-    width: auto;
-    cursor: pointer;
-}
-
-.form-actions {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    margin-top: 8px;
-    padding-top: 20px;
-    border-top: 1px solid var(--border-subtle);
-    flex-shrink: 0;
-    background-color: var(--bg-panel);
-}
-
-.btn-test {
-    padding: 10px 20px;
-    background-color: var(--bg-hover);
-    border: 1px solid var(--border-subtle);
-    border-radius: 6px;
-    color: var(--text-primary);
-    font-size: 13px;
-    cursor: pointer;
-    transition: all 0.2s ease;
-}
-
-.btn-test:hover:not(:disabled) {
-    background-color: var(--bg-active);
-    border-color: var(--accent-gold);
-}
-
-.btn-test:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-}
-
-.test-result {
-    font-size: 13px;
-    padding: 8px 12px;
-    border-radius: 4px;
-}
-
-.test-result.success {
-    color: var(--accent-deep);
-    background-color: var(--accent-light);
-    border: 1px solid var(--accent-muted);
-}
-
-.test-result.error {
-    color: var(--status-error);
-    background-color: rgba(205, 92, 92, 0.15);
-}
-
-.spinning {
-    animation: spin 1s linear infinite;
-}
-
-@keyframes spin {
-    from {
-        transform: rotate(0deg);
-    }
-
-    to {
-        transform: rotate(360deg);
-    }
-}
+/* 邮箱配置: flat list + side sheet, built on the shared settings kit (settingsPage/) and data-page tokens. */
+
+.settings-mail .spinning { animation: mc-spin 1s linear infinite; }
+@keyframes mc-spin { to { transform: rotate(360deg); } }
+
+.settings-mail .mc-loading { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 80px 0; }
+.settings-mail .mc-loading p { margin: 0; }
+.settings-mail .mc-intro { margin: 0 0 14px; color: var(--dp-muted); font-size: 13px; }
+
+/* Mailbox rows */
+.settings-mail .mc-row { grid-template-columns: 96px minmax(0, 1.6fr) 84px minmax(0, 1.3fr) minmax(0, 1.1fr) 108px; }
+.settings-mail .mc-head { min-height: 0; padding: 8px 0; border-bottom: 1px solid var(--dp-line); color: var(--dp-muted); font-size: 12px; }
+.settings-mail .mc-head:hover { background: transparent; }
+.settings-mail .mc-hosts { display: grid; gap: 3px; min-width: 0; }
+.settings-mail .mc-hosts .sp-mono, .settings-mail .mc-signature { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-mail .mc-hosts em, .settings-mail .mc-signature em { margin-right: 6px; color: var(--dp-muted); font-size: 11px; font-style: normal; letter-spacing: .04em; }
+.settings-mail .mc-signature { min-width: 0; color: var(--dp-ink2); font-size: 13px; }
+.settings-mail .mc-head span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The signature caption only shows once the head row is hidden. */
+.settings-mail .mc-signature em { display: none; }
+
+@media (max-width: 1100px) {
+    .settings-mail .mc-head { display: none; }
+    .settings-mail .mc-row { grid-template-columns: 80px minmax(0, 1fr) 84px 108px; row-gap: 6px; align-items: start; }
+    .settings-mail .mc-row .mc-hosts { grid-column: 2 / 4; grid-row: 2; }
+    .settings-mail .mc-row .mc-signature { grid-column: 2 / 4; grid-row: 3; }
+    .settings-mail .mc-signature em { display: inline; }
+    .settings-mail .mc-row .sp-row-actions { grid-column: 4; grid-row: 1; }
+}
+@media (max-width: 640px) {
+    .settings-mail .mc-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .settings-mail .mc-row .sp-code { grid-column: 1; }
+    .settings-mail .mc-row .sp-row-main { grid-column: 1 / -1; grid-row: 2; }
+    .settings-mail .mc-row .sp-status { grid-column: 2; grid-row: 1; justify-self: end; }
+    .settings-mail .mc-row .mc-hosts, .settings-mail .mc-row .mc-signature { grid-column: 1 / -1; grid-row: auto; }
+    .settings-mail .mc-row .sp-row-actions { grid-column: 1 / -1; grid-row: auto; justify-content: flex-start; }
+}
+
+/* Account sheet */
+.settings-mail .mc-foot-cancel { margin-left: auto; }
+.sp-sheet-foot .sp-foot-note { display: inline-flex; align-items: center; gap: 4px; margin-right: 0; }
+.sp-sheet-foot .test-result.success { color: var(--status-success); }
+.sp-sheet-foot .test-result.error { color: var(--status-error); }
+.mc-sheet-content { outline: none; }
+.mc-sheet-content .sp-notice { margin-bottom: 14px; }
+.mc-sheet-content .signature-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 30px; }
+.mc-sheet-content .btn-restore-signature { height: 28px; padding: 0 8px; font-size: 12px; }
+.mc-sheet-content .signature-preview { display: flex; align-items: baseline; gap: 10px; padding: 6px 0 0; color: var(--dp-muted); font-size: 12px; }
+.mc-sheet-content .signature-preview strong { min-width: 0; overflow-wrap: anywhere; color: var(--dp-ink); font-size: 13px; font-weight: 600; }
+
+/* Restore removed mailbox */
+.mc-sheet-content .restore-account-panel { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 18px; padding: 10px 0 12px; border-top: 1px solid var(--dp-warn); border-bottom: 1px solid var(--dp-line); }
+.mc-sheet-content .restore-account-panel strong { color: var(--dp-warn); font-size: 13px; }
+.mc-sheet-content .restore-account-panel p { margin: 4px 0 0; color: var(--dp-ink2); font-size: 12px; line-height: 1.55; }
+.mc-sheet-content .restore-account-panel .sp-btn { flex-shrink: 0; }
+
+/* Removal dialog */
+.sp-dialog .remove-account-summary { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 0 12px; padding: 8px 0; border-top: 1px solid var(--dp-line); border-bottom: 1px solid var(--dp-line); }
+.sp-dialog .remove-account-email { min-width: 0; overflow-wrap: anywhere; font-size: 14px; font-weight: 600; }
+.sp-dialog .remove-account-copy p:last-child { margin-bottom: 0; }
+.sp-dialog .sp-notice { margin: 12px 0 0; }
+
+/* Keep the page top the same height when the 公告 tab hides the mailbox tools. */
+.settings-mail .dp-kicker { min-height: 32px; align-items: center; }

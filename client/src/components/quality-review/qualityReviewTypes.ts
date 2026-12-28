@@ -1,21 +1,12 @@
 import type { ReactNode } from 'react';
 import type {
     EmailCategory,
-    QualityReviewCase,
-    QualityReviewCaseDetail,
-    QualityReviewHandlerGroup,
-    QualityReviewOverviewResponse,
+    QualityReviewHandlerOption,
     QualityReviewReviewer,
-    QualityReviewResult,
-    QualityReviewScope,
-    QualityReviewSource,
-    QualityReviewStatsResponse,
-    QualityReviewStatus,
 } from '../../api/client';
 
-export type QualityReviewTab = 'workbench' | 'pool' | 'stats';
+export type QualityReviewTab = 'workbench' | 'details' | 'pool' | 'stats';
 export type ReviewerFilter = '' | 'unassigned' | string;
-export type ResultFilter = '' | QualityReviewResult;
 
 export interface DropdownOption {
     value: string;
@@ -28,49 +19,14 @@ export interface QualityReviewCenterProps {
     accountId: number | null;
     onOpenEmail?: (emailId: number, accountId: number) => void;
     readOnly?: boolean;
+    currentUserId?: number | null;
 }
 
 export interface QualityReviewReferenceData {
     categories: EmailCategory[];
     reviewers: QualityReviewReviewer[];
+    handlers?: QualityReviewHandlerOption[];
     categoriesLoading: boolean;
     categoriesError: string | null;
     getCategoryLabel: (value?: string | null) => string;
-}
-
-export interface CaseListState {
-    cases: QualityReviewCase[];
-    total: number;
-    page: number;
-    loading: boolean;
-}
-
-export interface CaseListFilters {
-    scope?: QualityReviewScope;
-    status?: QualityReviewStatus | '';
-    source?: QualityReviewSource | '';
-    category?: string;
-    reviewerFilter?: ReviewerFilter;
-    handlerGroup?: QualityReviewHandlerGroup;
-    result?: ResultFilter;
-    from?: string;
-    to?: string;
-}
-
-export interface DetailState {
-    detail: QualityReviewCaseDetail | null;
-    loading: boolean;
-    reviewStatus: QualityReviewStatus;
-    reviewResult: QualityReviewResult | '';
-    reviewNotes: string;
-}
-
-export interface OverviewState {
-    overview: QualityReviewOverviewResponse | null;
-    loading: boolean;
-}
-
-export interface StatsState {
-    stats: QualityReviewStatsResponse | null;
-    loading: boolean;
 }

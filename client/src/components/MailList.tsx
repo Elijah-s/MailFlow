@@ -1,12 +1,59 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { Component, createRef, useState, useEffect, useCallback, useLayoutEffect, useRef, type RefObject, type ReactNode } from 'react';
+import type { PageParams } from '../api/mail';
+import type { EmailsPage } from '../api/types/mail';
+import { fetchRange, hasNext, mergeRows, nextPage, type LoadKind, type PatchHandler } from './mailPages';
 import { Search as SearchIcon } from 'lucide-react';
 import { api } from '../api/client';
-import type { Email, SearchResult } from '../api/client';
-import { getMailRowTags } from '../utils/mailRowTags';
+import type { EmailListItem, SearchResult } from '../api/client';
+import MailListRow from './MailListRow';
+import MailListViewport from './MailListViewport';
 import './MailList.css';
 
+const emptyRows: EmailListItem[] = [];
+
+// Capture the first visible row before React changes the DOM, including updates from search props.
+class AnchoredRows extends Component<{ children: ReactNode; virtual: boolean; viewport: RefObject<MailListViewport | null> }> {
+    private transferId: number | null = null;
+    private body = createRef<HTMLDivElement>();
+
+    getSnapshotBeforeUpdate(prev: {virtual:boolean}) {
+        const body = this.body.current!;
+        const active = document.activeElement;
+        this.transferId = prev.virtual !== this.props.virtual && active instanceof HTMLElement && body.contains(active)
+            && active.dataset.emailId ? Number(active.dataset.emailId) : null;
+        if (body.querySelector('.mail-window')) return [];
+        const top = body.getBoundingClientRect().top;
+        const rows = [...body.querySelectorAll<HTMLElement>('[data-email-id]')];
+        const first = rows.findIndex(row => row.getBoundingClientRect().bottom > top);
+        if (first < 0) return [];
+        return [rows[first], rows[first + 1], rows[first - 1]].filter(Boolean).map(row => ({
+            row, offset: row.getBoundingClientRect().top - top,
+        }));
+    }
+
+    componentDidUpdate(_props: unknown, _state: unknown, anchors: ReturnType<AnchoredRows['getSnapshotBeforeUpdate']>) {
+        const body = this.body.current!;
+        if (this.transferId !== null) {
+            if (this.props.virtual) this.props.viewport.current?.restoreFocus(this.transferId);
+            else body.querySelector<HTMLElement>('[data-email-id="'+this.transferId+'"]')?.focus({preventScroll:true});
+            this.transferId = null;
+        }
+        const anchor = anchors.find(({ row }) => body.contains(row));
+        if (anchor) body.scrollTop += anchor.row.getBoundingClientRect().top - body.getBoundingClientRect().top - anchor.offset;
+    }
+
+    render() {
+        return <div className="mail-list-body" ref={this.body}>{this.props.children}</div>;
+    }
+}
+
 interface MailListProps {
-    onSelectEmail: (emailId: string) => void;
+    searchActive?: boolean;
+    searchError?: LoadKind | null;
+    retrySearch?: () => void;
+    listPatchRef?: RefObject<PatchHandler | null>;
+    currentUserId?: number;
+    onSelectEmail: (emailId: string, meta?: { userInitiated?: boolean }) => void;
     accountId?: number;
     folder?: string;
     lastUpdate?: number;
@@ -26,6 +73,7 @@ export default function MailList({
     lastUpdate,
     className = '',
     searchResults = null,
+    searchActive, searchError, retrySearch, listPatchRef, currentUserId,
     onLoadMoreSearchResults,
     searchLoadingMore = false,
     isMyTasks = false,
@@ -33,75 +81,99 @@ export default function MailList({
     externalSelectedId = null,
 }: MailListProps) {
     const [selectedId, setSelectedId] = useState<string | null>(null);
-    const [emails, setEmails] = useState<Email[]>([]);
-    const [totalCount, setTotalCount] = useState<number>(0);
-    const [loading, setLoading] = useState(true);
-    const [loadingMore, setLoadingMore] = useState(false);
-    const listBodyRef = useRef<HTMLDivElement | null>(null);
-
-    const PAGE_SIZE = 100;
-
-    // Determine if we're in search mode
-    const isSearchMode = searchResults !== null;
-
-    // Use search results if available, otherwise use loaded emails
-    const displayEmails = useMemo(
-        () => isSearchMode ? (searchResults?.results || []) : emails,
-        [emails, isSearchMode, searchResults]
-    );
-
-    const getRowTags = (email: Email) => {
-        const tags = getMailRowTags(email, { isMyTasks, isMyProcessed, isSearchMode });
-        // 角标不设数量上限：有多少显示多少（备注角标稳定展示）
-        // 容器溢出策略：.row-tags 不再裁切，由 row-subject 先被 ellipsis 压缩
-        return tags;
-    };
-
-    const loadFirstPage = useCallback(async () => {
-        const previousScrollTop = listBodyRef.current?.scrollTop ?? 0;
+    const [page, setPage] = useState<EmailsPage | null>(null);
+    const pageRef = useRef<EmailsPage | null>(null);
+    const [busy, setBusy] = useState<LoadKind | null>(null);
+    const [failure, setFailure] = useState<LoadKind | null>(null);
+    const controllerRef = useRef<AbortController | null>(null);
+    const isSearchMode = searchActive ?? searchResults !== null;
+    const displayed = isSearchMode ? searchResults : page;
+    const displayEmails = displayed?.results ?? emptyRows;
+    const error = isSearchMode ? searchError : failure;
+    const scope = JSON.stringify([accountId, folder, isMyTasks, isMyProcessed, isSearchMode, currentUserId]);
+    const publish = useCallback((value: EmailsPage | null) => {
+        pageRef.current = value;
+        setPage(value);
+    }, []);
+    const load = useCallback(async (kind: LoadKind) => {
+        const previous = pageRef.current;
+        if (kind === 'append' && (!previous || !hasNext(previous) || controllerRef.current)) return;
+        controllerRef.current?.abort();
+        const controller = new AbortController();
+        controllerRef.current = controller;
+        const { signal } = controller;
+        const fetchPage = (params: PageParams, prior?: EmailsPage) => {
+            const options = { signal, previous: prior };
+            if (isMyTasks) return api.getMyTasksPage(params, options);
+            if (isMyProcessed) return api.getMyProcessedPage(params, options);
+            return api.getEmailsPage({ accountId, folder, ...params }, options);
+        };
+        setBusy(kind);
+        setFailure(null);
         try {
-            setLoading(true);
-
-            let data: Email[] = [];
-            if (isMyTasks) {
-                data = await api.getMyTasks();
-                setTotalCount(data.length);
-            } else if (isMyProcessed) {
-                data = await api.getMyProcessed();
-                setTotalCount(data.length);
-            } else {
-                const page = await api.getEmailsPage({ accountId, folder, limit: PAGE_SIZE, offset: 0 });
-                data = page.results;
-                setTotalCount(page.count);
-            }
-            setEmails(data);
-            window.requestAnimationFrame(() => {
-                if (listBodyRef.current) {
-                    listBodyRef.current.scrollTop = previousScrollTop;
-                }
-            });
-        } catch (error) {
-            console.error('Failed to load emails:', error);
+            const append = kind === 'append' && previous;
+            const size = Math.max(100, previous?.results.length ?? 0);
+            const result = append ? await fetchPage({ limit: 100, ...nextPage(previous) }, previous)
+                : kind === 'refresh' ? await fetchRange(size, fetchPage, signal) : await fetchPage({ limit: size, offset: 0 });
+            if (signal.aborted) return;
+            publish(append && pageRef.current
+                ? { ...result, results: mergeRows(pageRef.current.results, result.results) } : result);
+        } catch {
+            if (!signal.aborted) setFailure(kind);
         } finally {
-            setLoading(false);
+            if (!signal.aborted) {
+                controllerRef.current = null;
+                setBusy(null);
+            }
         }
-    }, [PAGE_SIZE, accountId, folder, isMyProcessed, isMyTasks]);
+    }, [accountId, folder, isMyProcessed, isMyTasks, publish]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
         setSelectedId(null);
-        setEmails([]);
-        setTotalCount(0);
-        if (listBodyRef.current) {
-            listBodyRef.current.scrollTop = 0;
-        }
-    }, [accountId, folder, isMyProcessed, isMyTasks, isSearchMode]);
+        publish(null);
+        setFailure(null);
+        setBusy(null);
+        return () => {
+            controllerRef.current?.abort();
+            controllerRef.current = null;
+        };
+    }, [scope, publish]);
 
     useEffect(() => {
-        // Only load from folder if not in search mode
-        if (!isSearchMode) {
-            loadFirstPage();
-        }
-    }, [isSearchMode, loadFirstPage, lastUpdate]);
+        if (!isSearchMode) void load(pageRef.current ? 'refresh' : 'initial');
+    }, [scope, isSearchMode, load, lastUpdate]);
+
+    useLayoutEffect(() => {
+        if (!listPatchRef || isSearchMode) return;
+        listPatchRef.current = patch => {
+            const current = pageRef.current;
+            const row = current?.results.find(item => item.id === patch.id);
+            const queue = isMyTasks || isMyProcessed;
+            if (!current || !row) {
+                if (patch.folder !== undefined || (queue && (patch.assignedTo !== undefined || patch.isReplied !== undefined))
+                    || controllerRef.current) void load(current ? 'refresh' : 'initial');
+                return;
+            }
+            const updated = { ...row, ...patch };
+            const remove = (queue && patch.assignedTo !== undefined && patch.assignedTo !== (currentUserId ?? row.assignedTo))
+                || (isMyTasks && (updated.isReplied || updated.status === 'resolved'))
+                || (isMyProcessed && updated.isReplied === false)
+                || (!queue && Boolean(folder) && updated.folder !== row.folder);
+            const readChanged = Boolean(row.isRead) !== Boolean(updated.isRead);
+            if (!remove && !readChanged && Object.keys(patch).length === 2 && patch.isRead !== undefined) return;
+            const unreadDelta = Number(!remove && !updated.isRead) - Number(!row.isRead);
+            publish({
+                ...current,
+                results: remove ? current.results.filter(item => item !== row) : current.results.map(item => item === row ? updated : item),
+                count: Math.max(0, current.count - Number(remove)),
+                unreadCount: current.unreadCount === undefined ? undefined : Math.max(0, current.unreadCount + unreadDelta),
+            });
+            if ((isMyTasks && readChanged) || controllerRef.current || (remove && current.results.length === 1 && hasNext(current))) {
+                void load('refresh');
+            }
+        };
+        return () => { listPatchRef.current = null; };
+    }, [listPatchRef, currentUserId, isSearchMode, isMyTasks, isMyProcessed, folder, load, publish]);
 
     useEffect(() => {
         if (displayEmails.length === 0) return;
@@ -110,55 +182,14 @@ export default function MailList({
 
         const nextSelectedId = displayEmails[0].id.toString();
         setSelectedId(nextSelectedId);
-        onSelectEmail(nextSelectedId);
+        onSelectEmail(nextSelectedId, { userInitiated: false });
     }, [displayEmails, onSelectEmail, selectedId, externalSelectedId]);
 
-    const loadMore = async () => {
-        if (loadingMore || isMyTasks || isMyProcessed || isSearchMode) return;
-        if (emails.length >= totalCount) return;
-
-        try {
-            setLoadingMore(true);
-            const page = await api.getEmailsPage({
-                accountId,
-                folder,
-                limit: PAGE_SIZE,
-                offset: emails.length,
-            });
-            setEmails(prev => [...prev, ...page.results]);
-            setTotalCount(page.count);
-        } catch (error) {
-            console.error('Failed to load more emails:', error);
-        } finally {
-            setLoadingMore(false);
-        }
-    };
-
-    const handleSelect = (id: number) => {
+    const handleSelect = useCallback((id: number) => {
         const idStr = id.toString();
         setSelectedId(idStr);
-        onSelectEmail(idStr);
-    };
-
-    const formatTime = (dateStr: string) => {
-        const date = new Date(dateStr);
-        const now = new Date();
-        const diff = now.getTime() - date.getTime();
-        const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-
-        // 处理未来时间（邮件服务器时钟不准的情况）
-        if (days < 0) {
-            return date.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' });
-        } else if (days === 0) {
-            return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-        } else if (days === 1) {
-            return '昨天';
-        } else if (days < 7) {
-            return `${days}天前`;
-        } else {
-            return date.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' });
-        }
-    };
+        onSelectEmail(idStr, { userInitiated: true });
+    }, [onSelectEmail]);
 
     // Get folder display name
     const getFolderTitle = () => {
@@ -168,26 +199,24 @@ export default function MailList({
         if (isMyTasks) {
             return '我的任务';
         }
+        if (isMyProcessed) return '已处理';
         if (!folder) return '邮件';
-        if (folder.toLowerCase() === 'inbox') return '收件箱';
+        const lowerFolder = folder.toLowerCase();
+        if (lowerFolder === 'inbox') return '收件箱';
+        if (['sent', 'sent mail', 'sent items', '[gmail]/sent mail', '已发送'].includes(lowerFolder)) return '已发送';
         return folder;
     };
 
-    if (loading && !isSearchMode) {
-        return (
-            <div className={`mail-list ${className}`}>
-                <div className="mail-list-header">
-                    <h3>加载中...</h3>
-                </div>
-            </div>
-        );
-    }
-
-    const unreadCount = displayEmails.filter(e => !e.isRead).length;
-    const totalText = isSearchMode
-        ? `${searchResults?.count || 0} 封邮件`
-        : `${unreadCount} 封未读 / 共 ${(isMyTasks || isMyProcessed) ? displayEmails.length : totalCount} 封`;
-
+    const renderRow = (email: EmailListItem) => <MailListRow key={email.id} email={email} select={handleSelect}
+        active={(externalSelectedId ?? selectedId) === String(email.id)} folder={folder}
+        isMyTasks={isMyTasks} isMyProcessed={isMyProcessed} isSearchMode={isSearchMode} />;
+    const viewport = useRef<MailListViewport>(null);
+    const renderRows = <MailListViewport ref={viewport} rows={displayEmails} renderRow={renderRow} />;
+    const unread = displayed?.unreadCount ?? displayEmails.filter(row => !row.isRead).length;
+    const totalText = !displayed ? '' : isSearchMode ? `${displayed.count} 封邮件` : `${displayed.unreadCount === undefined ? '已加载中 ' : ''}${unread} 封未读 / 共 ${displayed.count} 封`;
+    const errorMessage = error === 'append' ? '加载更多失败' : error === 'refresh' ? '刷新失败'
+        : isSearchMode ? '搜索失败' : '邮件加载失败';
+    const loadingMore = isSearchMode ? searchLoadingMore : busy === 'append';
     return (
         <div className={`mail-list ${className}`}>
             <div className="mail-list-header">
@@ -200,73 +229,27 @@ export default function MailList({
                 </span>
             </div>
 
-            <div className="mail-list-body" ref={listBodyRef}>
-                {displayEmails.map(email => (
-                    <button
-                        key={email.id}
-                        className={`mail-item mail-row ${selectedId === email.id.toString() ? 'selected active' : ''} ${!email.isRead ? 'unread' : ''}`}
-                        onClick={() => handleSelect(email.id)}
-                    >
-                        <div className="row-dot">
-                            <div className="dot" />
-                        </div>
-                        <div className="row-content">
-                            <div className="row-line1">
-                                <span className="row-from" title={email.fromName || email.from || '未知发件人'}>
-                                    {email.fromName || email.from || '未知发件人'}
-                                </span>
-                                <span className="row-time">{formatTime(email.receivedAt)}</span>
-                            </div>
-                            <div className="row-line2">
-                                <span className="row-subject">{email.subject || '(无主题)'}</span>
-                                <div className="row-tags">
-                                    {getRowTags(email).map(tag => (
-                                        <span key={tag.key} className={`tag rtag ${tag.className}`}>
-                                            {tag.label}
-                                        </span>
-                                    ))}
-                                </div>
-                            </div>
-                        </div>
-                    </button>
-                ))}
+            {error && <div role="alert" className="mail-list-error">
+                {errorMessage}
+                <button type="button" onClick={isSearchMode ? retrySearch : () => void load(error)}>重试</button>
+            </div>}
+            <AnchoredRows key={scope} viewport={viewport} virtual={displayEmails.length > 200}>
+                {!displayed && !error && <div className="empty-list">加载中...</div>}
+                {renderRows}
 
-                {displayEmails.length === 0 && (
-                    <div className="empty-list">
-                        <p>{isSearchMode ? '未找到匹配的邮件' : '暂无邮件'}</p>
-                    </div>
+                {displayed && !error && displayed.count === 0 && displayEmails.length === 0 && (
+                    <div className="empty-list"><p>{isSearchMode ? '未找到匹配的邮件' : '暂无邮件'}</p></div>
                 )}
-
-                {isSearchMode && displayEmails.length > 0 && displayEmails.length < (searchResults?.count || 0) && (
+                {displayed && !error && hasNext(displayed) && (
                     <div className="empty-list">
-                        <button
-                            type="button"
-                            className="mail-item"
-                            onClick={onLoadMoreSearchResults}
-                            disabled={searchLoadingMore}
-                            style={{ justifyContent: 'center' }}
-                        >
-                            {searchLoadingMore
-                                ? '加载中...'
-                                : `加载更多（已显示 ${displayEmails.length}/${searchResults?.count || 0}）`}
+                        <button type="button" className="mail-item" style={{ justifyContent: 'center' }}
+                            onClick={isSearchMode ? onLoadMoreSearchResults : () => void load('append')}
+                            disabled={isSearchMode ? loadingMore : Boolean(busy)}>
+                            {loadingMore ? '加载中...' : `加载更多（已显示 ${displayEmails.length}/${displayed.count}）`}
                         </button>
                     </div>
                 )}
-
-                {!isSearchMode && !isMyTasks && displayEmails.length > 0 && displayEmails.length < totalCount && (
-                    <div className="empty-list">
-                        <button
-                            type="button"
-                            className="mail-item"
-                            onClick={loadMore}
-                            disabled={loadingMore}
-                            style={{ justifyContent: 'center' }}
-                        >
-                            {loadingMore ? '加载中...' : `加载更多（已显示 ${displayEmails.length}/${totalCount}）`}
-                        </button>
-                    </div>
-                )}
-            </div>
+            </AnchoredRows>
         </div>
     );
 }

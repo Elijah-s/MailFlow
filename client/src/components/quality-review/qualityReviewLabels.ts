@@ -17,12 +17,6 @@ export const RESULT_LABELS: Record<string, string> = {
     failed: '不通过',
 };
 
-export const HANDLER_GROUP_LABELS: Record<string, string> = {
-    agent: '客服组',
-    support: '支持组',
-    all: '全部人员',
-};
-
 export const HANDLING_STATUS_LABELS: Record<string, string> = {
     replied_closed: '回复-完结',
     replied_followup: '回复-跟进',

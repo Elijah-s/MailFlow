@@ -1,20 +1,22 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { AlertCircle, BarChart3, CheckCircle, ClipboardCheck, RefreshCw, ShieldCheck } from 'lucide-react';
+import { AlertCircle, CheckCircle, RefreshCw } from 'lucide-react';
 import { api, type EmailCategory, type QualityReviewOverviewResponse, type QualityReviewReviewer } from '../../api/client';
 import QualityReviewWorkbench from './QualityReviewWorkbench';
 import QualityReviewPool from './QualityReviewPool';
 import QualityReviewStats from './QualityReviewStats';
+import QualityReviewDetails from './QualityReviewDetails';
 import type { QualityReviewCenterProps, QualityReviewTab } from './qualityReviewTypes';
 import { formatPercent, toQualityReviewUserMessage } from './qualityReviewUtils';
 import './QualityReviewCenter.css';
 
 const TABS: Array<{ value: QualityReviewTab; label: string }> = [
     { value: 'workbench', label: '我的工作台' },
+    { value: 'details', label: '质检明细' },
     { value: 'pool', label: '质检池' },
     { value: 'stats', label: '质检统计' },
 ];
 
-export default function QualityReviewCenter({ accountId, readOnly = false }: QualityReviewCenterProps) {
+export default function QualityReviewCenter({ accountId, readOnly = false, currentUserId = null }: QualityReviewCenterProps) {
     const [activeTab, setActiveTab] = useState<QualityReviewTab>('workbench');
     const [categories, setCategories] = useState<EmailCategory[]>([]);
     const [reviewers, setReviewers] = useState<QualityReviewReviewer[]>([]);
@@ -25,17 +27,6 @@ export default function QualityReviewCenter({ accountId, readOnly = false }: Qua
     const [error, setError] = useState<string | null>(null);
     const [actionMessage, setActionMessage] = useState<string | null>(null);
     const [refreshSignal, setRefreshSignal] = useState(0);
-    const currentUserId = useMemo(() => {
-        try {
-            const savedUser = localStorage.getItem('user');
-            if (!savedUser) return null;
-            const parsed = JSON.parse(savedUser) as { id?: unknown };
-            return typeof parsed.id === 'number' ? parsed.id : Number(parsed.id) || null;
-        } catch {
-            return null;
-        }
-    }, []);
-
     useEffect(() => {
         if (!actionMessage) return undefined;
         const timer = window.setTimeout(() => setActionMessage(null), 3200);
@@ -115,7 +106,6 @@ export default function QualityReviewCenter({ accountId, readOnly = false }: Qua
         <div className="quality-review-module">
             <header className="qr-center-header">
                 <div className="qr-title-line">
-                    <span className="qr-brand-mark"><ShieldCheck size={18} /></span>
                     <h2>质检中心</h2>
                 </div>
                 <nav className="qr-tabs" aria-label="质检中心工作区">
@@ -130,13 +120,6 @@ export default function QualityReviewCenter({ accountId, readOnly = false }: Qua
                         </button>
                     ))}
                 </nav>
-                {activeTab === 'workbench' && (
-                    <div className="qr-header-summary">
-                        <span><strong>{overview?.unassigned ?? '-'}</strong>未接单</span>
-                        <span><strong>{overview?.mineActive ?? '-'}</strong>我的待办</span>
-                        <span><strong>{formatPercent(overview?.failedRate)}</strong>不通过率</span>
-                    </div>
-                )}
                 <div className="qr-header-tools">
                     <button className="qr-icon-button" onClick={handleQueueChanged} disabled={overviewLoading} aria-label="刷新质检中心">
                         <RefreshCw size={16} />
@@ -145,12 +128,13 @@ export default function QualityReviewCenter({ accountId, readOnly = false }: Qua
             </header>
 
             {activeTab === 'workbench' && (
-                <div className="qr-overview-strip">
-                    <span><ClipboardCheck size={18} /><strong>{overview?.pending ?? '-'}</strong>待处理</span>
-                    <span><ShieldCheck size={18} /><strong>{overview?.unassigned ?? '-'}</strong>未接单</span>
-                    <span><CheckCircle size={18} /><strong>{overview?.mineCompletedToday ?? '-'}</strong>今日完成</span>
-                    <span><BarChart3 size={18} /><strong>{formatPercent(overview?.failedRate)}</strong>不通过率</span>
-                </div>
+                <dl className="qr-overview-strip">
+                    <div><dt>待处理</dt><dd>{overview?.pending ?? '-'}</dd></div>
+                    <div><dt>未接单</dt><dd>{overview?.unassigned ?? '-'}</dd></div>
+                    <div><dt>我的待办</dt><dd>{overview?.mineActive ?? '-'}</dd></div>
+                    <div><dt>今日完成</dt><dd>{overview?.mineCompletedToday ?? '-'}</dd></div>
+                    <div><dt>不通过率</dt><dd className={overview && overview.failedRate > 0.1 ? 'is-warn' : undefined}>{formatPercent(overview?.failedRate)}</dd></div>
+                </dl>
             )}
 
             {categoriesError && <div className="qr-alert error"><AlertCircle size={16} />问题类型加载失败：{categoriesError}</div>}
@@ -183,6 +167,14 @@ export default function QualityReviewCenter({ accountId, readOnly = false }: Qua
                     onError={handleError}
                     refreshSignal={refreshSignal}
                     readOnly={readOnly}
+                />
+            )}
+            {activeTab === 'details' && (
+                <QualityReviewDetails
+                    accountId={accountId}
+                    reference={reference}
+                    onError={handleError}
+                    refreshSignal={refreshSignal}
                 />
             )}
             {activeTab === 'stats' && (

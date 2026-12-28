@@ -7,8 +7,8 @@ const baseResponse: ReplyFaqAvailableResponse = {
     emailId: 1,
     account: {
         id: 1,
-        email: 'support@example-c.test',
-        externalCode: 'ACCOUNT_C',
+        email: 'support@beta.example.com',
+        externalCode: 'BETA',
     },
     items: [],
     categories: ['退款', '账号'],

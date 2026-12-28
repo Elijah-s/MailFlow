@@ -1,0 +1,392 @@
+.analytics-scope-section {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+}
+
+.analytics-scope-intro {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    padding: 8px 12px;
+    border-radius: var(--r-md, 6px);
+    background: var(--bg-sidebar);
+    color: var(--text-secondary);
+    font-size: var(--font-sm, 12px);
+    line-height: 1.5;
+}
+
+.analytics-scope-intro svg {
+    flex-shrink: 0;
+    color: var(--text-muted);
+}
+
+.analytics-scope-loading {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 28px 0;
+    color: var(--text-secondary);
+    font-size: var(--font-base, 13px);
+}
+
+.analytics-scope-block {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.analytics-scope-block-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+}
+
+.analytics-scope-block-title {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.analytics-scope-block-title strong {
+    font-size: var(--font-md, 14px);
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.analytics-scope-block-title > span {
+    font-size: var(--font-sm, 12px);
+    color: var(--text-muted);
+}
+
+.analytics-scope-legend {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--font-sm, 12px);
+    color: var(--text-secondary);
+}
+
+.analytics-scope-legend .legend-dot {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    margin-left: 6px;
+}
+
+.analytics-scope-legend .legend-dot:first-child {
+    margin-left: 0;
+}
+
+.analytics-scope-legend .legend-dot.is-inherited {
+    background: var(--bg-active);
+    border: 1px solid var(--border-strong);
+}
+
+.analytics-scope-legend .legend-dot.is-direct {
+    background: var(--accent-light);
+    border: 1px solid var(--accent);
+}
+
+.analytics-scope-legend .legend-note {
+    color: var(--text-muted);
+}
+
+.analytics-scope-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.analytics-scope-filters {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px;
+    border-radius: var(--r-md, 6px);
+    background: var(--bg-sidebar);
+}
+
+.analytics-scope-filter {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--font-sm, 12px);
+    padding: 4px 10px;
+    border-radius: var(--r-sm, 4px);
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.analytics-scope-filter:hover {
+    color: var(--text-primary);
+}
+
+.analytics-scope-filter.is-active {
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    font-weight: 500;
+    box-shadow: 0 1px 2px oklch(20% 0.013 55 / 0.06);
+}
+
+.analytics-scope-search {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--r-md, 6px);
+    background: var(--bg-panel);
+    color: var(--text-muted);
+    min-width: 210px;
+    transition: border-color 0.14s ease;
+}
+
+.analytics-scope-search:focus-within {
+    border-color: var(--accent);
+}
+
+.analytics-scope-search input {
+    border: none;
+    outline: none;
+    background: transparent;
+    font-size: var(--font-sm, 12px);
+    width: 100%;
+    color: var(--text-primary);
+}
+
+.analytics-scope-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border-top: 1px solid var(--border-strong);
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.analytics-scope-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--font-base, 13px);
+}
+
+.analytics-scope-table th,
+.analytics-scope-table td {
+    padding: 11px 12px;
+    text-align: left;
+    vertical-align: middle;
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.analytics-scope-table thead th {
+    font-size: var(--font-sm, 12px);
+    font-weight: 500;
+    color: var(--text-muted);
+    background: transparent;
+    padding-top: 8px;
+    padding-bottom: 8px;
+}
+
+.analytics-scope-table .col-entity {
+    width: 220px;
+}
+
+.analytics-scope-table .col-actions {
+    width: 136px;
+}
+
+.analytics-scope-table tbody tr {
+    transition: background-color 0.12s ease;
+}
+
+.analytics-scope-table tbody tr:hover {
+    background: oklch(93% 0.009 68 / 0.45);
+}
+
+.analytics-scope-table tbody tr.is-dirty {
+    background: oklch(52% 0.14 268 / 0.04);
+}
+
+.analytics-scope-table tbody tr:last-child td {
+    border-bottom: none;
+}
+
+.analytics-scope-table .is-right {
+    text-align: right;
+    white-space: nowrap;
+}
+
+.analytics-scope-entity {
+    min-width: 180px;
+}
+
+.analytics-scope-entity strong {
+    display: block;
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: 1.3;
+}
+
+.analytics-scope-entity small {
+    display: block;
+    font-size: var(--font-sm, 12px);
+    color: var(--text-muted);
+    margin-top: 2px;
+}
+
+.analytics-scope-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.analytics-scope-chip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--r-sm, 4px);
+    font-size: var(--font-sm, 12px);
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+    background: var(--bg-panel);
+    transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+}
+
+.analytics-scope-chip:hover:not(.is-inherited) {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+}
+
+.analytics-scope-chip:focus-within {
+    outline: 2px solid var(--accent-muted);
+    outline-offset: 1px;
+}
+
+.analytics-scope-checkbox {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    opacity: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    cursor: inherit;
+}
+
+.analytics-scope-check {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    border: 1px solid var(--border-strong);
+    background: transparent;
+    color: var(--accent-contrast);
+    flex-shrink: 0;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.analytics-scope-chip.is-checked {
+    border-color: oklch(52% 0.14 268 / 0.45);
+    background: var(--accent-light);
+    color: var(--accent-deep);
+    font-weight: 500;
+}
+
+.analytics-scope-chip.is-checked .analytics-scope-check {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-contrast);
+}
+
+.analytics-scope-chip.is-inherited {
+    border-color: transparent;
+    background: var(--bg-sidebar);
+    color: var(--text-muted);
+    cursor: default;
+}
+
+.analytics-scope-chip.is-inherited .analytics-scope-check {
+    border-color: var(--border-strong);
+    background: var(--bg-active);
+    color: var(--text-secondary);
+}
+
+.analytics-scope-paused {
+    font-style: normal;
+    font-size: 10px;
+    line-height: 1;
+    padding: 2px 4px;
+    border-radius: 3px;
+    background: var(--bg-hover);
+    color: var(--text-muted);
+}
+
+.analytics-scope-actions {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+.analytics-scope-link {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--font-sm, 12px);
+    cursor: pointer;
+    padding: 4px 6px;
+    border-radius: var(--r-sm, 4px);
+    transition: color 0.12s ease, background-color 0.12s ease;
+}
+
+.analytics-scope-link:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+}
+
+.analytics-scope-save {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 12px;
+    border-radius: var(--r-md, 6px);
+    font-size: var(--font-sm, 12px);
+    font-weight: 500;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: default;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.analytics-scope-save.is-dirty {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--accent-contrast);
+    cursor: pointer;
+}
+
+.analytics-scope-save.is-dirty:hover {
+    border-color: var(--accent-deep);
+    background: var(--accent-deep);
+}
+
+.analytics-scope-save:disabled:not(.is-dirty) {
+    opacity: 0.55;
+}
+
+.analytics-scope-empty {
+    text-align: center !important;
+    color: var(--text-muted);
+    padding: 24px !important;
+}

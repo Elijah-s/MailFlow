@@ -32,23 +32,24 @@ export default function ReviewReadableEmailPair({
         error,
         statusMessage,
         translate,
+        loadCacheOnly,
         showTranslation,
         setShowTranslation,
     } = useEmailTranslation({
         emailId: email?.id || 0,
         sourceText,
     });
-    const autoTranslateStartedRef = useRef(false);
+    const autoCacheLoadStartedRef = useRef(false);
 
     useEffect(() => {
-        autoTranslateStartedRef.current = false;
+        autoCacheLoadStartedRef.current = false;
     }, [email?.id]);
 
     useEffect(() => {
-        if (!email?.id || !sourceText || autoTranslateStartedRef.current) return;
-        autoTranslateStartedRef.current = true;
-        void translate();
-    }, [email?.id, sourceText, translate]);
+        if (!email?.id || !sourceText || autoCacheLoadStartedRef.current) return;
+        autoCacheLoadStartedRef.current = true;
+        void loadCacheOnly();
+    }, [email?.id, loadCacheOnly, sourceText]);
 
     if (!sourceText) return <p className="qr-body-empty">{emptyText}</p>;
     const visibleSegments = collapsed && segments && segments.length > 0 ? segments.slice(0, 2) : segments;

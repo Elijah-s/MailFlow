@@ -1,10 +1,16 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { TrendingUp, TrendingDown, Minus, FileSpreadsheet, FileText, Loader2, Sparkles, RefreshCw, Link2, Edit3, Save, X, Check, Copy, History, Trash2, ChevronDown, ChevronRight, Settings, Activity, CheckCircle2, XCircle, Ban, Scale, AlertTriangle, Clock3 } from 'lucide-react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
+import './settingsPage/SettingsPage.css';
+import { FileSpreadsheet, Loader2, Sparkles, RefreshCw, Link2, Edit3, Save, X, Check, Copy, History, Trash2, ChevronDown, ChevronRight, Settings, AlertTriangle, Clock3, ShieldOff } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts';
-import DOMPurify from 'dompurify';
 import { marked } from 'marked';
+import { sanitizeAnalysisMarkdownHtml } from '../utils/sanitizeHtml';
+import { beijingWeek, getComparePeriod, inclusiveDays, todayBeijing } from '../utils/beijingCalendar';
 import DateRangePicker from './DateRangePicker';
+import { DataPageTop, Hero, KpiRow, SectionLabel, StackBar } from './dataPage/DataPage';
+import CategoryStatsTable, { type OverallDedupe } from './dataPage/CategoryStatsTable';
+import { chartTooltip, formatCount } from './dataPage/format';
 import './AnalyticsModule.css';
+import './dataPage/ReportMarkdown.css';
 
 interface WeeklyReportData {
     period: {
@@ -69,6 +75,7 @@ interface WeeklyReportData {
         repeatSenders: number;
         changeRate: string;
     };
+    overallDedupe?: OverallDedupe | null;
     dailyTrend: Array<{
         date: string;
         dateShort: string;
@@ -118,9 +125,8 @@ interface AnalysisData {
     analysis: string;
     aiGenerated: boolean;
     model?: string;
-    error?: string;
     generatedAt?: string;
-    snapshotMeta?: SnapshotMeta;
+    snapshotMeta?: SnapshotMeta | null;
     // 生成时的统计数据快照，用于保存报告和历史回看
     reportSnapshot?: {
         currentTotal: number;
@@ -145,11 +151,21 @@ interface AnalysisData {
                 previousExtraRepeatEmails: number;
             };
         }>;
+        overallDedupe?: OverallDedupe | null;
     };
 }
 
 interface AnalyticsModuleProps {
     accountId: number | null;
+}
+
+interface ReportShareState {
+    active: boolean;
+    expired: boolean;
+    expiresAt: string | null;
+    revokedAt: string | null;
+    shareToken: string | null;
+    shareUrl: string | null;
 }
 
 interface HistoryReport {
@@ -158,70 +174,79 @@ interface HistoryReport {
     dateRangeStart: string;
     dateRangeEnd: string;
     shareToken: string | null;
+    shareState?: ReportShareState | null;
     model: string;
-    analysis: string;
+    analysis?: string;
+    hasEditedAnalysis: boolean;
     snapshotMeta?: SnapshotMeta | null;
     staleness?: ReportStaleness | null;
     createdAt: string;
     updatedAt: string;
 }
 
-interface SaveReportResponse {
+interface SavedReport {
     id: number;
-    shareToken: string;
-    shareUrl: string;
+    shareToken: string | null;
+    shareState?: ReportShareState | null;
+    updatedAt: string;
+    hasEditedAnalysis: boolean;
+    content: AnalysisData | null;
+    createdAt: string;
+    staleness?: ReportStaleness | null;
+}
+
+interface HistoryPage {
+    items: HistoryReport[];
+    total: number;
+    hasMore: boolean;
+}
+
+type Confirmation = { kind: 'save'; replaceEdits: boolean; updatedAt?: string }
+    | { kind: 'delete' | 'editHistory'; report: HistoryReport };
+
+function validAnalysis(value: unknown): value is string {
+    return typeof value === 'string' && !!value.trim() && !/^生成分析失败，请重试。?$/.test(value.trim());
+}
+
+function reportHeaders() {
+    return { Authorization: 'Bearer ' + localStorage.getItem('token'), 'Content-Type': 'application/json' };
+}
+
+const conflictMessage = '报告已被更新或删除。你的内容已保留，请先复制正文，再刷新核对最新版本。';
+
+// One independent generation per request stream. Also guard promises that ignore abort (e.g. clipboard).
+function useReportRequest(scope: string | number | null) {
+    const generation = useRef(0);
+    const controller = useRef<AbortController | null>(null);
+    const cancel = useCallback(() => {
+        generation.current++;
+        controller.current?.abort();
+    }, []);
+    useLayoutEffect(() => cancel, [scope, cancel]);
+    const start = useCallback(() => {
+        cancel();
+        const id = generation.current;
+        controller.current = new AbortController();
+        return { signal: controller.current.signal, current: () => generation.current === id };
+    }, [cancel]);
+    return { start, cancel };
 }
 
 interface AiModelProvider {
+    analysisDefault?: string;
     id: string;
     name: string;
     models: string[];
 }
 
 function getDefaultAnalyticsModelKey(providers: AiModelProvider[]): string {
-    const vrace = providers.find(provider => provider.name.trim().toLowerCase() === 'vrace');
-    if (vrace?.models.includes('gemini-3.1-pro')) return `${vrace.id}:gemini-3.1-pro`;
-    if (vrace?.models.length) return `${vrace.id}:${vrace.models[0]}`;
-
+    for (const provider of providers) {
+        if (provider.analysisDefault && provider.models.includes(provider.analysisDefault)) {
+            return `${provider.id}:${provider.analysisDefault}`;
+        }
+    }
     const firstProviderWithModel = providers.find(provider => provider.models.length > 0);
     return firstProviderWithModel ? `${firstProviderWithModel.id}:${firstProviderWithModel.models[0]}` : '';
-}
-
-// Helper: get week start from date
-function getWeekStart(date: Date = new Date()): Date {
-    const d = new Date(date);
-    const day = d.getDay();
-    const diff = d.getDate() - day + (day === 0 ? -6 : 1);
-    d.setDate(diff);
-    d.setHours(0, 0, 0, 0);
-    return d;
-}
-
-// Helper: format date as YYYY-MM-DD (Local Time)
-function formatDateISO(date: Date): string {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-}
-
-// Helper: calculate compare period (previous period of same duration)
-function getComparePeriod(startStr: string, endStr: string): { start: string; end: string } {
-    const start = new Date(startStr + 'T00:00:00');
-    const end = new Date(endStr + 'T23:59:59');
-    const durationMs = end.getTime() - start.getTime();
-    const durationDays = Math.ceil(durationMs / (1000 * 60 * 60 * 24));
-
-    const compareEnd = new Date(start);
-    compareEnd.setDate(compareEnd.getDate() - 1);
-
-    const compareStart = new Date(compareEnd);
-    compareStart.setDate(compareStart.getDate() - durationDays + 1);
-
-    return {
-        start: formatDateISO(compareStart),
-        end: formatDateISO(compareEnd)
-    };
 }
 
 // Helper: parse change rate to determine trend
@@ -232,35 +257,11 @@ function parseTrend(changeRate: string): 'up' | 'down' | 'stable' {
     return numericPart > 0 ? 'up' : 'down';
 }
 
-// Helper: get trend icon
-function TrendIcon({ trend, size = 14 }: { trend: 'up' | 'down' | 'stable'; size?: number }) {
-    if (trend === 'up') return <TrendingUp size={size} />;
-    if (trend === 'down') return <TrendingDown size={size} />;
-    return <Minus size={size} />;
-}
-
-function TrendChartTooltip({ active, payload, label }: { active?: boolean; payload?: Array<{ value?: number }>; label?: string }) {
-    if (!active || !payload || payload.length === 0) return null;
-
-    return (
-        <div className="analytics-chart-tooltip">
-            <div className="analytics-chart-tooltip-label">{label}</div>
-            <div className="analytics-chart-tooltip-value">
-                <span className="analytics-chart-tooltip-key">邮件量</span>
-                <strong>{payload[0]?.value ?? 0} 封</strong>
-            </div>
-        </div>
-    );
-}
-
 // Helper: render markdown to safe HTML
 function renderMarkdown(markdown: string): string {
     if (!markdown) return '';
     const html = marked.parse(markdown, { async: false }) as string;
-    return DOMPurify.sanitize(html, {
-        ADD_TAGS: ['span'],
-        ADD_ATTR: ['class']
-    });
+    return sanitizeAnalysisMarkdownHtml(html);
 }
 
 function formatDateTime(value?: string | null): string {
@@ -296,52 +297,60 @@ function buildStalenessMessage(staleness?: ReportStaleness | null): string | nul
 }
 
 export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
-    const [data, setData] = useState<WeeklyReportData | null>(null);
+    const [weeklyData, setWeeklyData] = useState<WeeklyReportData | null>(null);
+    const [retry, setRetry] = useState(0);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [exporting, setExporting] = useState<'excel' | 'pdf' | null>(null);
 
     // Date range state - default to current week (Monday to Sunday)
-    const getDefaultDateRange = () => {
-        const now = new Date();
-        const start = getWeekStart(now);
-        const end = new Date(start);
-        end.setDate(end.getDate() + 6); // Sunday
-        return {
-            start: formatDateISO(start),
-            end: formatDateISO(end)
-        };
-    };
+    const [dateRange, setDateRange] = useState(() => beijingWeek());
 
-    const [dateRange, setDateRange] = useState(getDefaultDateRange);
-
-    // AI Analysis state
-    const [analysis, setAnalysis] = useState<AnalysisData | null>(null);
+    const scope = [accountId, dateRange.start, dateRange.end].join(':');
+    const { start: startWeekly } = useReportRequest(scope);
+    const { start: startAnalysis, cancel: cancelAnalysis } = useReportRequest(scope);
+    const { start: startWrite } = useReportRequest(scope);
+    const { start: startCopy, cancel: cancelCopy } = useReportRequest(scope);
+    const { start: startHistory, cancel: cancelHistory } = useReportRequest(accountId);
+    const { start: startDetail, cancel: cancelDetail } = useReportRequest(scope);
+    const [saved, setSaved] = useState<SavedReport | null>(null);
+    const [draft, setDraft] = useState<AnalysisData | null>(null);
+    const [analysisError, setAnalysisError] = useState<string | null>(null);
     const [analysisLoading, setAnalysisLoading] = useState(false);
-    const [savedReportContext, setSavedReportContext] = useState<{
-        createdAt: string;
-        snapshotMeta?: SnapshotMeta | null;
-        staleness?: ReportStaleness | null;
-    } | null>(null);
-
-    // Share and Edit state
-    const [reportId, setReportId] = useState<number | null>(null);
-    const [shareToken, setShareToken] = useState<string | null>(null);
-    const [isEditing, setIsEditing] = useState(false);
-    const [editedContent, setEditedContent] = useState('');
+    const [editedContent, setEditedContent] = useState<string | null>(null);
     const [saving, setSaving] = useState(false);
-    const [copied, setCopied] = useState(false);
-
-    // History reports state
-    const [historyReports, setHistoryReports] = useState<HistoryReport[]>([]);
+    const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+    const [copied, setCopied] = useState<number | null>(null);
+    const [shareExpiryDays, setShareExpiryDays] = useState<1 | 7 | 30>(7);
+    const [shareActionReportId, setShareActionReportId] = useState<number | null>(null);
+    const [history, setHistory] = useState<HistoryPage | null>(null);
     const [historyExpanded, setHistoryExpanded] = useState(false);
+    const [historyLoading, setHistoryLoading] = useState(false);
+    const [historyError, setHistoryError] = useState<string | null>(null);
     const [expandedReportId, setExpandedReportId] = useState<number | null>(null);
-    const [deletingId, setDeletingId] = useState<number | null>(null);
-    const [editingHistoryId, setEditingHistoryId] = useState<number | null>(null);
-    const [historyEditedContent, setHistoryEditedContent] = useState('');
+    const [detailError, setDetailError] = useState<string | null>(null);
+    const [historyEditedContent, setHistoryEditedContent] = useState<string | null>(null);
+    const analysis = draft ?? saved?.content;
+    const hasUnsavedDraft = draft !== null;
+    const savedReportContext = !hasUnsavedDraft && saved?.content ? saved : null;
+    const isEditing = editedContent !== null;
+    const busy = saving || analysisLoading;
+    const historyReports = history?.items;
+    const snapshot = draft?.reportSnapshot;
+    const data = weeklyData && snapshot ? {
+        ...weeklyData,
+        summary: {
+            ...weeklyData.summary,
+            current: { ...weeklyData.summary.current, total: snapshot.currentTotal },
+            previous: { ...weeklyData.summary.previous, total: snapshot.previousTotal },
+            changeRate: snapshot.changeRate,
+        },
+        overallDedupe: snapshot.overallDedupe ?? weeklyData.overallDedupe,
+    } : weeklyData;
 
     // Model selection state
     const [availableModels, setAvailableModels] = useState<AiModelProvider[]>([]);
+    const explicitModel = useRef(false);
     const [selectedModelKey, setSelectedModelKey] = useState<string>(''); // format: providerId:modelName
 
     // Dropdown UI state
@@ -361,13 +370,8 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
         return [...trendData].sort((a, b) => b.count - a.count)[0];
     }, [data?.dailyTrend]);
     const currentTotal = data?.summary?.current?.total || 0;
-    const averageDailyEmails = useMemo(() => {
-        if (!currentTotal) return 0;
-        return Math.round(currentTotal / 7);
-    }, [currentTotal]);
-    const shouldShowDedupeStats = (dedupeStats?: WeeklyReportData['categoryStats'][number]['dedupeStats']) =>
-        !!dedupeStats && ((dedupeStats.currentRepeatSenderCount || 0) > 0 || (dedupeStats.currentExtraRepeatEmails || 0) > 0);
-
+    const rangeDays = inclusiveDays(dateRange.start, dateRange.end);
+    const averageDailyEmails = currentTotal ? Math.round(currentTotal / rangeDays) : 0;
     // Click outside handler for dropdown
     useEffect(() => {
         const handleClickOutside = (event: MouseEvent) => {
@@ -387,120 +391,157 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
 
     // Fetch available models
     useEffect(() => {
+        const controller = new AbortController();
         const fetchModels = async () => {
             try {
                 const token = localStorage.getItem('token');
                 const res = await fetch('/api/ai/models', {
-                    headers: { 'Authorization': `Bearer ${token}` }
+                    headers: { 'Authorization': `Bearer ${token}` },
+                    signal: controller.signal,
                 });
-                if (res.ok) {
+                if (res.ok && !controller.signal.aborted) {
                     const providers = await res.json();
+                    if (controller.signal.aborted) return;
                     setAvailableModels(providers);
 
                     const defaultKey = getDefaultAnalyticsModelKey(providers);
                     if (defaultKey) setSelectedModelKey(defaultKey);
                 }
             } catch (error) {
+                if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return;
                 console.error('Fetch models error:', error);
             }
         };
-        fetchModels();
+        void fetchModels();
+        return () => { controller.abort(); };
     }, []);
 
-    // Load custom prompt when account changes
+    // Load default + custom prompts in parallel when account changes
     useEffect(() => {
+        if (!accountId) return;
+        const controller = new AbortController();
+
         const loadPrompts = async () => {
-            if (!accountId) return;
             try {
                 const token = localStorage.getItem('token');
+                const headers = { 'Authorization': `Bearer ${token}` };
 
-                // Load default prompt template
-                const defaultRes = await fetch(`/api/analytics/default-prompt?accountId=${accountId}`, {
-                    headers: { 'Authorization': `Bearer ${token}` }
-                });
+                const [defaultRes, customRes] = await Promise.all([
+                    fetch(`/api/analytics/default-prompt?accountId=${accountId}`, { headers, signal: controller.signal }),
+                    fetch(`/api/analytics/custom-prompt?accountId=${accountId}`, { headers, signal: controller.signal }),
+                ]);
+                if (controller.signal.aborted) return;
+
                 if (defaultRes.ok) {
                     const json = await defaultRes.json();
-                    setDefaultPrompt(json.prompt);
+                    if (!controller.signal.aborted) setDefaultPrompt(json.prompt);
                 }
-
-                // Load custom prompt for this account
-                const customRes = await fetch(`/api/analytics/custom-prompt?accountId=${accountId}`, {
-                    headers: { 'Authorization': `Bearer ${token}` }
-                });
                 if (customRes.ok) {
                     const json = await customRes.json();
-                    setIsCustomPrompt(!json.isDefault);
-                    setCustomPrompt(json.prompt || '');
+                    if (!controller.signal.aborted) {
+                        setIsCustomPrompt(!json.isDefault);
+                        setCustomPrompt(json.prompt || '');
+                    }
                 }
             } catch (error) {
+                if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return;
                 console.error('Load prompts error:', error);
             }
         };
-        loadPrompts();
+        void loadPrompts();
+        return () => { controller.abort(); };
     }, [accountId]);
 
-    // Fetch history reports
-    const fetchHistoryReports = useCallback(async () => {
+    const fetchHistoryReports = useCallback(async (offset = 0) => {
         if (!accountId) return;
+        const request = startHistory();
+        setHistoryLoading(true);
+        setHistoryError(null);
         try {
-            const token = localStorage.getItem('token');
-            const res = await fetch(`/api/analytics/reports?accountId=${accountId}`, {
-                headers: { 'Authorization': `Bearer ${token}` }
+            const params = new URLSearchParams({ accountId: String(accountId), summaryOnly: '1', limit: '20', offset: String(offset) });
+            const res = await fetch('/api/analytics/reports?' + params, { headers: reportHeaders(), signal: request.signal });
+            if (!res.ok) throw new Error();
+            const page: HistoryPage = await res.json();
+            if (!Array.isArray(page.items)) throw new Error();
+            if (!request.current()) return;
+            setHistory(prev => {
+                if (!offset || !prev) return page;
+                const ids = new Set(prev.items.map(item => item.id));
+                return { ...page, items: [...prev.items, ...page.items.filter(item => !ids.has(item.id))] };
             });
-            if (res.ok) {
-                const data = await res.json();
-                setHistoryReports(data);
-            }
-        } catch (error) {
-            console.error('Fetch history reports error:', error);
+        } catch {
+            if (request.current()) setHistoryError('加载历史报告失败');
+        } finally {
+            if (request.current()) setHistoryLoading(false);
         }
+    }, [accountId, startHistory]);
+
+    useLayoutEffect(() => {
+        setHistory(null);
+        setHistoryLoading(false);
+        setHistoryError(null);
     }, [accountId]);
 
-    // Fetch data
     useEffect(() => {
-        if (accountId === null) return;
+        if (historyExpanded && !history && !historyError) void fetchHistoryReports();
+    }, [historyExpanded, history, historyError, fetchHistoryReports]);
 
+    useLayoutEffect(() => {
+        setWeeklyData(null);
+        setLoading(accountId !== null);
+        setError(null);
+        setSaved(null);
+        setDraft(null);
+        setAnalysisError(null);
+        setAnalysisLoading(false);
+        setSaving(false);
+        setCopied(null);
+        setConfirmation(null);
+        setEditedContent(null);
+        setExpandedReportId(null);
+        setDetailError(null);
+        setHistoryEditedContent(null);
+    }, [accountId, scope]);
+
+    useEffect(() => {
+        if (!accountId) return;
+        const request = startWeekly();
         const fetchData = async () => {
             setLoading(true);
             setError(null);
             try {
-                const token = localStorage.getItem('token');
-                const params = new URLSearchParams({
-                    weekStart: dateRange.start,
-                    weekEnd: dateRange.end,
-                    accountId: String(accountId)
-                });
-                const res = await fetch(`/api/analytics/weekly-report?${params}`, {
-                    headers: { 'Authorization': `Bearer ${token}` }
-                });
+                const params = new URLSearchParams({ weekStart: dateRange.start, weekEnd: dateRange.end, accountId: String(accountId) });
+                const res = await fetch('/api/analytics/weekly-report?' + params, { headers: reportHeaders(), signal: request.signal });
                 if (!res.ok) {
-                    throw new Error('Failed to fetch analytics data');
+                    let message = '获取数据分析失败';
+                    try {
+                        const errJson = await res.json();
+                        if (res.status === 403 && errJson?.code === 'ANALYTICS_ACCOUNT_SCOPE_DENIED') {
+                            message = errJson.error || '您没有该业务线邮箱的数据分析权限，请联系管理员在「人员管理 → 报表业务线权限」中授权';
+                        } else if (errJson?.error) {
+                            message = errJson.error;
+                        }
+                    } catch {
+                        // keep default message
+                    }
+                    if (request.current()) setError(message);
+                    return;
                 }
-                const json = await res.json();
-                setData(json);
-
-                // Fetch history reports
-                fetchHistoryReports();
-            } catch (err) {
-                console.error('Analytics fetch error:', err);
-                setError(err instanceof Error ? err.message : 'Failed to load data');
+                const json: WeeklyReportData = await res.json();
+                if (request.current()) setWeeklyData(json);
+            } catch {
+                if (request.current()) setError('获取数据分析失败');
             } finally {
-                setLoading(false);
+                if (request.current()) setLoading(false);
             }
         };
-
-        fetchData();
-    }, [accountId, dateRange, fetchHistoryReports]);
+        void fetchData();
+    }, [accountId, dateRange.start, dateRange.end, retry, startWeekly]);
 
     // Format date range label
-    const getDateRangeLabel = () => {
-        const start = new Date(dateRange.start);
-        const end = new Date(dateRange.end);
-        const formatDate = (d: Date) => `${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
-        return `${formatDate(start)}-${formatDate(end)}`;
-    };
+    const getDateRangeLabel = () => [dateRange.start, dateRange.end]
+        .map(value => value.slice(5).replace('-', '.')).join('-');
 
-    // Export handlers (placeholder)
     const handleExport = async (format: 'excel' | 'pdf') => {
         if (!data || !accountId) return;
         setExporting(format);
@@ -519,12 +560,15 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
                 const blob = await res.blob();
                 const url = window.URL.createObjectURL(blob);
                 const a = document.createElement('a');
-                a.href = url;
-                a.download = `周报_${getDateRangeLabel()}_${data.accountLabel}.${format === 'excel' ? 'xlsx' : 'pdf'}`;
-                document.body.appendChild(a);
-                a.click();
-                window.URL.revokeObjectURL(url);
-                a.remove();
+                try {
+                    a.href = url;
+                    a.download = `周报_${getDateRangeLabel()}_${data.accountLabel}.${format === 'excel' ? 'xlsx' : 'pdf'}`;
+                    document.body.appendChild(a);
+                    a.click();
+                } finally {
+                    a.remove();
+                    window.URL.revokeObjectURL(url);
+                }
             }
         } catch (err) {
             console.error('Export error:', err);
@@ -533,341 +577,305 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
         }
     };
 
-    // Generate AI analysis
-    const handleGenerateAnalysis = async () => {
-        if (!accountId) return;
-        setAnalysisLoading(true);
-        try {
-            const token = localStorage.getItem('token');
-            const res = await fetch('/api/analytics/generate-analysis', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${token}`
-                },
-                body: JSON.stringify({
-                    weekStart: dateRange.start,
-                    weekEnd: dateRange.end,
-                    accountId,
-                    threshold: 10,
-                    model: selectedModelKey ? selectedModelKey.split(':')[1] : undefined,
-                    providerId: selectedModelKey ? selectedModelKey.split(':')[0] : undefined
-                })
-            });
-            if (!res.ok) {
-                let message = '生成分析失败，请重试。';
-                try {
-                    const errorBody = await res.json() as { error?: string };
-                    if (errorBody.error) message = errorBody.error;
-                } catch {
-                    // Keep the generic message when the backend does not return JSON.
-                }
-                throw new Error(message);
-            }
-            const json = await res.json();
-            setAnalysis(json);
-            setSavedReportContext(null);
-
-            // 如果后端返回了快照数据，自动更新 KPI 卡片以保持一致
-            if (json.reportSnapshot) {
-                setData(prev => prev ? {
-                    ...prev,
-                    summary: {
-                        ...prev.summary,
-                        current: { ...prev.summary.current, total: json.reportSnapshot.currentTotal },
-                        previous: { ...prev.summary.previous, total: json.reportSnapshot.previousTotal },
-                        changeRate: json.reportSnapshot.changeRate,
-                    }
-                } : prev);
-            }
-        } catch (err) {
-            console.error('Analysis error:', err);
-            setAnalysis({
-                analysis: '生成分析失败，请重试。',
-                aiGenerated: false,
-                error: err instanceof Error ? err.message : 'Unknown error'
-            });
-        } finally {
-            setAnalysisLoading(false);
-        }
-    };
-
-    // Load saved analysis when date range or account changes
     useEffect(() => {
-        // 清除当前状态
-        setAnalysis(null);
-        setReportId(null);
-        setShareToken(null);
-        setIsEditing(false);
-        setSavedReportContext(null);
-
-        // 检查是否有已保存的分析报告
+        if (!accountId) return;
+        const request = startAnalysis();
         const loadSavedReport = async () => {
-            if (!accountId || !dateRange.start || !dateRange.end) return;
-
             try {
-                const token = localStorage.getItem('token');
                 const params = new URLSearchParams({
-                    accountId: String(accountId),
-                    dateRangeStart: dateRange.start,
-                    dateRangeEnd: dateRange.end,
+                    accountId: String(accountId), dateRangeStart: dateRange.start, dateRangeEnd: dateRange.end,
                 });
-                const res = await fetch(`/api/analytics/saved-report?${params}`, {
-                    headers: { 'Authorization': `Bearer ${token}` }
+                const res = await fetch('/api/analytics/saved-report?' + params, { headers: reportHeaders(), signal: request.signal });
+                if (!res.ok) throw new Error();
+                const report: HistoryReport & { found: boolean; reportData?: AnalysisData['reportSnapshot'] } = await res.json();
+                if (!request.current() || !report.found) return;
+                const content = validAnalysis(report.analysis) ? {
+                    analysis: report.analysis, aiGenerated: !report.analysis.includes('当前为基础统计版本'),
+                    model: report.model, snapshotMeta: report.snapshotMeta, reportSnapshot: report.reportData,
+                } : null;
+                if (!content) setAnalysisError('已保存的报告正文无效，请重新生成。');
+                setSaved({
+                    id: report.id,
+                    shareToken: report.shareToken,
+                    shareState: report.shareState ?? null,
+                    updatedAt: report.updatedAt,
+                    hasEditedAnalysis: report.hasEditedAnalysis,
+                    createdAt: report.createdAt,
+                    staleness: report.staleness,
+                    content,
                 });
-                if (res.ok) {
-                    const json = await res.json();
-                    if (json.found) {
-                        // 恢复已保存的分析
-                        setAnalysis({
-                            analysis: json.analysis,
-                            aiGenerated: true,
-                            model: json.model,
-                            snapshotMeta: json.snapshotMeta,
-                        });
-                        setReportId(json.id);
-                        setShareToken(json.shareToken);
-                        setSavedReportContext({
-                            createdAt: json.createdAt,
-                            snapshotMeta: json.snapshotMeta,
-                            staleness: json.staleness,
-                        });
-                    }
-                }
-            } catch (err) {
-                console.error('Load saved report error:', err);
+            } catch {
+                if (request.current()) setAnalysisError('读取已保存的报告失败，请刷新重试。');
             }
         };
+        void loadSavedReport();
+    }, [accountId, dateRange.start, dateRange.end, startAnalysis]);
 
-        loadSavedReport();
-    }, [dateRange, accountId]);
-
-    // Save report and get share link
-    const handleSaveReport = async (): Promise<SaveReportResponse | null> => {
-        if (!analysis || !accountId || !data) return null;
-        setSaving(true);
+    const handleGenerateAnalysis = async () => {
+        if (!accountId || busy || isEditing) return;
+        const request = startAnalysis();
+        cancelCopy();
+        setCopied(null);
+        setAnalysisLoading(true);
+        setAnalysisError(null);
+        const timeout = AbortSignal.timeout(300_000);
         try {
-            const token = localStorage.getItem('token');
-            const res = await fetch('/api/analytics/save-report', {
+            const res = await fetch('/api/analytics/generate-analysis', {
+                method: 'POST', headers: reportHeaders(), signal: AbortSignal.any([request.signal, timeout]),
+                body: JSON.stringify({
+                    weekStart: dateRange.start, weekEnd: dateRange.end, accountId, threshold: 10,
+                    model: explicitModel.current && selectedModelKey ? selectedModelKey.split(':')[1] : undefined,
+                    providerId: explicitModel.current && selectedModelKey ? selectedModelKey.split(':')[0] : undefined,
+                }),
+            });
+            const result: AnalysisData & { error?: string } = await res.json();
+            if (!request.current()) return;
+            if (!res.ok || result.error || typeof result.aiGenerated !== 'boolean' || !validAnalysis(result.analysis)) {
+                setAnalysisError(result.error || '生成分析失败，请重试。');
+                return;
+            }
+            setDraft(result);
+        } catch (reason) {
+            const timedOut = timeout.aborted || (reason instanceof Error && reason.name === 'TimeoutError');
+            if (request.current()) setAnalysisError(timedOut ? '生成分析超时，请重试。' : '生成分析失败，请重试。');
+        } finally {
+            if (request.current()) setAnalysisLoading(false);
+        }
+    };
+
+    const refreshHistory = () => {
+        cancelCopy();
+        setCopied(null);
+        cancelHistory();
+        cancelDetail();
+        setExpandedReportId(null);
+        setDetailError(null);
+        setHistoryError(null);
+        setHistory(null);
+        setHistoryLoading(false);
+    };
+
+    const handleSaveReport = async (confirmed?: Extract<Confirmation, { kind: 'save' }>) => {
+        if (!analysis || !accountId || !data || busy) return;
+        if (!validAnalysis(editedContent ?? analysis.analysis)) {
+            setAnalysisError('请输入有效的报告正文。');
+            return;
+        }
+        if (saved && !confirmed) {
+            setConfirmation({ kind: 'save', replaceEdits: saved.hasEditedAnalysis });
+            return;
+        }
+        const request = startWrite();
+        const editSaved = saved && !hasUnsavedDraft && isEditing;
+        setSaving(true);
+        setAnalysisError(null);
+        try {
+            const res = await fetch(editSaved ? '/api/analytics/report/' + saved.id : '/api/analytics/save-report', {
+                method: editSaved ? 'PUT' : 'POST', headers: reportHeaders(), signal: request.signal,
+                body: JSON.stringify(editSaved ? { editedAnalysis: editedContent, expectedUpdatedAt: saved.updatedAt } : {
+                    accountId, dateRangeStart: dateRange.start, dateRangeEnd: dateRange.end,
+                    reportData: analysis.reportSnapshot || data, snapshotMeta: analysis.snapshotMeta,
+                    analysis: analysis.analysis, model: analysis.model,
+                    editedAnalysis: editedContent ?? undefined,
+                    expectedReportId: saved?.id ?? null,
+                    expectedUpdatedAt: saved?.updatedAt ?? confirmed?.updatedAt,
+                    replaceEditedAnalysis: confirmed?.replaceEdits ?? false,
+                }),
+            });
+            const result = await res.json();
+            if (!request.current()) return;
+            if (res.status === 409 && result.code === 'EDITED_ANALYSIS_CONFIRM_REQUIRED') {
+                setConfirmation({ kind: 'save', replaceEdits: true, updatedAt: result.updatedAt });
+                return;
+            }
+            if (!res.ok) {
+                setAnalysisError(result.code === 'REPORT_CONFLICT' ? conflictMessage : result.error || '保存报告失败');
+                return;
+            }
+            setSaved({
+                id: result.id,
+                shareToken: result.shareToken !== undefined ? result.shareToken : (editSaved ? saved.shareToken : null),
+                shareState: result.shareState !== undefined ? result.shareState : (editSaved ? saved.shareState ?? null : null),
+                updatedAt: result.updatedAt,
+                hasEditedAnalysis: result.hasEditedAnalysis,
+                content: { ...analysis, analysis: result.editedAnalysis ?? editedContent ?? analysis.analysis },
+                createdAt: saved?.createdAt ?? result.updatedAt,
+                staleness: editSaved ? saved.staleness : null,
+            });
+            setDraft(null);
+            setEditedContent(null);
+            refreshHistory();
+        } catch {
+            if (request.current()) setAnalysisError('保存报告失败，请重试。');
+        } finally {
+            if (request.current()) setSaving(false);
+        }
+    };
+
+    const copyLink = async (report: Pick<SavedReport, 'id' | 'shareToken'>, historyItem = false) => {
+        if (!report.shareToken) return;
+        const request = startCopy();
+        try {
+            await navigator.clipboard.writeText(window.location.origin + '/share/' + report.shareToken);
+            if (!request.current()) return;
+            setCopied(report.id);
+            setTimeout(() => { if (request.current()) setCopied(null); }, 2000);
+        } catch {
+            if (request.current()) (historyItem ? setDetailError : setAnalysisError)('复制分享链接失败，请重试。');
+        }
+    };
+
+    const applyShareUpdate = (reportId: number, shareState: ReportShareState, updatedAt?: string) => {
+        setSaved(prev => (prev && prev.id === reportId ? {
+            ...prev,
+            shareToken: shareState.shareToken,
+            shareState,
+            updatedAt: updatedAt ?? prev.updatedAt,
+        } : prev));
+        setHistory(prev => prev && ({
+            ...prev,
+            items: prev.items.map(item => (item.id === reportId ? {
+                ...item,
+                shareToken: shareState.shareToken,
+                shareState,
+                updatedAt: updatedAt ?? item.updatedAt,
+            } : item)),
+        }));
+    };
+
+    const handleIssueShare = async (reportId: number, historyItem = false) => {
+        setShareActionReportId(reportId);
+        if (historyItem) setDetailError(null);
+        else setAnalysisError(null);
+        try {
+            const res = await fetch(`/api/analytics/report/${reportId}/share`, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${token}`
-                },
-                body: JSON.stringify({
-                    accountId,
-                    dateRangeStart: dateRange.start,
-                    dateRangeEnd: dateRange.end,
-                    // 优先使用后端生成分析时的快照数据，确保与 AI 文本中的数字一致
-                    reportData: analysis.reportSnapshot || data,
-                    snapshotMeta: analysis.snapshotMeta,
-                    analysis: analysis.analysis,
-                    model: analysis.model
-                })
+                headers: reportHeaders(),
+                body: JSON.stringify({ expiresInDays: shareExpiryDays }),
             });
-            if (res.ok) {
-                const json: SaveReportResponse = await res.json();
-                setReportId(json.id);
-                setShareToken(json.shareToken);
-                await fetchHistoryReports();
-                return json;
+            const result = await res.json();
+            if (!res.ok || !result.shareState) {
+                const msg = result?.error || '生成分享链接失败，请重试。';
+                if (historyItem) setDetailError(msg);
+                else setAnalysisError(msg);
+                return;
             }
-        } catch (err) {
-            console.error('Save report error:', err);
-        } finally {
-            setSaving(false);
-        }
-        return null;
-    };
-
-    // Copy share link
-    const handleCopyShareLink = async () => {
-        if (!shareToken) return;
-        const shareUrl = `${window.location.origin}/share/${shareToken}`;
-        try {
-            await navigator.clipboard.writeText(shareUrl);
-            setCopied(true);
-            setTimeout(() => setCopied(false), 2000);
-        } catch (err) {
-            console.error('Copy failed:', err);
-        }
-    };
-
-    // Start editing
-    const handleStartEdit = () => {
-        if (analysis) {
-            setEditedContent(analysis.analysis);
-            setIsEditing(true);
-        }
-    };
-
-    // Save edited content
-    const handleSaveEdit = async () => {
-        let effectiveReportId = reportId;
-        let effectiveShareToken = shareToken;
-
-        if (!effectiveReportId) {
-            const savedReport = await handleSaveReport();
-            effectiveReportId = savedReport?.id ?? null;
-            effectiveShareToken = savedReport?.shareToken ?? effectiveShareToken;
-        }
-
-        if (!effectiveReportId) return;
-
-        setSaving(true);
-        try {
-            const token = localStorage.getItem('token');
-            const res = await fetch(`/api/analytics/report/${effectiveReportId}`, {
-                method: 'PUT',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${token}`
-                },
-                body: JSON.stringify({
-                    editedAnalysis: editedContent
-                })
-            });
-            if (res.ok) {
-                const updatedReport = await res.json();
-                setAnalysis(prev => prev ? { ...prev, analysis: editedContent } : null);
-                setReportId(effectiveReportId);
-                if (effectiveShareToken) {
-                    setShareToken(effectiveShareToken);
-                }
-                setHistoryReports(prev => prev.map(report =>
-                    report.id === effectiveReportId
-                        ? { ...report, analysis: editedContent, updatedAt: updatedReport.updatedAt }
-                        : report
-                ));
-                await fetchHistoryReports();
-                setIsEditing(false);
+            applyShareUpdate(reportId, result.shareState, result.updatedAt);
+            if (result.shareState.shareToken) {
+                void copyLink({ id: reportId, shareToken: result.shareState.shareToken }, historyItem);
             }
-        } catch (err) {
-            console.error('Save edit error:', err);
+        } catch {
+            const msg = '生成分享链接失败，请重试。';
+            if (historyItem) setDetailError(msg);
+            else setAnalysisError(msg);
         } finally {
-            setSaving(false);
+            setShareActionReportId(null);
         }
     };
 
-    // Cancel editing
-    const handleCancelEdit = () => {
-        setIsEditing(false);
-        setEditedContent('');
-    };
-
-    // History Actions
-    const handleDeleteHistory = async (id: number, e: React.MouseEvent) => {
-        e.stopPropagation();
-        if (!confirm('确定要删除这条报告记录吗？此操作无法撤销。')) return;
-
-        setDeletingId(id);
+    const handleRevokeShare = async (reportId: number, historyItem = false) => {
+        setShareActionReportId(reportId);
+        if (historyItem) setDetailError(null);
+        else setAnalysisError(null);
         try {
-            const token = localStorage.getItem('token');
-            const res = await fetch(`/api/analytics/report/${id}`, {
+            const res = await fetch(`/api/analytics/report/${reportId}/share`, {
                 method: 'DELETE',
-                headers: { 'Authorization': `Bearer ${token}` }
+                headers: reportHeaders(),
             });
-
-            if (res.ok) {
-                setHistoryReports(prev => prev.filter(r => r.id !== id));
-                if (expandedReportId === id) setExpandedReportId(null);
-            } else {
-                alert('删除失败');
+            const result = await res.json();
+            if (!res.ok || !result.shareState) {
+                const msg = result?.error || '撤销分享链接失败，请重试。';
+                if (historyItem) setDetailError(msg);
+                else setAnalysisError(msg);
+                return;
             }
-        } catch (error) {
-            console.error('Delete report error:', error);
-            alert('删除出错');
+            applyShareUpdate(reportId, result.shareState, result.updatedAt);
+            setCopied(prev => (prev === reportId ? null : prev));
+        } catch {
+            const msg = '撤销分享链接失败，请重试。';
+            if (historyItem) setDetailError(msg);
+            else setAnalysisError(msg);
         } finally {
-            setDeletingId(null);
+            setShareActionReportId(null);
         }
     };
 
-    const handleEditHistory = (report: HistoryReport, e: React.MouseEvent) => {
-        e.stopPropagation();
-        setEditingHistoryId(report.id);
-        setHistoryEditedContent(report.analysis);
-        // Ensure it is expanded
+    const loadHistoryDetail = async (report: HistoryReport) => {
+        const request = startDetail();
+        setDetailError(null);
         setExpandedReportId(report.id);
-    };
-
-    const handleCancelEditHistory = () => {
-        setEditingHistoryId(null);
-        setHistoryEditedContent('');
-    };
-
-    const handleUseHistoryPeriod = (report: HistoryReport, e: React.MouseEvent) => {
-        e.stopPropagation();
-        setDateRange({
-            start: report.dateRangeStart,
-            end: report.dateRangeEnd,
-        });
-        setHistoryExpanded(false);
-    };
-
-    const handleSaveHistory = async (id: number) => {
+        if (validAnalysis(report.analysis)) return;
         try {
-            const token = localStorage.getItem('token');
-            const res = await fetch(`/api/analytics/report/${id}`, {
-                method: 'PUT',
-                headers: {
-                    'Authorization': `Bearer ${token}`,
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ editedAnalysis: historyEditedContent })
+            const res = await fetch('/api/analytics/report/' + report.id + '?accountId=' + accountId, {
+                headers: reportHeaders(), signal: request.signal,
             });
-
-            if (res.ok) {
-                const updatedReport = await res.json();
-
-                // Update list
-                setHistoryReports(prev => prev.map(r =>
-                    r.id === id ? { ...r, analysis: historyEditedContent, updatedAt: updatedReport.updatedAt } : r
-                ));
-
-                if (reportId === id) {
-                    setAnalysis(prev => prev ? { ...prev, analysis: historyEditedContent } : prev);
-                }
-
-                setEditingHistoryId(null);
-                setHistoryEditedContent('');
-            } else {
-                alert('保存失败');
-            }
-        } catch (error) {
-            console.error('Update report error:', error);
-            alert('保存出错');
+            if (!res.ok) throw new Error();
+            const detail: HistoryReport = await res.json();
+            if (!request.current()) return;
+            if (detail.id !== report.id || !validAnalysis(detail.analysis)) throw new Error();
+            setHistory(prev => prev && { ...prev, items: prev.items.map(item => item.id === report.id ? { ...item, ...detail } : item) });
+        } catch {
+            if (request.current()) setDetailError('读取历史报告正文失败');
         }
     };
 
-    const handleShareHistory = async (report: HistoryReport, e: React.MouseEvent) => {
-        e.stopPropagation();
-
-        // Use existing share logic, but simpler: just generate link
-        // If it already has a token, use it. If not, we might need to generate one?
-        // Actually the backend `GET /reports` returns shareToken. 
-        // If shareToken is null, we might need to generate one. 
-        // But currently generate-link is tied to creating a report or checking existing.
-        // For simplicity, let's assume valid reports have tokens or we handle it later.
-        // Wait, regular generation flow generates token.
-
-        const token = report.shareToken;
-        // Construct link
-        if (token) {
-            const link = `${window.location.origin}/share/${token}`;
-            await navigator.clipboard.writeText(link);
-
-            // Show a visual feedback - maybe reuse 'copied' state or a local one?
-            // Since this is inside a list item, we might need a separate way to show "Copied!".
-            // For now, let's just alert or use a temporary state if possible.
-            alert('分享链接已复制到剪贴板');
+    const toggleHistoryItem = (report: HistoryReport) => {
+        if (historyEditedContent !== null || saving) return;
+        cancelCopy();
+        setCopied(null);
+        if (expandedReportId === report.id) {
+            cancelDetail();
+            setExpandedReportId(null);
         } else {
-            alert('无法生成分享链接');
+            void loadHistoryDetail(report);
         }
     };
 
-    const toggleHistoryItem = (id: number) => {
-        if (editingHistoryId === id) return; // Prevent collapse while editing
-        setExpandedReportId(prev => prev === id ? null : id);
+    const handleHistoryWrite = async (report: HistoryReport, deleting: boolean) => {
+        if (busy || isEditing || (!deleting && !validAnalysis(historyEditedContent))) return;
+        const request = startWrite();
+        setSaving(true);
+        setDetailError(null);
+        try {
+            const res = await fetch('/api/analytics/report/' + report.id, {
+                method: deleting ? 'DELETE' : 'PUT', headers: reportHeaders(), signal: request.signal,
+                body: JSON.stringify({ expectedUpdatedAt: report.updatedAt, ...(!deleting && { editedAnalysis: historyEditedContent }) }),
+            });
+            const result = await res.json();
+            if (!request.current()) return;
+            if (!res.ok) {
+                const conflict = deleting ? '报告已被更新或删除，未执行删除。请刷新后核对最新版本。' : conflictMessage;
+                setDetailError(result.code === 'REPORT_CONFLICT' ? conflict : result.error || '操作失败，请重试。');
+                return;
+            }
+            const matchesPeriod = report.dateRangeStart === dateRange.start && report.dateRangeEnd === dateRange.end;
+            if (matchesPeriod || saved?.id === report.id) cancelAnalysis();
+            if (deleting) {
+                setSaved(prev => prev?.id === report.id ? null : prev);
+                if (matchesPeriod || saved?.id === report.id) setAnalysisError(null);
+                refreshHistory();
+            } else {
+                const text: string = result.editedAnalysis ?? historyEditedContent;
+                const updated = { ...report, analysis: text, updatedAt: result.updatedAt, hasEditedAnalysis: true };
+                setHistory(prev => prev && { ...prev, items: prev.items.map(item => item.id === report.id ? updated : item) });
+                if (saved?.id === report.id || (!saved && matchesPeriod)) {
+                    setSaved({ ...updated, content: { ...saved?.content, analysis: text, model: report.model,
+                        aiGenerated: saved?.content?.aiGenerated ?? true, snapshotMeta: report.snapshotMeta } });
+                }
+            }
+            setHistoryEditedContent(null);
+        } catch {
+            if (request.current()) setDetailError('操作失败，请重试。');
+        } finally {
+            if (request.current()) setSaving(false);
+        }
+    };
+
+    const confirmWrite = () => {
+        if (!confirmation) return;
+        setConfirmation(null);
+        if (confirmation.kind === 'save') void handleSaveReport(confirmation);
+        else void handleHistoryWrite(confirmation.report, confirmation.kind === 'delete');
     };
 
     // Prompt editor handlers
@@ -912,797 +920,328 @@ export default function AnalyticsModule({ accountId }: AnalyticsModuleProps) {
         setCustomPrompt(defaultPrompt);
     };
 
-    if (loading) {
-        return (
-            <div className="analytics-module">
-                <div className="analytics-loading">
-                    <Loader2 className="spinning" size={32} />
-                    <span>加载数据中...</span>
-                </div>
-            </div>
-        );
-    }
+    const renderedAnalysisHtml = useMemo(
+        () => (analysis?.analysis ? renderMarkdown(analysis.analysis) : ''),
+        [analysis?.analysis],
+    );
 
-    if (error) {
-        return (
-            <div className="analytics-module">
-                <div className="analytics-error">
-                    <span>{error}</span>
-                    <button onClick={() => setDateRange(getDefaultDateRange)}>重试</button>
-                </div>
-            </div>
-        );
-    }
+    const expandedHistoryReport = useMemo(
+        () => historyReports?.find(r => r.id === expandedReportId) ?? null,
+        [historyReports, expandedReportId],
+    );
+    const renderedExpandedHistoryHtml = useMemo(
+        () => (expandedHistoryReport?.analysis ? renderMarkdown(expandedHistoryReport.analysis) : ''),
+        [expandedHistoryReport?.analysis],
+    );
 
-    if (!data) {
-        return (
-            <div className="analytics-module">
-                <div className="analytics-empty">暂无数据</div>
-            </div>
-        );
-    }
+    const tools = <>
+        <DateRangePicker startDate={dateRange.start} endDate={dateRange.end} onChange={(start, end) => setDateRange(start && end ? { start, end } : beijingWeek())} maxDate={todayBeijing()} align="right" variant="compact" />
+        <button type="button" className="dp-tool" onClick={() => handleExport('excel')} disabled={!!exporting}>
+            {exporting === 'excel' ? <Loader2 className="spinning" size={13} /> : <FileSpreadsheet size={13} />}导出 Excel</button>
+    </>;
+
+    if (loading) return <div className="dp"><DataPageTop title="数据分析" tools={tools} /><p className="dp-empty"><Loader2 className="spinning" size={14} /> 加载数据中…</p></div>;
+    if (error) return <div className="dp"><DataPageTop title="数据分析" tools={tools} /><p className="dp-empty">{error} <button type="button" className="dp-link" onClick={() => setRetry(value => value + 1)}>重试</button></p></div>;
+    if (!data) return <div className="dp"><DataPageTop title="数据分析" tools={tools} /><p className="dp-empty">暂无数据</p></div>;
 
     const savedReportMessage = buildStalenessMessage(savedReportContext?.staleness);
+    const status = data.summary.current.handlingStatus;
+    const totalTrend = parseTrend(data.summary.changeRate);
+    const senders = data.senderStats;
 
     return (
-        <div className="analytics-module">
-            {/* Header */}
-            <div className="analytics-header">
-                <div className="header-left">
-                    <h2>数据分析</h2>
-                    <span className="account-badge">{data.accountLabel}</span>
-                </div>
-                <div className="header-center">
-                    <DateRangePicker
-                        startDate={dateRange.start}
-                        endDate={dateRange.end}
-                        onChange={(start, end) => setDateRange({ start, end })}
-                        maxDate={formatDateISO(new Date())}
-                    />
-                </div>
-                <div className="header-right">
-                    <button
-                        className="export-btn"
-                        onClick={() => handleExport('excel')}
-                        disabled={!!exporting}
-                    >
-                        {exporting === 'excel' ? <Loader2 className="spinning" size={14} /> : <FileSpreadsheet size={14} />}
-                        <span>导出Excel</span>
-                    </button>
-                    <button
-                        className="export-btn disabled-btn"
-                        disabled={true}
-                        title="PDF 导出功能开发中"
-                    >
-                        <FileText size={14} />
-                        <span>导出PDF</span>
-                    </button>
-                </div>
-            </div>
+        <div className="dp an fade-in">
+            <DataPageTop title="数据分析" meta={`${data.accountLabel} · ${data.period.label}，对比 ${data.comparePeriod.label}`} tools={tools} />
 
-            {/* === KPI Overview === */}
-            <section className="analytics-section">
-                <div className="section-header-with-action">
-                    <div className="analytics-section-heading">
-                        <h3 className="section-title">
-                            周度数据概览
-                            <span className="ai-hint">({getDateRangeLabel()})</span>
-                        </h3>
-                    </div>
-                </div>
+            <Hero value={formatCount(data.summary.current.total)} unit="封来信">
+                {data.summary.changeRate && <>比上一周期 <b className={totalTrend === 'up' ? 'is-up' : totalTrend === 'down' ? 'is-down' : undefined}>{data.summary.changeRate}</b>（上一周期 {formatCount(data.summary.previous.total)} 封）。</>}
+                {senders && <>共 <b>{formatCount(senders.currentUnique)}</b> 位用户来信，其中新用户 <b>{formatCount(senders.newSenders)}</b> 位、再次来信 <b>{formatCount(senders.repeatSenders)}</b> 位。</>}
+                日均 <b>{formatCount(averageDailyEmails)}</b> 封{peakTrendPoint ? <>，{peakTrendPoint.dateShort} 最多（<b>{formatCount(peakTrendPoint.count)}</b> 封）</> : null}。
+                {status.pending_verification > 0 && <>目前 <b className="is-warn">{formatCount(status.pending_verification)}</b> 封等待核实。</>}
+            </Hero>
 
-                <div className="kpi-grid-container">
-                    {/* 本周邮件量卡片 */}
-                    <div className="kpi-card-item primary data-card analytics-kpi-card analytics-kpi-card-featured">
-                        <div className="analytics-kpi-card-head">
-                            <div className="kpi-label">本周邮件总量</div>
-                            <span className="analytics-kpi-chip analytics-kpi-chip-neutral">核心指标</span>
-                        </div>
-                        <div className="kpi-value-group">
-                            <span className="kpi-value">{data?.summary.current.total || 0}</span>
-                            {data?.summary.changeRate && (
-                                <span className={`kpi-trend ${parseTrend(data.summary.changeRate)}`}>
-                                    <TrendIcon trend={parseTrend(data.summary.changeRate)} />
-                                    {data.summary.changeRate}
-                                </span>
-                            )}
-                        </div>
-                        <div className="analytics-kpi-support-row">
-                            <div className="analytics-kpi-support-item">
-                                <span className="analytics-kpi-support-label">回复完结</span>
-                                <span className="analytics-kpi-support-value success">{data?.summary.current.handlingStatus.replied_closed || 0}</span>
-                            </div>
-                            <div className="analytics-kpi-support-item">
-                                <span className="analytics-kpi-support-label">持续跟进</span>
-                                <span className="analytics-kpi-support-value accent">{data?.summary.current.handlingStatus.replied_followup || 0}</span>
-                            </div>
-                            <div className="analytics-kpi-support-item">
-                                <span className="analytics-kpi-support-label">当前挂起</span>
-                                <span className="analytics-kpi-support-value danger">{data?.summary.current.handlingStatus.on_hold || 0}</span>
-                            </div>
-                        </div>
-                    </div>
-
-                    {/* 独立发件人统计卡片 */}
-                    <div className="kpi-card-item secondary data-card analytics-kpi-card">
-                        <div className="analytics-kpi-card-head">
-                            <div className="kpi-label">用户维度概览</div>
-                            <span className="analytics-kpi-chip analytics-kpi-chip-blue">去重视角</span>
-                        </div>
-                        <div className="kpi-value-group">
-                            <span className="kpi-value">{data?.senderStats?.currentUnique || 0}</span>
-                            {data?.senderStats?.changeRate && (
-                                <span className={`kpi-trend ${parseTrend(data.senderStats.changeRate)}`}>
-                                    <TrendIcon trend={parseTrend(data.senderStats.changeRate)} />
-                                    {data.senderStats.changeRate}
-                                </span>
-                            )}
-                        </div>
-                        <div className="analytics-kpi-support-row">
-                            <div className="analytics-kpi-support-item">
-                                <span className="analytics-kpi-support-label">新发件人</span>
-                                <span className="analytics-kpi-support-value info">{data?.senderStats?.newSenders || 0} 人</span>
-                            </div>
-                            <div className="analytics-kpi-support-item">
-                                <span className="analytics-kpi-support-label">复发用户</span>
-                                <span className="analytics-kpi-support-value accent">{data?.senderStats?.repeatSenders || 0} 人</span>
-                            </div>
-                            <div className="analytics-kpi-support-item">
-                                <span className="analytics-kpi-support-label">上周发件人</span>
-                                <span className="analytics-kpi-support-value muted">{data?.senderStats?.previousUnique || 0} 人</span>
-                            </div>
-                        </div>
-                    </div>
-
-                    {/* 日均及峰值卡片 */}
-                    <div className="kpi-card-item tertiary data-card analytics-kpi-card">
-                        <div className="analytics-kpi-card-head">
-                            <div className="kpi-label">节奏与峰值</div>
-                            <span className="analytics-kpi-chip analytics-kpi-chip-green">流量波动</span>
-                        </div>
-                        <div className="kpi-item-row analytics-kpi-stack">
-                            <div className="analytics-kpi-inline-header">
-                                <span className="analytics-kpi-support-label">日均进线量</span>
-                                <span className="analytics-kpi-support-label">峰值日</span>
-                            </div>
-                            <div className="kpi-value-group analytics-kpi-stack-values">
-                                <span className="kpi-value analytics-kpi-compact-value">{averageDailyEmails}</span>
-                                <div className="analytics-kpi-peak">
-                                    <span className="analytics-kpi-peak-value">
-                                        {peakTrendPoint ? `${peakTrendPoint.count} 封` : '--'}
-                                    </span>
-                                    <span className="analytics-kpi-peak-label">
-                                        {peakTrendPoint
-                                            ? new Date(peakTrendPoint.date).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' })
-                                            : '--'}
-                                    </span>
-                                </div>
-                            </div>
-                        </div>
-                        <div className="analytics-kpi-meter">
-                            <div className="analytics-kpi-meter-header">
-                                <span className="analytics-kpi-support-label">排队 / 等待核实</span>
-                                <span className="analytics-kpi-meter-value">{data?.summary.current.handlingStatus.pending_verification || 0}</span>
-                            </div>
-                            <div className="analytics-kpi-meter-track">
-                                <div
-                                    className="analytics-kpi-meter-fill"
-                                    style={{
-                                        width: `${Math.min(100, ((data?.summary.current.handlingStatus.pending_verification || 0) / Math.max(1, data?.summary.current.total || 1)) * 100)}%`,
-                                    }}
-                                />
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </section>
-
-            {/* === Trend Chart Section === */}
-            {data && data.dailyTrend.length > 0 && (
-                <section className="analytics-section">
-                    <div className="analytics-section-heading analytics-chart-header">
-                        <div>
-                            <h3 className="section-title">数量趋势对比 <span className="ai-hint">(本时间段 vs 前一时间段)</span></h3>
-                        </div>
-                        <div className="analytics-chart-meta">
-                            <div className="analytics-chart-meta-item">
-                                <span className="analytics-chart-meta-label">峰值</span>
-                                <strong>{peakTrendPoint ? `${peakTrendPoint.count} 封` : '--'}</strong>
-                            </div>
-                            <div className="analytics-chart-meta-item">
-                                <span className="analytics-chart-meta-label">峰值日期</span>
-                                <strong>{peakTrendPoint ? peakTrendPoint.dateShort : '--'}</strong>
-                            </div>
-                            <div className="analytics-chart-meta-item">
-                                <span className="analytics-chart-meta-label">日均</span>
-                                <strong>{averageDailyEmails} 封</strong>
-                            </div>
-                        </div>
-                    </div>
-                    <div className="chart-panel chart-panel-seamless analytics-chart-shell" style={{ height: 320 }}>
+            {data.dailyTrend.length > 0 && <div className="dp-cols">
+                <section className="dp-section">
+                    <SectionLabel title="每日来信" meta="深色为最多的一天" />
+                    <div className="dp-chart">
                         <ResponsiveContainer width="100%" height="100%">
-                            <BarChart data={data.dailyTrend} margin={{ top: 24, right: 18, left: 0, bottom: 8 }} barSize={20} barCategoryGap="26%">
-                                <CartesianGrid strokeDasharray="2 10" vertical={false} stroke="var(--border-subtle)" />
-                                <XAxis
-                                    dataKey="dateShort"
-                                    stroke="var(--text-muted)"
-                                    fontSize={12}
-                                    tickLine={false}
-                                    axisLine={false}
-                                    dy={12}
-                                />
-                                <YAxis
-                                    stroke="var(--text-muted)"
-                                    fontSize={12}
-                                    tickLine={false}
-                                    axisLine={false}
-                                    allowDecimals={false}
-                                />
-                                <Tooltip cursor={{ fill: 'rgba(255,255,255,0.03)' }} content={<TrendChartTooltip />} />
-                                <Bar
-                                    dataKey="count"
-                                    radius={[8, 8, 2, 2]}
-                                >
-                                    {data.dailyTrend.map((entry, index) => (
-                                        <Cell
-                                            key={`trend-cell-${entry.date}-${index}`}
-                                            fill={entry.date === peakTrendPoint?.date ? 'var(--accent-gold)' : 'var(--border-strong)'}
-                                        />
-                                    ))}
+                            <BarChart data={data.dailyTrend} margin={{ top: 8, right: 0, left: -16, bottom: 0 }} barCategoryGap="24%">
+                                <CartesianGrid vertical={false} stroke="var(--dp-line)" />
+                                <XAxis dataKey="dateShort" tickLine={false} axisLine={false} fontSize={12} stroke="var(--dp-muted)" minTickGap={12} />
+                                <YAxis tickLine={false} axisLine={false} fontSize={12} stroke="var(--dp-muted)" allowDecimals={false} />
+                                <Tooltip {...chartTooltip} cursor={{ fill: 'var(--dp-line)' }} formatter={value => [`${value ?? 0} 封`, '来信']} />
+                                <Bar dataKey="count" radius={[2, 2, 0, 0]} isAnimationActive={false}>
+                                    {data.dailyTrend.map((entry, index) => <Cell key={`${entry.date}-${index}`} fill={entry.date === peakTrendPoint?.date ? 'var(--dp-accent)' : 'oklch(70% 0.10 268 / 0.55)'} />)}
                                 </Bar>
                             </BarChart>
                         </ResponsiveContainer>
                     </div>
                 </section>
-            )}
+                <section className="dp-section">
+                    <SectionLabel title="处理状态" meta={`${formatCount(data.summary.current.total)} 封`} />
+                    <StackBar items={[
+                        { key: 'replied_closed', label: '回复完结', value: status.replied_closed || 0, color: 'var(--dp-c1)' },
+                        { key: 'replied_followup', label: '持续跟进', value: status.replied_followup || 0, color: 'var(--dp-c2)' },
+                        { key: 'pending_verification', label: '等待核实', value: status.pending_verification || 0, color: 'var(--dp-c3)' },
+                        { key: 'on_hold', label: '挂起', value: status.on_hold || 0, color: 'var(--dp-c4)' },
+                        { key: 'unset', label: '未设置', value: status.unset || 0, color: 'oklch(90% 0.006 68)' },
+                    ]} />
+                    {senders && <div className="an-senders" style={{ marginTop: 32 }}>
+                        <SectionLabel title="来信用户" meta={senders.changeRate ? `环比 ${senders.changeRate}` : undefined} />
+                        <KpiRow items={[
+                            { key: 'unique', label: '本期', value: formatCount(senders.currentUnique) },
+                            { key: 'new', label: '新用户', value: formatCount(senders.newSenders) },
+                            { key: 'repeat', label: '再次来信', value: formatCount(senders.repeatSenders) },
+                            { key: 'previous', label: '上一周期', value: formatCount(senders.previousUnique) },
+                        ]} />
+                    </div>}
+                </section>
+            </div>}
 
-            {/* Module 2: Category Statistics */}
-            <section className="analytics-section">
-                <div className="analytics-section-heading analytics-table-heading">
-                    <div>
-                        <h3 className="section-title">邮件问题类型统计</h3>
-                    </div>
-                    <div className="analytics-table-caption">按本周邮件量排序，子行展示去重口径与专项统计</div>
-                </div>
-                <div className="modern-table-wrapper analytics-table-shell">
-                    <table className="modern-table">
-                        <thead>
-                            <tr>
-                                <th style={{ width: '35%' }}>问题类型</th>
-                                <th style={{ width: '35%' }}>占比</th>
-                                <th style={{ width: '10%' }} className="text-right">本周</th>
-                                <th style={{ width: '10%' }} className="text-right">上周</th>
-                                <th style={{ width: '10%' }} className="text-right">变化</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {data.categoryStats.map((cat, idx) => {
-                                const trend = parseTrend(cat.changeRate);
-                                const total = data.summary.current.total || 1;
-                                const percent = Math.round((cat.current / total) * 100);
-
-                                return (
-                                    <React.Fragment key={idx}>
-                                        <tr>
-                                            <td>{cat.displayName}</td>
-                                            <td>
-                                                <div className="progress-cell-content">
-                                                    <div className="progress-bar-bg">
-                                                        <div
-                                                            className="progress-bar-fill"
-                                                            style={{ width: `${Math.min(percent, 100)}%` }}
-                                                        />
-                                                    </div>
-                                                    <span className="progress-text">{percent}%</span>
-                                                </div>
-                                            </td>
-                                            <td className="number">{cat.current}</td>
-                                            <td className="number" style={{ color: 'var(--text-muted)' }}>{cat.previous}</td>
-                                            <td>
-                                                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                                                    <div className={`kpi-trend ${trend}`} style={{ width: 'fit-content' }}>
-                                                        <TrendIcon trend={trend} />
-                                                        <span>{cat.changeRate}</span>
-                                                    </div>
-                                                </div>
-                                            </td>
-                                        </tr>
-                                        {shouldShowDedupeStats(cat.dedupeStats) && (() => {
-                                            const dedupe = cat.dedupeStats!;
-                                            return (
-                                            <tr className="retention-stats-row dedupe-stats-row">
-                                                <td colSpan={5}>
-                                                    <div className="analytics-dedupe-note">
-                                                        <div className="analytics-dedupe-note-head">
-                                                            <span className="analytics-dedupe-note-kicker">去重口径</span>
-                                                            <div className="analytics-dedupe-note-summary">
-                                                                本周 <strong>{dedupe.currentUniqueSenders}</strong> 位用户贡献 <strong>{cat.current}</strong> 封邮件，
-                                                                其中 <strong>{dedupe.currentRepeatSenderCount}</strong> 位用户重复跟进，
-                                                                额外产生 <strong>{dedupe.currentExtraRepeatEmails}</strong> 封重复邮件。
-                                                            </div>
-                                                        </div>
-                                                        <div className="analytics-dedupe-note-metrics">
-                                                            <span className="analytics-dedupe-pill">
-                                                                去重用户 <strong>{dedupe.currentUniqueSenders}</strong> 人
-                                                            </span>
-                                                            <span className="analytics-dedupe-pill">
-                                                                重复来信 <strong>{dedupe.currentRepeatSenderCount}</strong> 人
-                                                            </span>
-                                                            <span className="analytics-dedupe-pill">
-                                                                额外重复 <strong>{dedupe.currentExtraRepeatEmails}</strong> 封
-                                                            </span>
-                                                        </div>
-                                                        <div className="analytics-dedupe-note-foot">
-                                                            上周去重 <strong>{dedupe.previousUniqueSenders}</strong> 人；
-                                                            本周有 <strong>{dedupe.currentEmailsFromRepeatSenders}</strong> 封邮件来自重复来信用户。
-                                                        </div>
-                                                    </div>
-                                                </td>
-                                            </tr>
-                                            );
-                                        })()}
-                                        {/* 退款挽留率子行 */}
-                                        {cat.retentionStats && (
-                                            <tr className="retention-stats-row">
-                                                <td colSpan={5}>
-                                                    <div className="retention-stats-content">
-                                                        <div className="retention-main">
-                                                            <Activity size={16} className="retention-icon-svg" />
-                                                            <span className="retention-label">挽留率</span>
-                                                            <span className={`retention-rate-badge ${parseFloat(cat.retentionStats.retentionRate) >= 70 ? 'good' : parseFloat(cat.retentionStats.retentionRate) >= 50 ? 'normal' : 'poor'}`}>
-                                                                {cat.retentionStats.retentionRate}
-                                                            </span>
-                                                        </div>
-                                                        <div className="retention-divider"></div>
-                                                        <div className="retention-stats-group">
-                                                            <span className="retention-stat success">
-                                                                <CheckCircle2 size={14} />
-                                                                成功 <strong>{cat.retentionStats.retainedUsers}</strong> 人
-                                                            </span>
-                                                            <span className="retention-stat fail">
-                                                                <XCircle size={14} />
-                                                                失败 <strong>{cat.retentionStats.lostUsers}</strong> 人
-                                                            </span>
-                                                            <span className="retention-stat excluded" title="首封邮件即表示争议退款的用户，不计入挽留率计算">
-                                                                <Ban size={14} />
-                                                                排除 <strong>{cat.retentionStats.directDisputeUsers}</strong> 人
-                                                            </span>
-                                                        </div>
-                                                        <div className="retention-divider"></div>
-                                                        <div className="retention-summary">
-                                                            <span className="summary-label">
-                                                                <Scale size={14} style={{ marginRight: 4, display: 'inline-block', verticalAlign: 'text-bottom' }} />
-                                                                统计口径
-                                                            </span>
-                                                            <span className="summary-value">
-                                                                <strong>{cat.retentionStats.totalUsers}</strong> 用户 / <strong>{cat.current}</strong> 封邮件
-                                                            </span>
-                                                        </div>
-                                                    </div>
-                                                </td>
-                                            </tr>
-                                        )}
-                                    </React.Fragment>
-                                );
-                            })}
-                            {data.categoryStats.length === 0 && (
-                                <tr>
-                                    <td colSpan={5} className="empty-row" style={{ textAlign: 'center', padding: '32px', color: 'var(--text-muted)' }}>暂无分类数据</td>
-                                </tr>
-                            )}
-                        </tbody>
-                    </table>
-                </div>
+            <section className="dp-section an-block">
+                <SectionLabel title="问题类型" meta="按本期来信量排序，人数按发件人去重" />
+                {data.categoryStats.length ? <CategoryStatsTable
+                    rows={data.categoryStats}
+                    total={{
+                        current: data.summary.current.total,
+                        previous: data.summary.previous.total,
+                        changeRate: data.summary.changeRate,
+                        overall: data.overallDedupe,
+                    }}
+                    showShare
+                /> : <p className="dp-empty">暂无分类数据</p>}
             </section>
 
-            {/* Module 4: AI Analysis */}
-            <section className="analytics-section">
-                <div className="section-header-with-action">
-                    <div className="analytics-section-heading analytics-report-heading">
-                        <div>
-                            <h3 className="section-title">邮件问题分析</h3>
-                        </div>
-                    </div>
-                    <div className="section-actions">
-                        <div className="analytics-model-toolbar">
-                            <div className="custom-dropdown-container" ref={modelDropdownRef}>
-                                <button
-                                    className={`custom-select-trigger ${modelDropdownOpen ? 'active' : ''}`}
-                                    onClick={() => !analysisLoading && setModelDropdownOpen(!modelDropdownOpen)}
-                                    disabled={analysisLoading}
-                                    title="选择 AI 分析模型"
-                                >
-                                    <Sparkles size={14} style={{ color: 'var(--accent-gold)' }} />
-                                    <span className="custom-select-label">
-                                        {selectedModelKey ? selectedModelKey.split(':')[1] : '选择模型'}
-                                    </span>
-                                    <ChevronDown size={14} className={`chevron ${modelDropdownOpen ? 'rotated' : ''}`} />
-                                </button>
-
-                                {modelDropdownOpen && (
-                                    <div className="custom-dropdown-menu">
-                                        <div className="custom-dropdown-list">
-                                            {availableModels.map(p => (
-                                                <div key={p.id}>
-                                                    <div className="custom-dropdown-header" style={{ margin: '0 -4px 4px -4px' }}>{p.name}</div>
-                                                    {p.models.map(m => {
-                                                        const val = `${p.id}:${m}`;
-                                                        return (
-                                                            <button
-                                                                key={val}
-                                                                className={`custom-dropdown-item ${selectedModelKey === val ? 'selected' : ''}`}
-                                                                onClick={() => {
-                                                                    setSelectedModelKey(val);
-                                                                    setModelDropdownOpen(false);
-                                                                }}
-                                                            >
-                                                                <span>{m}</span>
-                                                                {selectedModelKey === val && <Check size={14} className="custom-check-icon" />}
-                                                            </button>
-                                                        );
-                                                    })}
-                                                </div>
-                                            ))}
-                                        </div>
-                                    </div>
-                                )}
-                            </div>
-
-                            <button
-                                className="action-btn prompt-btn analytics-inline-prompt-btn"
-                                onClick={handleOpenPromptEditor}
-                                disabled={analysisLoading}
-                                title={isCustomPrompt ? "编辑自定义提示词" : "自定义提示词"}
-                            >
-                                <Settings size={14} />
-                                {isCustomPrompt && <span className="custom-badge">自定义</span>}
-                            </button>
-                        </div>
-
-                        {/* 分析后的操作按钮 */}
-                        {analysis && !analysisLoading && !isEditing && (
-                            <>
-                                <button
-                                    className="action-btn edit-btn"
-                                    onClick={handleStartEdit}
-                                    title="编辑内容"
-                                >
-                                    <Edit3 size={14} />
-                                    <span>编辑</span>
-                                </button>
-                                {shareToken ? (
-                                    <button
-                                        className={`action-btn share-btn ${copied ? 'copied' : ''}`}
-                                        onClick={handleCopyShareLink}
-                                        title="复制分享链接"
-                                    >
-                                        {copied ? <Check size={14} /> : <Copy size={14} />}
-                                        <span>{copied ? '已复制' : '复制链接'}</span>
-                                    </button>
-                                ) : (
-                                    <button
-                                        className="action-btn share-btn"
-                                        onClick={handleSaveReport}
-                                        disabled={saving}
-                                        title="生成分享链接"
-                                    >
-                                        {saving ? <Loader2 className="spinning" size={14} /> : <Link2 size={14} />}
-                                        <span>{saving ? '保存中...' : '分享链接'}</span>
-                                    </button>
-                                )}
-                            </>
-                        )}
-                        {/* 编辑模式的按钮 */}
-                        {isEditing && (
-                            <>
-                                <button
-                                    className="action-btn save-btn"
-                                    onClick={handleSaveEdit}
-                                    disabled={saving}
-                                >
-                                    {saving ? <Loader2 className="spinning" size={14} /> : <Save size={14} />}
-                                    <span>{saving ? '保存中...' : '保存'}</span>
-                                </button>
-                                <button
-                                    className="action-btn cancel-btn"
-                                    onClick={handleCancelEdit}
-                                >
-                                    <X size={14} />
-                                    <span>取消</span>
-                                </button>
-                            </>
-                        )}
-                        {/* 生成分析按钮 */}
-                        <button
-                            className="generate-analysis-btn"
-                            onClick={handleGenerateAnalysis}
-                            disabled={analysisLoading}
-                        >
-                            {analysisLoading ? (
-                                <>
-                                    <Loader2 className="spinning" size={14} />
-                                    <span>生成中...</span>
-                                </>
-                            ) : analysis ? (
-                                <>
-                                    <RefreshCw size={14} />
-                                    <span>重新生成</span>
-                                </>
-                            ) : (
-                                <>
-                                    <Sparkles size={14} />
-                                    <span>生成分析</span>
-                                </>
-                            )}
+            <section className="dp-section an-block">
+                <SectionLabel title="AI 分析报告" meta={analysis ? (analysis.aiGenerated ? undefined : '基础统计版本') : '数量超过 10 封的问题类型会再细分子类型'} />
+                <div className="an-toolbar">
+                    <div className="custom-dropdown-container" ref={modelDropdownRef}>
+                        <button type="button" className={`dp-tool ${modelDropdownOpen ? 'is-open' : ''}`} onClick={() => !analysisLoading && setModelDropdownOpen(!modelDropdownOpen)} disabled={analysisLoading} title="选择 AI 分析模型">
+                            <Sparkles size={13} />{selectedModelKey ? selectedModelKey.split(':')[1] : '选择模型'}<ChevronDown size={13} />
                         </button>
+                        {modelDropdownOpen && <div className="custom-dropdown-menu"><div className="custom-dropdown-list">
+                            {availableModels.map(provider => <div key={provider.id}>
+                                <div className="custom-dropdown-header" style={{ margin: '0 -4px 4px -4px' }}>{provider.name}</div>
+                                {provider.models.map(model => {
+                                    const value = `${provider.id}:${model}`;
+                                    return <button key={value} type="button" className={`custom-dropdown-item ${selectedModelKey === value ? 'selected' : ''}`} onClick={() => { explicitModel.current = true; setSelectedModelKey(value); setModelDropdownOpen(false); }}>
+                                        <span>{model}</span>{selectedModelKey === value && <Check size={14} className="custom-check-icon" />}</button>;
+                                })}
+                            </div>)}
+                        </div></div>}
                     </div>
+                    <button type="button" className="dp-tool" onClick={handleOpenPromptEditor} disabled={analysisLoading} title={isCustomPrompt ? '编辑自定义提示词' : '自定义提示词'}>
+                        <Settings size={13} />{isCustomPrompt ? '提示词（已自定义）' : '提示词'}</button>
+                    <span className="an-toolbar-gap" />
+                    {hasUnsavedDraft && <strong className="is-warn">未保存草稿</strong>}
+                    {analysis && !analysisLoading && !isEditing && <>
+                        <button type="button" className="dp-tool" disabled={saving || historyEditedContent !== null} onClick={() => setEditedContent(analysis.analysis)}><Edit3 size={13} />编辑</button>
+                        {hasUnsavedDraft && <button type="button" className="dp-tool" disabled={saving} onClick={() => { setDraft(null); setAnalysisError(null); }}>
+                            {saved?.content ? '放弃草稿，恢复已保存版本' : '放弃草稿'}</button>}
+                        {(hasUnsavedDraft || !saved) ? (
+                            <button type="button" className="dp-tool" onClick={() => handleSaveReport()} disabled={saving || historyEditedContent !== null}>
+                                <Save size={13} />{saving ? '保存中…' : saved ? '更新已保存报告' : '保存报告'}
+                            </button>
+                        ) : (
+                            <>
+                                {saved.shareToken ? (
+                                    <>
+                                        <button type="button" className="dp-tool" onClick={() => copyLink(saved)}>
+                                            {copied === saved.id ? <Check size={13} /> : <Copy size={13} />}
+                                            {copied === saved.id ? '已复制' : '复制分享链接'}
+                                        </button>
+                                        <select
+                                            className="dp-tool"
+                                            aria-label="分享有效期"
+                                            value={shareExpiryDays}
+                                            disabled={shareActionReportId === saved.id}
+                                            onChange={e => setShareExpiryDays(Number(e.target.value) as 1 | 7 | 30)}
+                                        >
+                                            <option value={1}>1 天</option>
+                                            <option value={7}>7 天</option>
+                                            <option value={30}>30 天</option>
+                                        </select>
+                                        <button
+                                            type="button"
+                                            className="dp-tool"
+                                            disabled={shareActionReportId === saved.id}
+                                            onClick={() => void handleIssueShare(saved.id, false)}
+                                        >
+                                            <RefreshCw size={13} />轮换链接
+                                        </button>
+                                        <button
+                                            type="button"
+                                            className="dp-tool an-danger"
+                                            disabled={shareActionReportId === saved.id}
+                                            onClick={() => void handleRevokeShare(saved.id, false)}
+                                        >
+                                            <ShieldOff size={13} />撤销分享
+                                        </button>
+                                    </>
+                                ) : (
+                                    <>
+                                        <select
+                                            className="dp-tool"
+                                            aria-label="分享有效期"
+                                            value={shareExpiryDays}
+                                            disabled={shareActionReportId === saved.id}
+                                            onChange={e => setShareExpiryDays(Number(e.target.value) as 1 | 7 | 30)}
+                                        >
+                                            <option value={1}>1 天</option>
+                                            <option value={7}>7 天（默认）</option>
+                                            <option value={30}>30 天</option>
+                                        </select>
+                                        <button
+                                            type="button"
+                                            className="dp-tool"
+                                            disabled={shareActionReportId === saved.id}
+                                            onClick={() => void handleIssueShare(saved.id, false)}
+                                        >
+                                            <Link2 size={13} />{shareActionReportId === saved.id ? '生成中…' : saved.shareState?.expired ? '重新开启分享' : '开启分享'}
+                                        </button>
+                                    </>
+                                )}
+                            </>
+                        )}
+                    </>}
+                    {isEditing && <>
+                        <button type="button" className="dp-tool" disabled={saving} onClick={() => setEditedContent(null)}><X size={13} />取消</button>
+                        <button type="button" className="dp-tool" aria-pressed="true" onClick={() => handleSaveReport()} disabled={saving || !validAnalysis(editedContent)}><Save size={13} />{saving ? '保存中…' : '保存'}</button>
+                    </>}
+                    <button type="button" className="dp-tool" aria-pressed="true" onClick={handleGenerateAnalysis} disabled={busy || isEditing || historyEditedContent !== null}>
+                        {analysisLoading ? <Loader2 className="spinning" size={13} /> : analysis ? <RefreshCw size={13} /> : <Sparkles size={13} />}
+                        {analysisLoading ? '生成中…' : analysis ? '重新生成' : '生成分析'}</button>
                 </div>
-                {savedReportContext && (
-                    <div className={`report-staleness-banner ${savedReportContext.staleness?.isStale ? 'stale' : 'fresh'}`}>
-                        <div className="report-staleness-banner-icon">
-                            {savedReportContext.staleness?.isStale ? <AlertTriangle size={16} /> : <Clock3 size={16} />}
-                        </div>
-                        <div className="report-staleness-banner-content">
-                            <div className="report-staleness-banner-title">
-                                已加载历史快照报告，生成时间 {formatDateTime(savedReportContext.createdAt)}
-                            </div>
-                            <div className="report-staleness-banner-text">
-                                上方统计卡展示当前实时数据，下面的报告正文展示保存时的历史快照。
-                                {savedReportMessage ? ` ${savedReportMessage}` : ''}
-                            </div>
-                        </div>
-                    </div>
-                )}
-                <div className="analysis-content-wrapper">
-                    {!analysis && !analysisLoading && (
-                        <div className="analysis-placeholder">
-                            <Sparkles size={24} />
-                            <p>点击「生成分析」按钮，自动分析问题类型趋势和细分</p>
-                            <p className="analysis-hint">数量超过10条的问题类型将进行子类型细分</p>
-                        </div>
-                    )}
-                    {analysisLoading && (
-                        <div className="analysis-loading">
-                            <Loader2 className="spinning" size={24} />
-                            <span>AI 正在分析数据，请稍候...</span>
-                        </div>
-                    )}
-                    {analysis && !analysisLoading && (
-                        <div className={`analysis-result ${isEditing ? 'editing' : ''}`}>
-                            {analysis.error && (
-                                <div className="analysis-error-banner">
-                                    {analysis.error}
-                                </div>
-                            )}
 
-                            {/* 内容展示/编辑区域 */}
-                            {isEditing ? (
-                                <textarea
-                                    className="analysis-editor analysis-editor-main"
-                                    value={editedContent}
-                                    onChange={(e) => setEditedContent(e.target.value)}
-                                    placeholder="请输入Markdown格式的分析内容..."
-                                />
-                            ) : (
-                                <div
-                                    className="analysis-markdown"
-                                    dangerouslySetInnerHTML={{ __html: renderMarkdown(analysis.analysis) }}
-                                />
-                            )}
-                        </div>
-                    )}
-                </div>
+                {analysisError && <div role="alert" className="an-note is-stale"><AlertTriangle size={14} /><p>{analysisError}</p></div>}
+                {savedReportContext && <div className={`an-note ${savedReportContext.staleness?.isStale ? 'is-stale' : ''}`}>
+                    {savedReportContext.staleness?.isStale ? <AlertTriangle size={14} /> : <Clock3 size={14} />}
+                    <p>
+                        <strong>已加载 {formatDateTime(savedReportContext.updatedAt || savedReportContext.createdAt)} 保存的报告。</strong>
+                        上方数字是当前实时数据，下面的正文是保存时的快照。
+                        {savedReportContext.shareState?.active && savedReportContext.shareState.expiresAt && ` 当前分享链接有效至 ${formatDateTime(savedReportContext.shareState.expiresAt)}。`}
+                        {savedReportContext.shareState?.expired && savedReportContext.shareState.expiresAt && ` 原分享链接已于 ${formatDateTime(savedReportContext.shareState.expiresAt)} 过期，可按需重新开启分享。`}
+                        {savedReportContext.shareState?.revokedAt && ' 当前分享链接已撤销。'}
+                        {savedReportMessage ? ` ${savedReportMessage}` : ''}
+                    </p>
+                </div>}
+
+                {!analysis && !analysisLoading && <p className="dp-empty">点「生成分析」，AI 会根据本期数据分析各类问题的变化和细分原因。</p>}
+                {analysisLoading && <p className="dp-empty"><Loader2 className="spinning" size={14} /> AI 正在分析数据，请稍候…</p>}
+                {analysis && !analysisLoading && <div className="an-report">
+                    {isEditing
+                        ? <textarea className="an-editor" disabled={saving} value={editedContent} onChange={event => setEditedContent(event.target.value)} placeholder="Markdown 格式的分析内容" />
+                        : <div className="analysis-markdown" dangerouslySetInnerHTML={{ __html: renderedAnalysisHtml }} />}
+                </div>}
             </section>
 
-            {/* History Reports Section */}
-            <section className="analytics-section history-section">
-                <div
-                    className="section-header-with-action history-header"
-                    onClick={() => setHistoryExpanded(!historyExpanded)}
-                >
-                    <div className="analytics-section-heading analytics-history-heading">
-                        <div className="section-title">
-                            <History size={18} />
-                            <span>历史记录</span>
-                            {historyReports.length > 0 && <span className="history-count">({historyReports.length})</span>}
-                        </div>
-                    </div>
-                    {historyExpanded ? <ChevronDown size={20} className="text-muted" /> : <ChevronRight size={20} className="text-muted" />}
-                </div>
-
-                {
-                    historyExpanded && (
-                        <div className="history-list">
-                            {historyReports.length === 0 ? (
-                                <div className="history-empty">暂无历史报告</div>
-                            ) : (
-                                historyReports.map(report => (
-                                    <div key={report.id} className={`history-item ${expandedReportId === report.id ? 'expanded' : ''}`}>
-                                        <div className="history-item-header" onClick={() => toggleHistoryItem(report.id)}>
-                                            <div className="history-item-left">
-                                                {expandedReportId === report.id ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-                                                <span className="history-date">
-                                                    {report.dateRangeStart} 至 {report.dateRangeEnd}
-                                                </span>
-                                                <span className="history-meta">
-                                                    vs {(() => {
-                                                        const compare = getComparePeriod(report.dateRangeStart, report.dateRangeEnd);
-                                                        return `${compare.start} 至 ${compare.end}`;
-                                                    })()}
-                                                    &nbsp; {new Date(report.createdAt).toLocaleString('zh-CN', { hour12: false })}
-                                                </span>
-                                                <span className={`history-status-badge ${report.staleness?.isStale ? 'stale' : 'fresh'}`}>
-                                                    {report.staleness?.isStale ? '快照已过期' : '历史快照'}
-                                                </span>
-                                            </div>
-                                            <div className="history-item-right">
-                                                {expandedReportId === report.id && (
-                                                    <button
-                                                        className="action-btn share-btn"
-                                                        onClick={(e) => handleShareHistory(report, e)}
-                                                        title="生成分享链接"
-                                                    >
-                                                        <Link2 size={14} />
-                                                        <span>生成分享链接</span>
-                                                    </button>
-                                                )}
-                                            </div>
-                                        </div>
-
-                                        {expandedReportId === report.id && (
-                                            <div className="history-item-content">
-                                                <div className="history-author">作者: {report.accountLabel} (Model: {report.model})</div>
-                                                <div className={`report-staleness-banner compact ${report.staleness?.isStale ? 'stale' : 'fresh'}`}>
-                                                    <div className="report-staleness-banner-icon">
-                                                        {report.staleness?.isStale ? <AlertTriangle size={16} /> : <Clock3 size={16} />}
-                                                    </div>
-                                                    <div className="report-staleness-banner-content">
-                                                        <div className="report-staleness-banner-title">
-                                                            这是 {formatDateTime(report.createdAt)} 生成的历史快照
-                                                        </div>
-                                                        <div className="report-staleness-banner-text">
-                                                            {buildStalenessMessage(report.staleness)}
-                                                        </div>
-                                                    </div>
-                                                </div>
-
-                                                {editingHistoryId === report.id ? (
-                                                    <div className="analysis-editor-wrapper">
-                                                        <textarea
-                                                            className="analysis-editor analysis-editor-history"
-                                                            value={historyEditedContent}
-                                                            onChange={(e) => setHistoryEditedContent(e.target.value)}
-                                                        />
-                                                        <div className="editor-actions">
-                                                            <button
-                                                                className="action-btn cancel-btn"
-                                                                onClick={handleCancelEditHistory}
-                                                            >
-                                                                <X size={14} /> 取消
-                                                            </button>
-                                                            <button
-                                                                className="action-btn save-btn"
-                                                                onClick={() => handleSaveHistory(report.id)}
-                                                            >
-                                                                <Save size={14} /> 保存
-                                                            </button>
-                                                        </div>
-                                                    </div>
-                                                ) : (
-                                                    <div className="history-markdown-container">
-                                                        <div
-                                                            className="analysis-markdown"
-                                                            dangerouslySetInnerHTML={{ __html: renderMarkdown(report.analysis) }}
-                                                        />
-                                                        <div className="history-actions-footer">
-                                                            <button
-                                                                className="action-btn prompt-btn"
-                                                                onClick={(e) => handleUseHistoryPeriod(report, e)}
-                                                            >
-                                                                <RefreshCw size={14} /> 切换到此周期
-                                                            </button>
-                                                            <button
-                                                                className="action-btn edit-btn"
-                                                                onClick={(e) => handleEditHistory(report, e)}
-                                                            >
-                                                                <Edit3 size={14} /> 编辑
-                                                            </button>
-                                                            <button
-                                                                className="action-btn cancel-btn"
-                                                                onClick={(e) => handleDeleteHistory(report.id, e)}
-                                                                disabled={deletingId === report.id}
-                                                            >
-                                                                {deletingId === report.id ? <Loader2 size={14} className="spinning" /> : <Trash2 size={14} />}
-                                                                删除
-                                                            </button>
-                                                        </div>
-                                                    </div>
-                                                )}
-                                            </div>
-                                        )}
+            <section className="dp-section an-block">
+                <button type="button" className="an-history-toggle" aria-expanded={historyExpanded} onClick={() => setHistoryExpanded(!historyExpanded)}>
+                    <SectionLabel title={<>{historyExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}<History size={14} />历史报告</>} meta={history ? history.total + ' 份' : undefined} />
+                </button>
+                {historyExpanded && <>
+                    {historyLoading && <p className="dp-empty">正在加载历史报告…</p>}
+                    {historyError && <p role="alert" className="an-note is-stale">{historyError}
+                        <button type="button" className="dp-link" onClick={() => fetchHistoryReports(historyReports?.length)}>重试</button></p>}
+                    {historyReports?.length === 0 && <p className="dp-empty">暂无历史报告</p>}
+                    <ol className="an-history">
+                    {historyReports?.map(report => {
+                        const open = expandedReportId === report.id;
+                        const compare = getComparePeriod(report.dateRangeStart, report.dateRangeEnd);
+                        return <li key={report.id} className={open ? 'is-open' : undefined}>
+                            <button type="button" className="an-history-row" aria-expanded={open} onClick={() => toggleHistoryItem(report)}>
+                                {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                                <strong className="dp-num">{report.dateRangeStart} 至 {report.dateRangeEnd}</strong>
+                                <span>对比 {compare.start} 至 {compare.end}</span>
+                                <span className="dp-num">{formatDateTime(report.createdAt)}</span>
+                                <em className={report.staleness?.isStale ? 'is-stale' : undefined}>{report.staleness?.isStale ? '数据已有变化' : '快照'}</em>
+                            </button>
+                            {open && <div className="an-history-body">
+                                <p className="an-history-meta">{[report.accountLabel, buildStalenessMessage(report.staleness)].filter(Boolean).join(' · ')}</p>
+                                {detailError && <p role="alert" className="an-note is-stale">{detailError}
+                                    {!validAnalysis(report.analysis) && <button type="button" className="dp-link" onClick={() => loadHistoryDetail(report)}>重试</button>}</p>}
+                                {!validAnalysis(report.analysis) ? (!detailError && <p>正在读取正文…</p>) : historyEditedContent !== null ? <>
+                                    <textarea className="an-editor" disabled={saving} value={historyEditedContent} onChange={event => setHistoryEditedContent(event.target.value)} />
+                                    <div className="an-actions">
+                                        <button type="button" className="dp-tool" disabled={saving} onClick={() => setHistoryEditedContent(null)}><X size={13} />取消</button>
+                                        <button type="button" className="dp-tool" disabled={busy || !validAnalysis(historyEditedContent)} aria-pressed="true" onClick={() => setConfirmation({ kind: 'editHistory', report })}><Save size={13} />保存</button>
                                     </div>
-                                ))
-                            )}
-                        </div>
-                    )
-                }
+                                </> : <>
+                                    <div className="analysis-markdown" dangerouslySetInnerHTML={{ __html: renderedExpandedHistoryHtml }} />
+                                    <div className="an-actions">
+                                        <button type="button" className="dp-tool" onClick={() => {
+                                            setDateRange({ start: report.dateRangeStart, end: report.dateRangeEnd });
+                                            setHistoryExpanded(false);
+                                        }}><RefreshCw size={13} />切换到此周期</button>
+                                        {report.shareToken ? (
+                                            <>
+                                                <button type="button" className="dp-tool" onClick={() => copyLink(report, true)}>
+                                                    <Link2 size={13} />{copied === report.id ? '已复制' : '复制历史分享链接'}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    className="dp-tool an-danger"
+                                                    disabled={shareActionReportId === report.id}
+                                                    onClick={() => void handleRevokeShare(report.id, true)}
+                                                >
+                                                    <ShieldOff size={13} />撤销分享
+                                                </button>
+                                            </>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                className="dp-tool"
+                                                disabled={shareActionReportId === report.id}
+                                                onClick={() => void handleIssueShare(report.id, true)}
+                                            >
+                                                <Link2 size={13} />{shareActionReportId === report.id ? '生成中…' : '开启分享'}
+                                            </button>
+                                        )}
+                                        <button type="button" className="dp-tool" disabled={busy || isEditing} onClick={() => setHistoryEditedContent(report.analysis ?? null)}><Edit3 size={13} />编辑</button>
+                                        <button type="button" className="dp-tool an-danger" disabled={busy || isEditing} onClick={() => setConfirmation({ kind: 'delete', report })}>
+                                            <Trash2 size={13} />删除</button>
+                                    </div>
+                                </>}
+                            </div>}
+                        </li>;
+                    })}
+                    </ol>
+                    {history?.hasMore && !historyLoading && !historyError && <button type="button" className="dp-tool" onClick={() => fetchHistoryReports(history.items.length)}>加载更多历史报告</button>}
+                </>}
             </section>
 
-            {/* Footer */}
-            <div className="analytics-footer">
-                <div className="footer-content">
-                    {analysis && (
-                        <div className="footer-model">
-                            {analysis.aiGenerated && analysis.model ? (
-                                <span>模型: {analysis.model}</span>
-                            ) : (
-                                !analysis.aiGenerated && <span>基础统计版本</span>
-                            )}
-                        </div>
-                    )}
-                    <span className="generated-at">生成时间: {new Date(data.generatedAt).toLocaleString('zh-CN')}</span>
-                </div>
-            </div>
-
-            {/* Prompt Editor Modal */}
-            {promptEditorOpen && (
-                <div className="modal-overlay" onClick={() => setPromptEditorOpen(false)}>
-                    <div className="modal-content prompt-editor-modal" onClick={e => e.stopPropagation()}>
-                        <div className="modal-header">
-                            <h3>编辑提示词模板</h3>
-                            <button className="modal-close" onClick={() => setPromptEditorOpen(false)}>
-                                <X size={20} />
-                            </button>
-                        </div>
-                        <div className="modal-body">
-                            <div className="prompt-editor-hint">
-                                <p>可用变量（将在生成时自动替换）：</p>
-                                <code>${'${accountLabel}'}</code>
-                                <code>${'${periodLabel}'}</code>
-                                <code>${'${currentTotal}'}</code>
-                                <code>${'${previousTotal}'}</code>
-                                <code>${'${changeRateStr}'}</code>
-                                <code>${'${categoryStatsSummary}'}</code>
-                                <code>${'${emailContentText}'}</code>
-                            </div>
-                            <textarea
-                                className="prompt-editor-textarea"
-                                value={customPrompt}
-                                onChange={(e) => setCustomPrompt(e.target.value)}
-                                placeholder="请输入自定义提示词..."
-                                rows={20}
-                            />
-                        </div>
-                        <div className="modal-footer">
-                            <button
-                                className="action-btn cancel-btn"
-                                onClick={handleResetPrompt}
-                                title="恢复为系统默认提示词"
-                            >
-                                <RefreshCw size={14} />
-                                <span>恢复默认</span>
-                            </button>
-                            <div className="modal-footer-right">
-                                <button
-                                    className="action-btn cancel-btn"
-                                    onClick={() => setPromptEditorOpen(false)}
-                                >
-                                    <X size={14} />
-                                    <span>取消</span>
-                                </button>
-                                <button
-                                    className="action-btn save-btn"
-                                    onClick={handleSavePrompt}
-                                    disabled={promptSaving}
-                                >
-                                    {promptSaving ? <Loader2 className="spinning" size={14} /> : <Save size={14} />}
-                                    <span>{promptSaving ? '保存中...' : '保存'}</span>
-                                </button>
-                            </div>
-                        </div>
+            {confirmation && <div className="sp-dialog-backdrop" onKeyDown={event => { if (event.key === 'Escape') setConfirmation(null); }}>
+                <div role="dialog" aria-modal="true" aria-labelledby="report-confirm-title" className="sp-dialog">
+                    <h3 id="report-confirm-title">{confirmation.kind === 'delete' ? '删除历史报告？' : '更新已保存的报告？'}</h3>
+                    {confirmation.kind === 'delete' ? <p>删除后分享链接将失效，此操作无法撤销。</p> : <>
+                        <p>保存后，原分享链接中的内容会同步更新，已收到链接的人将看到新版本。</p>
+                        {(confirmation.kind === 'save' ? confirmation.replaceEdits : confirmation.report.hasEditedAnalysis) &&
+                            <p><strong>上次的人工编辑将被替换，无法恢复。</strong></p>}
+                    </>}
+                    <div className="sp-dialog-actions">
+                        <button type="button" className="sp-btn" autoFocus onClick={() => setConfirmation(null)}>取消</button>
+                        <button type="button" className={confirmation.kind === 'delete' ? 'sp-btn is-danger is-solid' : 'sp-btn is-primary'} onClick={confirmWrite}>
+                            {confirmation.kind === 'delete' ? '确认删除' : '确认更新'}</button>
                     </div>
                 </div>
-            )}
+            </div>}
+
+            <p className="an-footer">统计生成于 {new Date(data.generatedAt).toLocaleString('zh-CN')}</p>
+
+            {promptEditorOpen && <div className="an-modal-backdrop" onClick={() => setPromptEditorOpen(false)} role="presentation">
+                <div className="an-modal" onClick={event => event.stopPropagation()} role="dialog" aria-label="编辑提示词模板">
+                    <DataPageTop title="编辑提示词模板" tools={<button type="button" className="dp-tool" aria-label="关闭" onClick={() => setPromptEditorOpen(false)}><X size={14} /></button>} />
+                    <p className="an-vars">生成时会自动替换这些变量：
+                        {['accountLabel', 'periodLabel', 'currentTotal', 'previousTotal', 'changeRateStr', 'categoryStatsSummary', 'emailContentText'].map(name => <code key={name}>{'${' + name + '}'}</code>)}</p>
+                    <textarea className="an-editor an-prompt" value={customPrompt} onChange={event => setCustomPrompt(event.target.value)} placeholder="请输入自定义提示词…" rows={20} />
+                    <div className="an-actions">
+                        <button type="button" className="dp-tool" onClick={handleResetPrompt} title="恢复为系统默认提示词"><RefreshCw size={13} />恢复默认</button>
+                        <span className="an-toolbar-gap" />
+                        <button type="button" className="dp-tool" onClick={() => setPromptEditorOpen(false)}><X size={13} />取消</button>
+                        <button type="button" className="dp-tool" aria-pressed="true" onClick={handleSavePrompt} disabled={promptSaving}>{promptSaving ? <Loader2 className="spinning" size={13} /> : <Save size={13} />}{promptSaving ? '保存中…' : '保存'}</button>
+                    </div>
+                </div>
+            </div>}
         </div>
     );
 }

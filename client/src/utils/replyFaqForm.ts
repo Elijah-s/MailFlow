@@ -1,6 +1,6 @@
 import type { ReplyFaqItem, ReplyFaqUpsertPayload } from '../api/client';
 
-export type ReplyFaqWorkspaceMode = 'idle' | 'create' | 'edit';
+type ReplyFaqWorkspaceMode = 'idle' | 'create' | 'edit';
 
 export interface ReplyFaqWorkspaceState {
     mode: ReplyFaqWorkspaceMode;

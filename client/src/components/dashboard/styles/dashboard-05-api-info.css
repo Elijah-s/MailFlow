@@ -1,0 +1,698 @@
+/* =================================================================
+   ApiInfoModule - Modern Premium SaaS Style
+   High Density, Clean, Professional
+================================================================= */
+
+.api-info-module {
+    padding: 24px 32px;
+    height: 100%;
+    overflow-y: auto;
+    color: var(--text-primary);
+    background: transparent;
+    /* Remove container background */
+}
+
+/* Typography & Headers */
+.api-info-module h2 {
+    font-size: 20px;
+    font-weight: 600;
+    margin: 0 0 24px 0;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.api-info-module .section {
+    margin-bottom: 40px;
+}
+
+.api-info-module .section-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 16px;
+}
+
+.api-info-module .section h3 {
+    font-size: 14px;
+    font-weight: 600;
+    text-transform: uppercase;
+    overflow: hidden;
+}
+
+/* Endpoint Box */
+
+.api-info-module .method-badge {
+    font-size: 12px;
+    font-weight: 700;
+    padding: 4px 8px;
+    border-radius: 6px;
+    letter-spacing: 0.5px;
+}
+
+.api-info-module .method-badge.get {
+    color: var(--accent-contrast);
+    background: var(--accent-gold);
+}
+
+.api-info-module .url-text {
+    flex: 1;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 14px;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+    white-space: nowrap;
+}
+
+.api-info-module .url-text .protocol {
+    color: var(--text-secondary);
+}
+
+.api-info-module .url-text .host {
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.api-info-module .url-text .path {
+    color: var(--accent-gold);
+}
+
+/* Info Grid */
+.api-info-module .info-grid {
+    display: grid;
+    grid-template-columns: 200px 1fr;
+    gap: 32px;
+}
+
+.api-info-module .desc-text {
+    font-size: 14px;
+    color: var(--text-secondary);
+    line-height: 1.5;
+    margin: 0;
+    padding-top: 8px;
+    /* align roughly with input box */
+}
+
+/* Copy Button Large */
+
+/* 2. API Keys List (High Density) */
+.api-info-module .api-keys-container {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+}
+
+.api-info-module .api-key-item-row {
+    display: grid;
+    grid-template-columns: 12px minmax(0, 1.3fr) minmax(180px, 1.1fr) 150px auto;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 16px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    font-size: 13px;
+    transition: all 0.2s ease;
+}
+
+.api-info-module .api-key-item-row:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+}
+
+.api-info-module .api-key-item-row .status-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--status-success);
+    box-shadow: 0 0 6px var(--status-success);
+}
+
+.api-info-module .api-key-main {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.api-info-module .api-key-main .email-address {
+    color: var(--text-primary);
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.api-info-module .api-key-subline {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.api-info-module .api-key-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.api-info-module .api-key-meta .connection-status {
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.35;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.api-info-module .api-key-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(34, 197, 94, 0.1);
+    color: #22c55e;
+    font-size: 11px;
+    font-weight: 500;
+}
+
+.api-info-module .api-key-state::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+}
+
+.api-info-module .api-key-side {
+    min-width: 0;
+}
+
+.api-info-module .api-key-side .last-activity {
+    color: var(--text-muted);
+    font-size: 11px;
+    font-family: var(--font-mono);
+    text-align: right;
+    white-space: nowrap;
+}
+
+.api-info-module .api-key-actions {
+    display: flex;
+    justify-content: flex-end;
+    min-width: 84px;
+}
+
+/* Action Buttons */
+.api-info-module .btn-icon-danger {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    padding: 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.2s;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.api-info-module .btn-icon-danger:hover {
+    background: rgba(239, 68, 68, 0.1);
+    color: #ef4444;
+}
+
+.api-info-module .delete-confirm-wrapper {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+}
+
+.api-info-module .delete-confirm-label {
+    color: var(--text-muted);
+    font-size: 11px;
+    white-space: nowrap;
+}
+
+.api-info-module .btn-inline-secondary,
+.api-info-module .btn-inline-danger {
+    background: transparent;
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 12px;
+    cursor: pointer;
+    line-height: 1.2;
+    transition: all 0.18s ease;
+    white-space: nowrap;
+}
+
+.api-info-module .btn-inline-secondary {
+    color: var(--text-secondary);
+}
+
+.api-info-module .btn-inline-secondary:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+    background: var(--bg-hover);
+}
+
+.api-info-module .btn-inline-danger {
+    color: #ef4444;
+    border-color: rgba(239, 68, 68, 0.24);
+    background: rgba(239, 68, 68, 0.04);
+}
+
+.api-info-module .btn-inline-danger:hover {
+    border-color: rgba(239, 68, 68, 0.38);
+    background: rgba(239, 68, 68, 0.1);
+    color: #dc2626;
+}
+
+/* 3. New Key & Buttons */
+.api-info-module .btn-primary-ghost {
+    background: transparent;
+    border: 1px solid var(--accent-gold);
+    color: var(--accent-gold);
+    padding: 8px 16px;
+    border-radius: 6px;
+    font-size: 13px;
+    cursor: pointer;
+    transition: all 0.2s;
+}
+
+.api-info-module .btn-primary-ghost:hover {
+    background: rgba(var(--accent-gold-rgb), 0.1);
+}
+
+.api-info-module .tool-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--accent-gold);
+    color: var(--accent-contrast);
+    border: none;
+    padding: 8px 16px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: opacity 0.2s;
+}
+
+.api-info-module .tool-btn:hover {
+    opacity: 0.9;
+}
+
+/* 4. Logs Toolbar */
+.api-info-module .logs-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.api-info-module .search-box {
+    display: flex;
+    align-items: center;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 0 8px;
+    height: 36px;
+    /* Increased height */
+    transition: all 0.2s;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.02);
+}
+
+.api-info-module .search-box:focus-within {
+    border-color: var(--accent-gold);
+    box-shadow: 0 0 0 2px rgba(var(--accent-gold-rgb), 0.1);
+}
+
+.api-info-module .search-box input {
+    background: transparent;
+    border: none;
+    color: var(--text-primary);
+    font-size: 13px;
+    width: 200px;
+    /* Slightly wider */
+    outline: none;
+}
+
+.api-info-module .search-box button {
+    background: transparent;
+    border: none;
+    color: var(--text-secondary);
+    padding: 4px;
+    cursor: pointer;
+}
+
+.api-info-module .search-box button:hover {
+    color: var(--text-primary);
+}
+
+.api-info-module .btn-icon {
+    width: 32px;
+    height: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.2s;
+}
+
+.api-info-module .btn-icon:hover {
+    border-color: var(--text-secondary);
+    color: var(--text-primary);
+}
+
+.api-info-module .btn-icon:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+}
+
+.api-info-module .btn-danger-outline {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 12px;
+    height: 32px;
+    background: transparent;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    border-radius: 6px;
+    font-size: 13px;
+    cursor: pointer;
+    transition: all 0.2s;
+}
+
+.api-info-module .btn-danger-outline:hover {
+    color: #ef4444;
+    border-color: rgba(239, 68, 68, 0.3);
+    background: rgba(239, 68, 68, 0.05);
+}
+
+.api-info-module .btn-danger-outline:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+}
+
+/* 5. Logs Table */
+.api-info-module .logs-container {
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--card-bg);
+    overflow: hidden;
+}
+
+.api-info-module table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.api-info-module th {
+    text-align: center;
+    /* Centered headers */
+    padding: 12px 20px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: rgba(0, 0, 0, 0.02);
+    border-bottom: 1px solid var(--border-subtle);
+    text-transform: uppercase;
+}
+
+.api-info-module td {
+    padding: 12px 20px;
+    font-size: 13px;
+    color: var(--text-primary);
+    border-bottom: 1px solid var(--border-subtle);
+    text-align: center;
+    /* Center content to match headers, except specific columns if needed */
+}
+
+/* Align specific columns if needed, but default center looks neat for logs */
+.api-info-module td.email-cell {
+    text-align: left;
+    /* Keep emails left aligned for readability */
+    padding-left: 40px;
+    /* Indent slightly to balance */
+}
+
+.api-info-module .api-log-pagination {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 0 0;
+    color: var(--text-muted);
+    font-size: 13px;
+}
+
+.api-info-module .api-log-pagination-info strong {
+    color: var(--accent-gold);
+}
+
+.api-info-module .api-log-pagination-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.api-info-module .api-log-page-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 13px;
+    cursor: pointer;
+    transition: all 0.2s;
+}
+
+.api-info-module .api-log-page-btn:hover:not(:disabled) {
+    border-color: var(--accent-gold);
+    color: var(--accent-gold);
+    background: var(--bg-hover);
+}
+
+.api-info-module .api-log-page-btn:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+}
+
+/* Auto Refresh Toggle Styling */
+.api-info-module .auto-refresh-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    font-size: 13px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: all 0.2s;
+    height: 36px;
+    box-sizing: border-box;
+}
+
+.api-info-module .auto-refresh-toggle:hover {
+    border-color: var(--text-secondary);
+    color: var(--text-primary);
+}
+
+.api-info-module .auto-refresh-toggle input {
+    cursor: pointer;
+    width: 14px;
+    height: 14px;
+    accent-color: var(--accent-gold);
+}
+
+/* -------------------------------------- */
+/* Single Line Connection Card            */
+/* -------------------------------------- */
+
+.api-info-module .connection-card.single-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    /* Reduced from 12px */
+    padding: 12px 16px;
+    /* Slightly tighter padding */
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.03);
+    margin-bottom: 24px;
+    white-space: nowrap;
+    overflow-x: auto;
+}
+
+.api-info-module .connection-card.single-line .method-badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 8px;
+    border-radius: 4px;
+    flex-shrink: 0;
+}
+
+.api-info-module .connection-card.single-line .method-badge.get {
+    background: var(--accent-gold);
+    color: var(--accent-contrast);
+}
+
+.api-info-module .connection-card.single-line .url-text {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 13px;
+    font-weight: 500;
+}
+
+.api-info-module .connection-card.single-line .url-text .protocol {
+    color: var(--text-tertiary);
+}
+
+.api-info-module .connection-card.single-line .url-text .host {
+    color: var(--text-primary);
+    font-weight: 600;
+}
+
+.api-info-module .connection-card.single-line .url-text .path {
+    color: var(--accent-gold);
+}
+
+.api-info-module .connection-card.single-line .divider {
+    color: var(--border-subtle);
+    font-weight: 300;
+    margin: 0 2px;
+    /* Reduced from 4px */
+}
+
+.api-info-module .connection-card.single-line .auth-info {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+}
+
+.api-info-module .connection-card.single-line .auth-info .label {
+    color: var(--text-tertiary);
+    font-weight: 500;
+    text-transform: uppercase;
+    font-size: 10px;
+    letter-spacing: 0.03em;
+}
+
+.api-info-module .connection-card.single-line .auth-info code {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    background: rgba(0, 0, 0, 0.04);
+    padding: 2px 6px;
+    border-radius: 4px;
+}
+
+.api-info-module .connection-card.single-line .desc-text {
+    font-size: 13px;
+    font-weight: 600;
+    /* 加粗 */
+    color: var(--text-secondary);
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    /* 视觉位置调整：向上提 2.5px 以完全居中 */
+    position: relative;
+    top: -2.5px;
+    line-height: 1;
+    /* 防止行高影响对齐 */
+}
+
+.api-info-module .connection-card.single-line .btn-copy-inline {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 5px 10px;
+    margin-left: auto;
+    background: transparent;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.15s;
+    flex-shrink: 0;
+}
+
+.api-info-module .connection-card.single-line .btn-copy-inline:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+}
+
+.api-info-module .connection-card.single-line .btn-copy-inline.copied {
+    color: var(--accent-deep);
+    border-color: var(--accent-muted);
+    background: var(--accent-light);
+}
+
+.api-info-module .time-cell {
+    font-family: 'JetBrains Mono', monospace;
+    color: var(--text-secondary);
+    font-size: 12px;
+}
+
+.api-info-module .email-cell {
+    color: var(--accent-gold);
+}
+
+/* Empty State */
+.api-info-module .empty-state {
+    padding: 40px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    color: var(--text-muted);
+    background: var(--card-bg);
+    border: 1px dashed var(--border-subtle);
+    border-radius: 8px;
+}
+
+.api-info-module .empty-icon-wrapper {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    background: rgba(var(--accent-gold-rgb), 0.1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent-gold);
+    margin-bottom: 8px;
+}

@@ -1,0 +1,166 @@
+.reply-attachments {
+    flex: 0 0 auto;
+    padding: 10px 24px 12px;
+    background: var(--bg-panel);
+    border-top: 1px solid var(--border-subtle);
+}
+
+.reply-attachments-header {
+    min-height: 24px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.reply-attachments-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.reply-attachments-count {
+    min-width: 20px;
+    height: 20px;
+    padding: 0 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 10px;
+    background: var(--bg-hover);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+}
+
+.reply-attachments-rows {
+    max-height: 174px;
+    overflow-y: auto;
+    display: grid;
+    gap: 6px;
+}
+
+.reply-attachment-row {
+    min-width: 0;
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) 32px;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--r-md);
+    background: var(--bg-core);
+}
+
+.reply-attachment-row.is-failed {
+    border-color: color-mix(in oklch, var(--status-error) 42%, var(--border-subtle));
+}
+
+.reply-attachment-type {
+    width: 28px;
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    background: var(--bg-hover);
+    border-radius: var(--r-sm);
+}
+
+.reply-attachment-content,
+.reply-attachment-primary {
+    min-width: 0;
+}
+
+.reply-attachment-primary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 10px;
+}
+
+.reply-attachment-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-primary);
+    font-size: 12px;
+}
+
+.reply-attachment-size {
+    color: var(--text-muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.reply-attachment-status {
+    min-width: 66px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px;
+    color: var(--status-success);
+    font-size: 11px;
+    white-space: nowrap;
+}
+
+.is-uploading .reply-attachment-status {
+    color: var(--status-info);
+}
+
+.is-failed .reply-attachment-status,
+.reply-attachment-error {
+    color: var(--status-error);
+}
+
+.reply-attachment-error {
+    margin-top: 4px;
+    font-size: 11px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.reply-attachment-remove {
+    width: 32px;
+    height: 32px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+}
+
+.reply-attachment-remove:hover {
+    background: color-mix(in oklch, var(--status-error) 10%, transparent);
+    color: var(--status-error);
+}
+
+.reply-attachment-remove:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+}
+
+@media (max-width: 640px) {
+    .reply-attachments {
+        padding-inline: 14px;
+    }
+
+    .reply-attachment-primary {
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 4px 8px;
+    }
+
+    .reply-attachment-status {
+        grid-column: 1 / -1;
+        min-width: 0;
+    }
+}

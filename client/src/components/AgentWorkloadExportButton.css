@@ -1,0 +1,71 @@
+.agent-workload-export {
+    display: flex;
+    min-width: max-content;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: var(--space-xs);
+}
+
+.agent-workload-export-button {
+    display: inline-flex;
+    height: 28px;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 0 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: var(--font-sm);
+    font-weight: 700;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.agent-workload-export-button svg {
+    flex: 0 0 auto;
+    color: var(--status-success);
+}
+
+.agent-workload-export-button:hover:not(:disabled) {
+    border-color: var(--status-success);
+    background: color-mix(in oklch, var(--status-success) 8%, var(--bg-panel));
+}
+
+.agent-workload-export-button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.agent-workload-export-button:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+}
+
+.agent-workload-export-error {
+    max-width: 280px;
+    color: var(--status-error);
+    font-size: var(--font-xs);
+    line-height: 1.4;
+    text-align: right;
+    white-space: normal;
+}
+
+@media (max-width: 560px) {
+    .agent-workload-export {
+        min-width: 0;
+        align-items: stretch;
+    }
+
+    .agent-workload-export-button {
+        width: 100%;
+    }
+
+    .agent-workload-export-error {
+        max-width: none;
+        text-align: left;
+    }
+}

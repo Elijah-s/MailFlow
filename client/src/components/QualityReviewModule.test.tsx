@@ -16,6 +16,8 @@ vi.mock('../api/client', () => ({
         createQualityReviewRandomBatch: vi.fn(),
         createQualityReviewCategoryBatch: vi.fn(),
         getQualityReviewCase: vi.fn(),
+        getQualityReviewHandlers: vi.fn(),
+        getQualityReviewCaseSummary: vi.fn(),
         updateQualityReviewCase: vi.fn(),
         claimQualityReviewCase: vi.fn(),
         bulkClaimQualityReviewCases: vi.fn(),
@@ -41,7 +43,7 @@ function deferred<T>() {
 
 const categories = [
     { id: 1, name: 'account_refund', displayName: '（账户）退款问题', color: '#d97706', isActive: true },
-    { id: 2, name: 'workflow_failed', displayName: '（流程）处理失败', color: '#2563eb', isActive: true },
+    { id: 2, name: 'product_failed', displayName: '（产品）生成失败', color: '#2563eb', isActive: true },
 ];
 
 const caseDetail = {
@@ -143,6 +145,26 @@ const caseDetail = {
 
 function setupDefaults() {
     localStorage.setItem('user', JSON.stringify({ id: 99, username: 'qa-reviewer', displayName: '质检员', department: 'support' }));
+    localStorage.setItem('token', 'test-token');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/translate/cache/')) {
+            return new Response(JSON.stringify({ cached: false }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url.includes('/api/translate/jobs') && init?.method === 'POST') {
+            return new Response(JSON.stringify({ jobId: 55 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url.includes('/api/translate/jobs/55')) {
+            return new Response(JSON.stringify({
+                status: 'completed',
+                translation: [{ original: 'Please refund my order.', translated: '请退还我的订单。' }],
+            }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (url.includes('/api/translate/jobs/by-email/')) {
+            return new Response(JSON.stringify({ jobId: null }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ error: 'Unexpected fetch in test' }), { status: 404, headers: { 'Content-Type': 'application/json' } });
+    }));
     mockApi.getCategories.mockResolvedValue(categories);
     mockApi.getQualityReviewReviewers.mockResolvedValue({
         reviewers: [
@@ -209,6 +231,18 @@ function setupDefaults() {
         limit: 50,
     });
     mockApi.getQualityReviewCase.mockResolvedValue(caseDetail);
+    mockApi.getQualityReviewHandlers.mockResolvedValue({
+        handlers: [
+            { id: 5, username: 'agent-a', displayName: '客服A', role: 'agent', department: 'agent', reviewedCount: 4, passedCount: 3, failedCount: 1 },
+            { id: 6, username: 'agent-b', displayName: '客服B', role: 'agent', department: 'agent', reviewedCount: 0, passedCount: 0, failedCount: 0 },
+        ],
+    });
+    mockApi.getQualityReviewCaseSummary.mockResolvedValue({
+        total: 4,
+        passed: 3,
+        failed: 1,
+        failedRate: 0.25,
+    });
     mockApi.updateQualityReviewCase.mockResolvedValue({
         ...caseDetail,
         case: {
@@ -237,8 +271,18 @@ function setupDefaults() {
     mockApi.createQualityReviewCategoryBatch.mockResolvedValue({ batch: { id: 3, source: 'category_filter', candidateCount: 1, createdCount: 1, updatedCount: 0, skippedDuplicateCount: 0, cooldownSkippedCount: 0 }, results: [] });
     mockApi.getQualityReviewStats.mockResolvedValue({
         range: { from: '2026-06-01T00:00:00.000Z', to: '2026-06-30T00:00:00.000Z' },
+        failedCategories: [{ category: 'account_refund', count: 1 }],
         reviewerWorkload: [{ reviewerId: 99, reviewerName: '质检员', claimedCount: 3, completedCount: 2, activeCount: 1, passedCount: 1, failedCount: 1, autoClaimCompletedCount: 1 }],
-        handlerQuality: [{ handlerId: 5, handlerName: '客服A', reviewedCount: 4, passedCount: 3, failedCount: 1, passedRate: 0.75, failedRate: 0.25, topCategories: [{ category: 'account_refund', count: 3 }] }],
+        handlerQuality: [{
+            handlerId: 5,
+            handlerName: '客服A',
+            reviewedCount: 4,
+            passedCount: 3,
+            failedCount: 1,
+            passedRate: 0.75,
+            failedRate: 0.25,
+            topCategories: [{ category: 'account_refund', count: 3 }],
+        }],
     });
     mockApi.exportQualityReviewStats.mockResolvedValue(new Blob(['csv']));
     mockApi.getThreadSummary.mockResolvedValue({
@@ -280,6 +324,7 @@ afterEach(() => {
     vi.useRealTimers();
     cleanup();
     localStorage.clear();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     vi.clearAllMocks();
 });
@@ -307,7 +352,7 @@ describe('QualityReviewModule', () => {
         const { container } = render(<QualityReviewModule accountId={3} onOpenEmail={vi.fn()} />);
 
         expect(await screen.findByRole('button', { name: '我的工作台' })).toBeTruthy();
-        expect(container.querySelector('.qr-header-summary')).toBeTruthy();
+        expect(container.querySelector('.qr-header-summary')).toBeNull();
         expect(container.querySelector('.qr-overview-strip')).toBeTruthy();
 
         fireEvent.click(screen.getByRole('button', { name: '质检池' }));
@@ -315,10 +360,138 @@ describe('QualityReviewModule', () => {
         expect(container.querySelector('.qr-header-summary')).toBeNull();
         expect(container.querySelector('.qr-overview-strip')).toBeNull();
 
+        fireEvent.click(screen.getByRole('button', { name: '质检明细' }));
+        await screen.findByText('不通过明细');
+        expect(container.querySelector('.qr-header-summary')).toBeNull();
+        expect(container.querySelector('.qr-overview-strip')).toBeNull();
+
         fireEvent.click(screen.getByRole('button', { name: '质检统计' }));
         await screen.findByText('质检人工作量');
         expect(container.querySelector('.qr-header-summary')).toBeNull();
         expect(container.querySelector('.qr-overview-strip')).toBeNull();
+    });
+
+    it('opens quality review details with failed completed cases by reviewed date', async () => {
+        setupDefaults();
+        render(<QualityReviewModule accountId={3} onOpenEmail={vi.fn()} />);
+
+        fireEvent.click(await screen.findByRole('button', { name: '质检明细' }));
+
+        expect(await screen.findByText('不通过明细')).toBeTruthy();
+        expect(screen.getByText('质检总数')).toBeTruthy();
+        await waitFor(() => {
+            expect(mockApi.getQualityReviewHandlers).toHaveBeenCalledWith(expect.objectContaining({
+                accountId: 3,
+                status: 'completed',
+                result: 'failed',
+                handlerGroup: 'agent',
+                dateField: 'reviewedAt',
+            }));
+            expect(mockApi.getQualityReviewCaseSummary).toHaveBeenCalledWith(expect.objectContaining({
+                accountId: 3,
+                status: 'completed',
+                result: 'failed',
+                handlerGroup: 'agent',
+                dateField: 'reviewedAt',
+            }));
+            expect(mockApi.getQualityReviewCases).toHaveBeenCalledWith(expect.objectContaining({
+                accountId: 3,
+                status: 'completed',
+                result: 'failed',
+                handlerGroup: 'agent',
+                dateField: 'reviewedAt',
+                page: 1,
+                limit: 20,
+            }));
+        });
+    });
+
+    it('keeps details summary and handler counts aligned with the result filter', async () => {
+        setupDefaults();
+        render(<QualityReviewModule accountId={3} onOpenEmail={vi.fn()} />);
+
+        fireEvent.click(await screen.findByRole('button', { name: '质检明细' }));
+        await screen.findByText('不通过明细');
+        fireEvent.click(screen.getByRole('button', { name: /^不通过$/ }));
+        const resultMenu = screen.getAllByText('质检结论').find(item => item.classList.contains('custom-dropdown-header'))?.closest('.custom-dropdown-menu') as HTMLElement;
+        fireEvent.click(within(resultMenu).getByText('通过'));
+
+        await waitFor(() => {
+            expect(mockApi.getQualityReviewCaseSummary).toHaveBeenLastCalledWith(expect.objectContaining({
+                accountId: 3,
+                status: 'completed',
+                result: 'passed',
+                dateField: 'reviewedAt',
+            }));
+            expect(mockApi.getQualityReviewHandlers).toHaveBeenLastCalledWith(expect.objectContaining({
+                accountId: 3,
+                status: 'completed',
+                result: 'passed',
+                dateField: 'reviewedAt',
+            }));
+            expect(mockApi.getQualityReviewCases).toHaveBeenLastCalledWith(expect.objectContaining({
+                accountId: 3,
+                status: 'completed',
+                result: 'passed',
+                dateField: 'reviewedAt',
+            }));
+        });
+    });
+
+    it('filters details by the reviewed handler instead of the assigned reviewer', async () => {
+        setupDefaults();
+        render(<QualityReviewModule accountId={3} onOpenEmail={vi.fn()} />);
+
+        fireEvent.click(await screen.findByRole('button', { name: '质检明细' }));
+        await screen.findByText('不通过明细');
+        fireEvent.click(screen.getByRole('button', { name: /被质检客服/ }));
+        fireEvent.click(await screen.findByRole('button', { name: /客服A · 1\/4/ }));
+
+        await waitFor(() => {
+            expect(mockApi.getQualityReviewCases).toHaveBeenLastCalledWith(expect.objectContaining({
+                accountId: 3,
+                reviewedHandlerId: 5,
+                status: 'completed',
+                result: 'failed',
+            }));
+        });
+        const lastCall = mockApi.getQualityReviewCases.mock.calls.at(-1)?.[0];
+        expect(lastCall).toEqual(expect.not.objectContaining({
+            assignedReviewerId: 5,
+        }));
+    });
+
+    it('shows selected detail as read-only in quality review details', async () => {
+        setupDefaults();
+        mockApi.getQualityReviewCase.mockResolvedValueOnce({
+            ...caseDetail,
+            case: {
+                ...caseDetail.case,
+                status: 'completed',
+                reviewResult: 'failed',
+                reviewNotes: '回复没有解释退款规则。',
+                assignedReviewer: { id: 99, username: 'qa-reviewer', displayName: '质检员' },
+                assignedReviewerAt: '2026-06-29T02:00:00.000Z',
+                reviewedAt: '2026-06-29T02:10:00.000Z',
+            },
+        });
+        render(<QualityReviewModule accountId={3} onOpenEmail={vi.fn()} />);
+
+        fireEvent.click(await screen.findByRole('button', { name: '质检明细' }));
+        fireEvent.click(await screen.findByText('邮件 #101'));
+
+        const panel = await screen.findByLabelText('质检详情');
+        expect(await within(panel).findByText('回复没有解释退款规则。')).toBeTruthy();
+        expect(within(panel).getByText('质检备注')).toBeTruthy();
+        expect(within(panel).getByText('结论')).toBeTruthy();
+        expect(within(panel).getByText('不通过')).toBeTruthy();
+        expect(within(panel).getByText('客服')).toBeTruthy();
+        expect(within(panel).getByText('客服A')).toBeTruthy();
+        expect(within(panel).getByText('来源')).toBeTruthy();
+        expect(within(panel).getByText('手工入队')).toBeTruthy();
+        expect(within(panel).queryByText('质检明细为结果查看模式，不在此页面修改质检结论。')).toBeNull();
+        expect(within(panel).queryByRole('button', { name: /保存质检结果/ })).toBeNull();
+        expect(mockApi.updateQualityReviewCase).not.toHaveBeenCalled();
     });
 
     it('shows overview without a claim entry when no task is selected', async () => {
@@ -362,6 +535,48 @@ describe('QualityReviewModule', () => {
 
         fireEvent.click(within(panel).getByRole('button', { name: /打开原邮件/ }));
         expect(openSpy).toHaveBeenCalledWith('/?emailId=101&accountId=3', '_blank', 'noopener,noreferrer');
+    });
+
+    it('renders quality review detail without html bodies and keeps thread timeline readable', async () => {
+        setupDefaults();
+        mockApi.getQualityReviewCase.mockResolvedValueOnce({
+            ...caseDetail,
+            primaryEmail: { ...caseDetail.primaryEmail, htmlBody: undefined },
+            directReplies: [{ ...caseDetail.directReplies[0], htmlBody: undefined }],
+            threadEmails: [
+                { ...caseDetail.threadEmails[0], body: undefined, htmlBody: undefined, preview: '用户要求退款。' },
+                { ...caseDetail.threadEmails[1], body: undefined, htmlBody: undefined, preview: '客服说明已核查订阅。' },
+            ],
+        });
+        render(<QualityReviewModule accountId={3} onOpenEmail={vi.fn()} />);
+
+        fireEvent.click(await screen.findByText('邮件 #101'));
+        const panel = await screen.findByLabelText('质检详情');
+
+        expect((await within(panel).findAllByText('Please refund my order.')).length).toBeGreaterThan(0);
+        expect((await within(panel).findAllByText('We checked your subscription.')).length).toBeGreaterThan(0);
+        expect(within(panel).getAllByText('用户要求退款。').length).toBeGreaterThan(0);
+        expect(within(panel).getAllByText('客服说明已核查订阅。').length).toBeGreaterThan(0);
+    });
+
+    it('loads cached translation only on detail open and creates a translation job only after manual click', async () => {
+        setupDefaults();
+        render(<QualityReviewModule accountId={3} onOpenEmail={vi.fn()} />);
+
+        fireEvent.click(await screen.findByText('邮件 #101'));
+        const panel = await screen.findByLabelText('质检详情');
+        await within(panel).findAllByText('Please refund my order.');
+
+        await waitFor(() => {
+            expect(globalThis.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/translate/cache/101'), expect.any(Object));
+        });
+        expect(vi.mocked(globalThis.fetch).mock.calls.some(([url, init]) => String(url).includes('/api/translate/jobs') && init?.method === 'POST')).toBe(false);
+
+        fireEvent.click(within(panel).getAllByRole('button', { name: '生成译文' })[0]);
+
+        await waitFor(() => {
+            expect(vi.mocked(globalThis.fetch).mock.calls.some(([url, init]) => String(url).includes('/api/translate/jobs') && init?.method === 'POST')).toBe(true);
+        });
     });
 
     it('collapses long customer and reply bodies until the reviewer expands them', async () => {
@@ -570,7 +785,7 @@ describe('QualityReviewModule', () => {
         expect((searchButton as HTMLButtonElement).disabled).toBe(true);
 
         fireEvent.click(screen.getByRole('button', { name: /问题类型筛选/ }));
-        fireEvent.click(await screen.findByRole('button', { name: /（流程）处理失败/ }));
+        fireEvent.click(await screen.findByRole('button', { name: /（产品）生成失败/ }));
 
         await waitFor(() => {
             expect((screen.getByRole('button', { name: /候选搜索/ }) as HTMLButtonElement).disabled).toBe(false);
@@ -808,6 +1023,7 @@ describe('QualityReviewModule', () => {
 
         expect(await screen.findByText('质检人工作量')).toBeTruthy();
         expect(screen.getByText('客服质量表现')).toBeTruthy();
+        expect(screen.queryByText('不通过类型分布')).toBeNull();
         expect(await screen.findByText('质检员')).toBeTruthy();
         expect(screen.getAllByText('客服A').length).toBeGreaterThan(0);
         expect(screen.getAllByText('75%').length).toBeGreaterThan(0);
@@ -818,6 +1034,40 @@ describe('QualityReviewModule', () => {
                 to: expect.any(String),
             }));
         });
+    });
+
+    it('uses the selected email period for statistics and CSV export', async () => {
+        const originalUrl = globalThis.URL;
+        const createObjectURL = vi.fn(() => 'blob:quality-review-stats');
+        const revokeObjectURL = vi.fn();
+        class TestURL extends originalUrl {}
+        Object.assign(TestURL, { createObjectURL, revokeObjectURL });
+        vi.stubGlobal('URL', TestURL);
+        vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+        setupDefaults();
+        render(<QualityReviewModule accountId={3} />);
+
+        fireEvent.click(await screen.findByRole('button', { name: '质检统计' }));
+        expect(await screen.findByText('邮件周期')).toBeTruthy();
+        await selectFirstVisibleDateRange();
+
+        let selectedRange: { from?: string; to?: string } | undefined;
+        await waitFor(() => {
+            const call = mockApi.getQualityReviewStats.mock.calls.at(-1)?.[0];
+            expect(call).toEqual(expect.objectContaining({
+                from: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+                to: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+            }));
+            selectedRange = { from: call?.from, to: call?.to };
+        });
+
+        fireEvent.click(screen.getByRole('button', { name: /导出 CSV/ }));
+        await waitFor(() => {
+            expect(mockApi.exportQualityReviewStats).toHaveBeenLastCalledWith(expect.objectContaining(selectedRange));
+        });
+        expect(createObjectURL).toHaveBeenCalledTimes(1);
+        expect(revokeObjectURL).toHaveBeenCalledTimes(1);
     });
 
     it('clears statistics reviewer filter back to all reviewers', async () => {
