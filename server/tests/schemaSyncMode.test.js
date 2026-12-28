@@ -5,6 +5,18 @@ const path = require('node:path');
 
 const serverDir = path.resolve(__dirname, '..');
 
+test('development startup does not implicitly alter the versioned notification schema', () => {
+    const result = spawnSync(process.execPath, ['-e', `
+        const models = require('./models');
+        let syncCalled=false;
+        models.sequelize.authenticate=async()=>{};
+        models.sequelize.sync=async()=>{syncCalled=true;};
+        models.synchronizeDatabaseSchema().then(()=>console.log(JSON.stringify({syncCalled})));
+    `], { cwd: serverDir, env: { ...process.env, NODE_ENV: 'development', DB_SCHEMA_SYNC: '' }, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /"syncCalled":false/);
+});
+
 test('production schema synchronization authenticates without sequelize sync alter', () => {
     const script = `
         const models = require('./models');

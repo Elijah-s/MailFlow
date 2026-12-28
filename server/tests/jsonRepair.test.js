@@ -1,14 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
-const fs = require('fs');
-const path = require('path');
-
-// Extract the repair functions from ai.js
-const code = fs.readFileSync(path.join(__dirname, '../routes/ai.js'), 'utf8');
-const startIdx = code.indexOf('function tryRepairTranslationJson');
-const endMarker = 'function hasTranslationErrorSegments';
-const endIdx = code.indexOf(endMarker);
-eval(code.slice(startIdx, endIdx));
+const { tryRepairTranslationJson } = require('../routes/ai/translation');
 
 test('tryRepairTranslationJson - valid JSON array', () => {
     const input = JSON.stringify([

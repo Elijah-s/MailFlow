@@ -5,6 +5,7 @@ const { sequelize } = require('../models');
 const {
     _internal: {
         resolveBusinessLine,
+        LEGACY_CODE_ACCOUNT_MAP,
         resolveAccountForBusinessLine,
     },
 } = require('../routes/external');
@@ -13,20 +14,17 @@ after(async () => {
     await sequelize.close();
 });
 
-test('resolveBusinessLine rejects empty input', () => {
+test('resolveBusinessLine returns null for empty input and normalizes dynamic values', () => {
     assert.equal(resolveBusinessLine(undefined), null);
-});
-
-test('resolveBusinessLine normalizes account codes', () => {
-    assert.equal(resolveBusinessLine('account-b'), 'ACCOUNT_B');
-    assert.equal(resolveBusinessLine('account-c'), 'ACCOUNT_C');
-});
-
-test('resolveBusinessLine normalizes dynamic values', () => {
+    assert.equal(resolveBusinessLine('support'), 'SUPPORT');
     assert.equal(resolveBusinessLine('new-line'), 'NEW_LINE');
 });
 
-test('resolveAccountForBusinessLine resolves dynamic accounts by externalCode', async () => {
+test('no hardcoded legacy business line map is bundled in MailFlow v2', () => {
+    assert.deepEqual(LEGACY_CODE_ACCOUNT_MAP, {});
+});
+
+test('resolveAccountForBusinessLine resolves accounts dynamically by externalCode', async () => {
     const calls = [];
     const accountModel = {
         async findByPk(id) {

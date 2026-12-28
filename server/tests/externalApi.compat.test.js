@@ -13,26 +13,25 @@ after(async () => {
     await sequelize.close();
 });
 
-test('businessLine values remain case-insensitive', () => {
-    assert.equal(resolveBusinessLine('account-a'), 'ACCOUNT_A');
-    assert.equal(resolveBusinessLine('account-b'), 'ACCOUNT_B');
-    assert.equal(resolveBusinessLine('account-c'), 'ACCOUNT_C');
+test('businessLine normalization remains case-insensitive', () => {
+    assert.equal(resolveBusinessLine('support'), 'SUPPORT');
+    assert.equal(resolveBusinessLine('BiLLing'), 'BILLING');
+    assert.equal(resolveBusinessLine('product-alpha'), 'PRODUCT_ALPHA');
 });
 
-test('businessLine resolution targets account externalCode', async () => {
+test('businessLine resolution queries MailAccount by normalized externalCode', async () => {
     const seenCodes = [];
     const accountModel = {
-        async findByPk() {
-            throw new Error('findByPk should not be used for dynamic businessLine');
-        },
         async findOne(query) {
             seenCodes.push(query.where.externalCode);
             return { id: seenCodes.length, externalCode: query.where.externalCode };
         },
     };
 
-    await resolveAccountForBusinessLine('ACCOUNT_A', accountModel);
-    await resolveAccountForBusinessLine('ACCOUNT_B', accountModel);
+    const first = await resolveAccountForBusinessLine('support', accountModel);
+    const second = await resolveAccountForBusinessLine('billing', accountModel);
 
-    assert.deepEqual(seenCodes, ['ACCOUNT_A', 'ACCOUNT_B']);
+    assert.deepEqual(seenCodes, ['SUPPORT', 'BILLING']);
+    assert.equal(first.externalCode, 'SUPPORT');
+    assert.equal(second.externalCode, 'BILLING');
 });

@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const {
     buildAccountExternalCode,
     deriveExternalCodeFromEmail,
+    getLegacyExternalCodeByAccountId,
     isReservedExternalCode,
     isValidExternalCodeFormat,
     normalizeExternalCode,
@@ -14,7 +15,7 @@ test('normalizeExternalCode uppercases and replaces separators', () => {
 });
 
 test('deriveExternalCodeFromEmail uses email domain main part', () => {
-    assert.equal(deriveExternalCodeFromEmail('support@example-product.test'), 'EXAMPLE_PRODUCT');
+    assert.equal(deriveExternalCodeFromEmail('support@acme-cloud.example.com'), 'ACME_CLOUD');
 });
 
 test('isValidExternalCodeFormat accepts only uppercase letters digits and underscore', () => {
@@ -22,57 +23,43 @@ test('isValidExternalCodeFormat accepts only uppercase letters digits and unders
     assert.equal(isValidExternalCodeFormat('new-line'), false);
 });
 
-test('isReservedExternalCode has no public defaults', () => {
-    assert.equal(isReservedExternalCode('ACCOUNT_A'), false);
+test('no hardcoded reserved legacy business lines exist by default', () => {
+    assert.equal(isReservedExternalCode('SUPPORT'), false);
     assert.equal(isReservedExternalCode('NEW_LINE'), false);
+    assert.equal(getLegacyExternalCodeByAccountId(1), null);
 });
 
-test('account externalCode uses requested code when available', async () => {
-    const externalCode = await buildAccountExternalCode({
+test('account externalCode uses requested code or derives from email domain', async () => {
+    const requested = await buildAccountExternalCode({
         accountId: 2,
         email: 'contact@example.com',
-        requestedCode: 'account-b',
+        requestedCode: 'billing-ops',
         findAccountByCode: async () => null,
     });
+    assert.equal(requested, 'BILLING_OPS');
 
-    assert.equal(externalCode, 'ACCOUNT_B');
+    const derived = await buildAccountExternalCode({
+        accountId: 9,
+        email: 'support@acme.example.com',
+        requestedCode: null,
+        findAccountByCode: async () => null,
+    });
+    assert.equal(derived, 'ACME');
 });
 
 test('dynamic account externalCode becomes unique when desired code is occupied', async () => {
     const existingCodes = new Map([
-        ['EXAMPLE_LINE', { id: 11 }],
-        ['EXAMPLE_LINE_2', { id: 12 }],
+        ['NEW_LINE', { id: 11 }],
+        ['NEW_LINE_2', { id: 12 }],
     ]);
 
     const externalCode = await buildAccountExternalCode({
         accountId: 7,
-        email: 'support@example-line.test',
-        requestedCode: 'example-line',
+        email: 'support@newline.example.com',
+        requestedCode: 'new-line',
         excludeAccountId: 7,
         findAccountByCode: async (candidate) => existingCodes.get(candidate) || null,
     });
 
-    assert.equal(externalCode, 'EXAMPLE_LINE_3');
-});
-
-test('dynamic account externalCode accepts generic account codes', async () => {
-    const externalCode = await buildAccountExternalCode({
-        accountId: 8,
-        email: 'support@example.com',
-        requestedCode: 'ACCOUNT_A',
-        findAccountByCode: async () => null,
-    });
-
-    assert.equal(externalCode, 'ACCOUNT_A');
-});
-
-test('derived externalCode uses normalized email domain', async () => {
-    const externalCode = await buildAccountExternalCode({
-        accountId: 9,
-        email: 'support@example-c.test',
-        requestedCode: null,
-        findAccountByCode: async () => null,
-    });
-
-    assert.equal(externalCode, 'EXAMPLE_C');
+    assert.equal(externalCode, 'NEW_LINE_3');
 });

@@ -6,8 +6,10 @@ const {
     buildMigrationPlan,
     runMigrations,
     formatMigrationPlan,
+    loadMigrations,
 } = require('../services/migrationRunner');
-const stableUniqueIndexes = require('../migrations/20260526090000-stable-unique-indexes');
+const coreBaseline = require('../migrations/20261228000000-v2-core-schema');
+const optionalBaseline = require('../migrations/20261228000100-v2-optional-extensions-schema');
 
 function makeMigration(overrides = {}) {
     return {
@@ -151,8 +153,10 @@ test('runMigrations applies transactional migrations and records them', async ()
         apply: true,
         migrations: [
             makeMigration({
-                up: async ({ transaction }) => {
-                    transactionPassed = transaction;
+                up: async (context) => {
+                    assert.deepEqual(Object.keys(context).sort(), ['sequelize', 'transaction']);
+                    assert.equal(context.sequelize, sequelize);
+                    transactionPassed = context.transaction;
                 },
             }),
         ],
@@ -165,16 +169,14 @@ test('runMigrations applies transactional migrations and records them', async ()
     assert.equal(sequelize.calls.some(call => /INSERT INTO "SchemaMigrations"/.test(call.sql || '')), true);
 });
 
-test('stable unique index migration uses reviewed stable index names', () => {
-    const sql = stableUniqueIndexes._internal.buildCreateUniqueIndexSql({
-        tableName: 'Emails',
-        columns: ['messageId'],
-        indexName: 'email_message_id_unique_idx',
-    });
+test('v2 baseline migrations are transactional and discovered in canonical order', () => {
+    assert.equal(coreBaseline.transaction, true);
+    assert.equal(optionalBaseline.transaction, true);
 
-    assert.equal(
-        sql,
-        'CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "email_message_id_unique_idx" ON "Emails" ("messageId")'
-    );
-    assert.equal(stableUniqueIndexes.transaction, false);
+    const migrations = loadMigrations();
+    const ids = migrations.map(item => item.id);
+    assert.deepEqual(ids, [
+        '20261228000000-v2-core-schema',
+        '20261228000100-v2-optional-extensions-schema',
+    ]);
 });

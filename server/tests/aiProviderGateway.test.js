@@ -41,6 +41,60 @@ function makeProvider(id) {
     };
 }
 
+test('provider errors classify fetch transport causes and preserve permanent failures', () => {
+    const { isRetryableProviderError } = gatewayModule;
+    for (const code of ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET']) {
+        const cause = Object.assign(new Error('transport failure'), { code });
+        assert.equal(isRetryableProviderError(new TypeError('fetch failed', { cause })), true, code);
+    }
+    assert.equal(isRetryableProviderError(new TypeError('fetch failed')), true);
+    for (const status of [429, 500, 503]) {
+        assert.equal(isRetryableProviderError(Object.assign(new Error('provider response'), { status })), true);
+    }
+    const cause = Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+    for (const status of [400, 401, 403, 404]) {
+        assert.equal(isRetryableProviderError(Object.assign(new TypeError('fetch failed', { cause }), {
+            status, retryable: true,
+        })), false, String(status));
+    }
+    for (const message of ['Insufficient Balance', '余额不足', 'invalid_api_key', 'model_not_found']) {
+        assert.equal(isRetryableProviderError(new Error(message, { cause })), false, message);
+    }
+    for (const properties of [{ retryable: false }, { executionTerminal: true }, { code: 'AI_EXECUTION_CANCELLED' }]) {
+        assert.equal(isRetryableProviderError(Object.assign(new TypeError('fetch failed', { cause }), properties)), false);
+    }
+    assert.equal(isRetryableProviderError(new TypeError('fetch failed', {
+        cause: Object.assign(new Error('certificate failure'), { code: 'CERT_HAS_EXPIRED' }),
+    })), false);
+    assert.equal(isRetryableProviderError(new Error('Failed to generate content')), false);
+    assert.equal(isRetryableProviderError(null), false);
+    const cyclic = new TypeError('fetch failed');
+    cyclic.cause = cyclic;
+    assert.equal(isRetryableProviderError(cyclic), true);
+});
+
+test('gateway uses only the configured fallback after fetch failed', async () => {
+    gateway.reset();
+    const calls = [];
+    const result = await gateway.execute({
+        feature: 'translation', lane: 'background_automatic', waitBudgetMs: 0,
+        candidates: [
+            { provider: makeProvider('primary'), model: 'model-a' },
+            { provider: makeProvider('fallback'), model: 'model-b' },
+        ],
+        run: async ({ provider }) => {
+            calls.push(provider.id);
+            if (provider.id === 'primary') throw new TypeError('fetch failed', {
+                cause: Object.assign(new Error('TLS connect timed out'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+            });
+            return { translation: 'translated' };
+        },
+    });
+    assert.deepEqual(calls, ['primary', 'fallback']);
+    assert.equal(result.translation, 'translated');
+    assert.equal(result.usedFallback, true);
+});
+
 test('gateway allows foreground requests up to design capacity when provider capacity allows it', async () => {
     gateway.reset();
 
@@ -96,6 +150,36 @@ test('gateway can use configured fallback after retryable primary failure', asyn
     assert.equal(primaryCalls, 1);
     assert.equal(fallbackCalls, 1);
     assert.equal(result.ok, true);
+    assert.equal(result.usedFallback, true);
+});
+
+test('gateway can use configured fallback for an explicitly retryable invalid model response', async () => {
+    gateway.reset();
+
+    const primary = makeProvider('primary');
+    const fallback = makeProvider('fallback');
+    const calls = [];
+    const invalidResponse = new Error('AI returned no usable reply body');
+    invalidResponse.code = 'AI_INVALID_RESPONSE';
+    invalidResponse.retryable = true;
+
+    const result = await gateway.execute({
+        feature: 'smart_polish',
+        lane: 'customer_foreground',
+        candidates: [
+            { provider: primary, model: 'model-a' },
+            { provider: fallback, model: 'model-a' },
+        ],
+        waitBudgetMs: 0,
+        run: async ({ provider }) => {
+            calls.push(provider.id);
+            if (provider.id === 'primary') throw invalidResponse;
+            return { polished: 'usable' };
+        },
+    });
+
+    assert.deepEqual(calls, ['primary', 'fallback']);
+    assert.equal(result.polished, 'usable');
     assert.equal(result.usedFallback, true);
 });
 
@@ -189,6 +273,39 @@ test('gateway applies cooldown after repeated retryable failures', async () => {
     });
 });
 
+test('real transport failures still cool down a shared model while its configured fallback succeeds', async () => {
+    gateway.reset();
+    await withEnv({ AI_PROVIDER_COOLDOWN_FAILURE_THRESHOLD: '2', AI_PROVIDER_COOLDOWN_MS: '1000' }, async () => {
+        const provider = makeProvider('shared-transport');
+        const calls = [];
+        for (let index = 0; index < 2; index++) {
+            const result = await gateway.execute({
+                feature: 'spam_filter', lane: 'background_automatic', waitBudgetMs: 0,
+                candidates: [{ provider, model: 'model-a' }, { provider, model: 'model-b' }],
+                run: async ({ model }) => {
+                    calls.push(model);
+                    if (model === 'model-a') throw new TypeError('fetch failed', {
+                        cause: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }),
+                    });
+                    return { classified: true };
+                },
+            });
+            assert.equal(result.classified, true);
+            assert.equal(result.usedFallback, true);
+        }
+        assert.deepEqual(calls, ['model-a', 'model-b', 'model-a', 'model-b']);
+        assert.equal(gateway.isCoolingDown(provider, 'model-a'), true);
+        assert.equal(gateway.isCoolingDown(provider, 'model-b'), false);
+        let translated = false;
+        await assert.rejects(() => gateway.execute({
+            feature: 'translation_manual', lane: 'customer_foreground', waitBudgetMs: 0,
+            candidates: [{ provider, model: 'model-a' }],
+            run: async () => { translated = true; return { translation: 'fixture' }; },
+        }), error => error instanceof AiProviderBusyError && error.reason === 'cooldown');
+        assert.equal(translated, false);
+    });
+});
+
 test('scheduler accepts explicit analytics selection from any active configured provider model', () => {
     const aiConfig = {
         providers: [
@@ -221,47 +338,16 @@ test('scheduler accepts explicit analytics selection from any active configured 
     );
 });
 
-test('scheduler falls back to Vrace analytics default when configured model is stale', () => {
-    const aiConfig = {
-        providers: [
-            { ...makeProvider('cliproxy'), name: 'CliProxyApi', models: ['gemini-3.1-pro-high'] },
-            { ...makeProvider('vrace-id'), name: 'Vrace', models: ['gemini-3.1-pro', 'gemini-3-flash'] },
-        ],
-        featureAssignment: {
-            analysis: {
-                providerId: 'cliproxy',
-                model: 'gemini-3-pro-preview',
-            },
-        },
-    };
-
-    const candidates = scheduler.resolveAnalyticsCandidates(aiConfig, {});
-
-    assert.equal(candidates.length, 1);
-    assert.equal(candidates[0].provider.name, 'Vrace');
-    assert.equal(candidates[0].model, 'gemini-3.1-pro');
-});
-
-test('scheduler prefers Vrace as analytics default even when another configured model is valid', () => {
-    const aiConfig = {
-        providers: [
-            { ...makeProvider('cliproxy'), name: 'CliProxyApi', models: ['gemini-3.1-pro-high'] },
-            { ...makeProvider('vrace-id'), name: 'Vrace', models: ['gemini-3.1-pro', 'gemini-3-flash'] },
-        ],
-        featureAssignment: {
-            analysis: {
-                providerId: 'cliproxy',
-                model: 'gemini-3.1-pro-high',
-            },
-        },
-    };
-
-    const candidates = scheduler.resolveAnalyticsCandidates(aiConfig, {});
-
-    assert.equal(candidates[0].provider.name, 'Vrace');
-    assert.equal(candidates[0].model, 'gemini-3.1-pro');
-    assert.equal(candidates[1].provider.name, 'CliProxyApi');
-    assert.equal(candidates[1].model, 'gemini-3.1-pro-high');
+test('analysis honors assignment, backup and unconfigured provider order', () => {
+    const providers = [makeProvider('first'), makeProvider('second'), makeProvider('third')];
+    const analysis = { providerId:'third', model:'model-a', fallbackProviderId:'second', fallbackModel:'model-b' };
+    const chosen = () => scheduler.resolveAnalyticsCandidates({providers, featureAssignment:{analysis}}).map(c => c.provider.id);
+    assert.deepEqual(chosen(), ['third','second']);
+    analysis.model = 'stale';
+    assert.deepEqual(chosen(), ['second']);
+    providers[1].isActive = false;
+    assert.deepEqual(chosen(), ['first']);
+    assert.equal(scheduler.resolveAnalyticsCandidates({providers})[0].provider.id, 'first');
 });
 
 test('manual analysis concurrency limit is global across different providers', async () => {

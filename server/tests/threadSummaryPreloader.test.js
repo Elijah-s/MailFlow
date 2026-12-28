@@ -101,10 +101,39 @@ test('getCandidateEmails queries only incoming inbox-like folders', async () => 
     );
 });
 
-test('thread summary preloader defaults to 30-day historical backfill window', () => {
-    const config = loadConfig();
-    assert.equal(config.lookbackDays, 30);
-    assert.equal(config.enabled, true);
+const ENABLED_CONFIG = {
+    enabled: true,
+    maxPerRun: 10,
+    delayMs: 0,
+    lookbackDays: 30,
+    candidateLimit: 100,
+    maxEstimatedTokensPerRun: 40000,
+    realtimeMaxQueue: 50,
+};
+
+test('thread summary preloader defaults to enabled with 30-day window and disables via env', () => {
+    const prev = process.env.THREAD_SUMMARY_PRELOADER_ENABLED;
+    try {
+        delete process.env.THREAD_SUMMARY_PRELOADER_ENABLED;
+        const config = loadConfig();
+        assert.equal(config.lookbackDays, 30);
+        assert.equal(config.enabled, true);
+
+        process.env.THREAD_SUMMARY_PRELOADER_ENABLED = 'false';
+        assert.equal(loadConfig().enabled, false);
+    } finally {
+        if (prev === undefined) delete process.env.THREAD_SUMMARY_PRELOADER_ENABLED;
+        else process.env.THREAD_SUMMARY_PRELOADER_ENABLED = prev;
+    }
+});
+
+test('processSingleEmail skips when background preloader is explicitly disabled', async () => {
+    const result = await processSingleEmail(
+        { id: 10, direction: 'incoming', folder: 'INBOX' },
+        { logger: quietLogger, config: { ...ENABLED_CONFIG, enabled: false } }
+    );
+    assert.equal(result.skipped, true);
+    assert.equal(result.reason, 'disabled');
 });
 
 test('processSingleEmail rejects non-inbox preload seeds before loading thread', async () => {
@@ -112,6 +141,7 @@ test('processSingleEmail rejects non-inbox preload seeds before loading thread',
     const outgoing = await processSingleEmail(
         { id: 10, direction: 'outgoing', folder: 'Sent Mail' },
         {
+            config: ENABLED_CONFIG,
             logger: quietLogger,
             threadLoader: async () => {
                 loaded = true;
@@ -126,6 +156,7 @@ test('processSingleEmail rejects non-inbox preload seeds before loading thread',
     const spam = await processSingleEmail(
         { id: 11, direction: 'incoming', folder: 'Spam' },
         {
+            config: ENABLED_CONFIG,
             logger: quietLogger,
             threadLoader: async () => {
                 loaded = true;
@@ -143,6 +174,7 @@ test('processSingleEmail skips single-email threads without generating', async (
     const result = await processSingleEmail(
         { id: 10, direction: 'incoming', folder: 'INBOX' },
         {
+            config: ENABLED_CONFIG,
             logger: quietLogger,
             cacheModel: makeCacheModel(null).model,
             threadLoader: async () => ({ seed: { id: 10 }, emails: [THREAD.emails[0]] }),
@@ -167,6 +199,7 @@ test('processSingleEmail skips active cache without calling summary model', asyn
     const result = await processSingleEmail(
         { id: 10, direction: 'incoming', folder: 'INBOX' },
         {
+            config: ENABLED_CONFIG,
             logger: quietLogger,
             cacheModel: model,
             threadLoader: async () => THREAD,
@@ -190,6 +223,7 @@ test('processSingleEmail generates missing multi-email thread summary', async ()
     const result = await processSingleEmail(
         { id: 10, direction: 'incoming', folder: 'INBOX' },
         {
+            config: ENABLED_CONFIG,
             logger: quietLogger,
             cacheModel: model,
             threadLoader: async () => THREAD,
@@ -342,4 +376,16 @@ test('enqueueSingleEmail rejects sent and spam seeds', () => {
     assert.equal(spam.queued, false);
     assert.equal(spam.reason, 'folder_out_of_scope');
     assert.equal(_internal.realtimeQueue.size, 0);
+});
+
+test('batch warmup shares the cache query and deduplicates identical threads',async t=>{
+    const service=require('../services/emailThreadService');
+    const rows=THREAD.emails.map(row=>({...row,accountId:7,folder:'INBOX',direction:'incoming'}));
+    const thread={seed:rows[0],emails:rows};
+    const bulk=t.mock.method(service,'getEmailThreadsForSeeds',async()=>({seedEmails:rows,bySeed:new Map(rows.map(r=>[r.id,thread])),missingSeedIds:[]}));
+    let reads=0,generated=0;
+    await processAllAccounts({accountModel:{findAll:async()=>[{id:7}]},candidateLoader:async()=>rows,
+        cacheModel:{findAll:async()=>{reads++;return [];}},summaryGetter:async()=>{generated++;return {cached:false};},
+        config:{enabled:true,maxPerRun:10,delayMs:0,maxEstimatedTokensPerRun:40000},logger:quietLogger});
+    assert.equal(bulk.mock.callCount(),1);assert.equal(reads,1);assert.equal(generated,1);
 });

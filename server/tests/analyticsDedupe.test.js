@@ -19,15 +19,15 @@ test('normalizeSender keeps raw email when no angle brackets exist', () => {
 
 test('buildCategoryDedupeMap groups same sender across mixed from formats', () => {
     const result = buildCategoryDedupeMap([
-        { category: 'usage_general_help', from: 'user@example.com' },
-        { category: 'usage_general_help', from: 'User Name <USER@example.com>' },
-        { category: 'usage_general_help', from: 'other@example.com' },
+        { category: 'usage_software', from: 'user@example.com' },
+        { category: 'usage_software', from: 'User Name <USER@example.com>' },
+        { category: 'usage_software', from: 'other@example.com' },
     ]);
 
-    assert.equal(result.usage_general_help.uniqueSenders, 2);
-    assert.equal(result.usage_general_help.repeatSenderCount, 1);
-    assert.equal(result.usage_general_help.emailsFromRepeatSenders, 2);
-    assert.equal(result.usage_general_help.extraRepeatEmails, 1);
+    assert.equal(result.usage_software.uniqueSenders, 2);
+    assert.equal(result.usage_software.repeatSenderCount, 1);
+    assert.equal(result.usage_software.emailsFromRepeatSenders, 2);
+    assert.equal(result.usage_software.extraRepeatEmails, 1);
 });
 
 test('mergeCategoryDedupeStats returns stable zero defaults', () => {

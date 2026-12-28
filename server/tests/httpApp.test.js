@@ -1,7 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const http = require('node:http');
 
 const { createApp, createRuntimeState } = require('../app');
+const { ExternalApiLog } = require('../models');
 
 function findGetRoute(app, path) {
     const layer = app._router.stack.find(item => item.route?.path === path && item.route.methods.get);
@@ -37,6 +39,41 @@ async function requestRegisteredGet(app, path) {
         throw nextError;
     }
     return res;
+}
+
+async function requestHttp(app, path, options = {}) {
+    const server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+
+    try {
+        return await new Promise((resolve, reject) => {
+            const req = http.request({
+                hostname: '127.0.0.1',
+                port,
+                path,
+                method: options.method || 'GET',
+                headers: options.headers || {},
+            }, (res) => {
+                let body = '';
+                res.setEncoding('utf8');
+                res.on('data', chunk => { body += chunk; });
+                res.on('end', () => {
+                    let parsedBody = body;
+                    try {
+                        parsedBody = body ? JSON.parse(body) : null;
+                    } catch {
+                        // Keep raw body for non-JSON responses.
+                    }
+                    resolve({ statusCode: res.statusCode, body: parsedBody });
+                });
+            });
+            req.on('error', reject);
+            req.end(options.body || null);
+        });
+    } finally {
+        await new Promise(resolve => server.close(resolve));
+    }
 }
 
 test('/api/health reports database connectivity without requiring readiness', async () => {
@@ -108,4 +145,22 @@ test('/api/ready fails closed when the database becomes unavailable', async () =
     assert.equal(response.body.ready, false);
     assert.equal(response.body.database, 'disconnected');
     assert.deepEqual(response.body.error, { name: 'Error', message: 'database unavailable' });
+});
+
+test('/api/email-check reaches external API key auth instead of login auth', async () => {
+    const originalCreate = ExternalApiLog.create;
+    ExternalApiLog.create = async () => ({});
+
+    try {
+        const app = createApp({
+            sequelize: { authenticate: async () => {} },
+        });
+
+        const response = await requestHttp(app, '/api/email-check?email=customer%40example.com&businessLine=ALPHA');
+
+        assert.equal(response.statusCode, 401);
+        assert.deepEqual(response.body, { error: 'API Key is required' });
+    } finally {
+        ExternalApiLog.create = originalCreate;
+    }
 });

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const { Op } = require('sequelize');
 
 const service = require('../services/qualityReviewService');
+const { ACCOUNT_LIFECYCLE_CODES } = require('../services/mailAccountLifecycleService');
 
 test('validateDateRange enforces 31 day maximum span', () => {
     assert.doesNotThrow(() => service._internal.validateDateRange('2026-06-01', '2026-06-30'));
@@ -30,10 +31,10 @@ test('validateDateRange expands date-only end date to end of day', () => {
 test('stats date range remains unbounded when no dates are provided', () => {
     assert.equal(service._internal.parseStatsDateRange({}), null);
     assert.equal(service._internal.parseStatsDateRange({ from: '', to: '' }), null);
-    assert.deepEqual(service._internal.buildOptionalDateCondition('reviewedAt', null), {});
+    assert.deepEqual(service._internal.buildStatsTargetEmailIncludes(null), []);
 });
 
-test('stats date range parses explicit dates only when selected', () => {
+test('stats date range filters the associated email receivedAt only when selected', () => {
     const range = service._internal.parseStatsDateRange({ from: '2026-06-01', to: '2026-06-02' });
     assert.equal(range.from.getFullYear(), 2026);
     assert.equal(range.from.getMonth(), 5);
@@ -42,7 +43,72 @@ test('stats date range parses explicit dates only when selected', () => {
     assert.equal(range.to.getMonth(), 5);
     assert.equal(range.to.getDate(), 2);
     assert.equal(range.to.getHours(), 23);
-    assert.ok(service._internal.buildOptionalDateCondition('reviewedAt', range).reviewedAt[Op.between]);
+    const [include] = service._internal.buildStatsTargetEmailIncludes(range);
+    assert.equal(include.as, 'targetEmail');
+    assert.equal(include.required, true);
+    assert.deepEqual(include.attributes, []);
+    assert.ok(include.where.receivedAt[Op.between]);
+});
+
+test('stats use one email-received cohort regardless of later workflow event dates', async () => {
+    const { MailAccount, QualityReviewCase } = require('../models');
+    const originalAccountFindByPk = MailAccount.findByPk;
+    const originalFindAll = QualityReviewCase.findAll;
+    const queries = [];
+    try {
+        MailAccount.findByPk = async () => ({ id: 3, removedAt: null });
+        QualityReviewCase.findAll = async query => {
+            queries.push(query);
+            if (queries.length === 1) {
+                return [{
+                    assignedReviewerId: 3,
+                    assignedReviewer: { displayName: '质检A' },
+                    assignedReviewerAt: new Date('2026-07-02T01:00:00Z'),
+                    reviewedAt: new Date('2026-07-03T01:00:00Z'),
+                    status: 'completed',
+                    reviewResult: 'passed',
+                    autoClaimedOnComplete: false,
+                }];
+            }
+            if (queries.length === 2) {
+                return [{
+                    reviewedHandlerId: 8,
+                    reviewedHandler: { displayName: '客服A' },
+                    reviewedAt: new Date('2026-07-03T01:00:00Z'),
+                    status: 'completed',
+                    reviewResult: 'passed',
+                    category: 'account_refund',
+                }];
+            }
+            return [{ category: 'account_refund' }];
+        };
+
+        const result = await service.getStats({
+            accountId: 3,
+            businessScope: 'single',
+            handlerGroup: 'agent',
+            from: '2026-06-01',
+            to: '2026-06-30',
+        });
+
+        assert.equal(queries.length, 3);
+        for (const query of queries) {
+            const targetEmail = query.include?.find(item => item.as === 'targetEmail');
+            assert.ok(targetEmail, 'each statistics query must join the target email');
+            assert.equal(targetEmail.required, true);
+            assert.ok(targetEmail.where.receivedAt[Op.between]);
+            assert.equal(query.where.createdAt, undefined);
+            assert.equal(query.where.reviewedAt, undefined);
+        }
+        assert.equal(result.reviewerWorkload[0].claimedCount, 1);
+        assert.equal(result.reviewerWorkload[0].completedCount, 1);
+        assert.equal(result.handlerQuality[0].reviewedCount, 1);
+        assert.equal(result.handlerQuality[0].passedCount, 1);
+        assert.deepEqual(result.failedCategories, [{ category: 'account_refund', count: 1 }]);
+    } finally {
+        MailAccount.findByPk = originalAccountFindByPk;
+        QualityReviewCase.findAll = originalFindAll;
+    }
 });
 
 test('candidate query can include ticket category without fragile ticket join aliases', () => {
@@ -236,6 +302,403 @@ test('case list filters handler group and new result values', () => {
     assert.ok(where.createdAt[Op.between][1] instanceof Date);
 });
 
+test('case list can opt into reviewedAt date filtering without changing default', () => {
+    const createdWhere = service._internal.buildCaseWhere({
+        accountId: 3,
+        from: '2026-06-01',
+        to: '2026-06-30',
+    });
+    assert.ok(createdWhere.createdAt[Op.between][0] instanceof Date);
+    assert.equal(createdWhere.reviewedAt, undefined);
+
+    const reviewedWhere = service._internal.buildCaseWhere({
+        accountId: 3,
+        from: '2026-06-01',
+        to: '2026-06-30',
+        dateField: 'reviewedAt',
+    });
+    assert.ok(reviewedWhere.reviewedAt[Op.between][0] instanceof Date);
+    assert.equal(reviewedWhere.createdAt, undefined);
+    assert.throws(
+        () => service._internal.buildCaseWhere({ accountId: 3, from: '2026-06-01', to: '2026-06-30', dateField: 'updatedAt' }),
+        /Invalid dateField/
+    );
+});
+
+test('quality review detail serializers omit heavy html and thread bodies', () => {
+    const email = {
+        id: 501,
+        messageId: '<m501>',
+        rfcInReplyTo: null,
+        rfcReferences: null,
+        accountId: 3,
+        folder: 'INBOX',
+        subject: 'Large html email',
+        from: 'sender@example.com',
+        fromName: 'Sender',
+        to: 'support@example.com',
+        cc: null,
+        direction: 'incoming',
+        replyTo: null,
+        receivedAt: new Date('2026-07-01T00:00:00.000Z'),
+        category: 'account_refund',
+        handlingStatus: 'open',
+        status: 'pending',
+        isReplied: true,
+        isForwarded: false,
+        assignedTo: null,
+        body: 'Readable body',
+        htmlBody: '<div>'.repeat(2000),
+        preview: 'Preview body',
+    };
+
+    const readable = service._internal.serializeEmail(email, { bodyMode: 'readable', includeHtmlBody: false });
+    assert.equal(readable.body, 'Readable body');
+    assert.equal(Object.hasOwn(readable, 'htmlBody'), false);
+
+    const preview = service._internal.serializeEmail(email, { bodyMode: 'preview', includeHtmlBody: false });
+    assert.equal(preview.preview, 'Preview body');
+    assert.equal(Object.hasOwn(preview, 'body'), false);
+    assert.equal(Object.hasOwn(preview, 'htmlBody'), false);
+
+    const full = service._internal.serializeEmail(email);
+    assert.equal(full.body, 'Readable body');
+    assert.equal(full.htmlBody, email.htmlBody);
+});
+
+test('readable serializer extracts text from html-only email without returning html', () => {
+    const email = {
+        id: 502,
+        accountId: 3,
+        subject: 'Html only',
+        from: 'sender@example.com',
+        to: 'support@example.com',
+        direction: 'incoming',
+        receivedAt: new Date('2026-07-01T00:00:00.000Z'),
+        body: '',
+        htmlBody: '<div>Hello<br>World</div><style>.x{}</style>',
+        preview: '',
+    };
+
+    const readable = service._internal.serializeEmail(email, { bodyMode: 'readable', includeHtmlBody: false });
+    assert.match(readable.body, /Hello/);
+    assert.match(readable.body, /World/);
+    assert.equal(Object.hasOwn(readable, 'htmlBody'), false);
+});
+
+test('quality review thread attribute contract keeps reply linkage while excluding htmlBody', () => {
+    const attrs = service._internal.QUALITY_REVIEW_THREAD_ATTRIBUTES;
+    for (const field of ['id', 'accountId', 'direction', 'replyTo', 'receivedAt', 'subject', 'from', 'fromName', 'to', 'category', 'status', 'handlingStatus', 'preview']) {
+        assert.ok(attrs.includes(field), `${field} should be selected for quality review thread timeline`);
+    }
+    assert.equal(attrs.includes('body'), false);
+    assert.equal(attrs.includes('htmlBody'), false);
+});
+
+test('translation and thread summary server caches use 45 day ttl', () => {
+    const translationService = require('../services/translationService');
+    const threadSummary = require('../services/threadSummary');
+
+    assert.equal(translationService._internal.DEFAULT_TRANSLATION_CACHE_TTL_DAYS, 45);
+    assert.equal(threadSummary._internal.CACHE_TTL_DAYS, 45);
+});
+
+test('quality review candidate search rejects removed account before candidate query', async () => {
+    const { MailAccount, Email } = require('../models');
+    const originalFindByPk = MailAccount.findByPk;
+    const originalCount = Email.count;
+    try {
+        MailAccount.findByPk = async () => ({ id: 3, removedAt: new Date('2026-07-25T00:00:00Z') });
+        Email.count = async () => {
+            throw new Error('candidate query should not run for removed accounts');
+        };
+
+        await assert.rejects(
+            () => service.searchCandidates({ accountId: 3, filters: {}, page: 1, limit: 20 }),
+            error => error.code === ACCOUNT_LIFECYCLE_CODES.REMOVED,
+        );
+    } finally {
+        MailAccount.findByPk = originalFindByPk;
+        Email.count = originalCount;
+    }
+});
+
+test('quality review case update rejects removed account before mutating case', async () => {
+    const { sequelize, MailAccount, QualityReviewCase } = require('../models');
+    const originals = {
+        transaction: sequelize.transaction,
+        findByPk: MailAccount.findByPk,
+        caseFindOne: QualityReviewCase.findOne,
+    };
+    try {
+        sequelize.transaction = async callback => callback({ LOCK: { UPDATE: 'UPDATE' } });
+        MailAccount.findByPk = async () => ({ id: 3, removedAt: new Date('2026-07-25T00:00:00Z') });
+        QualityReviewCase.findOne = async () => {
+            throw new Error('case row should not be loaded for removed accounts');
+        };
+
+        await assert.rejects(
+            () => service.updateCase(12, { status: 'completed', reviewResult: 'passed' }, 9, 3),
+            error => error.code === ACCOUNT_LIFECYCLE_CODES.REMOVED,
+        );
+    } finally {
+        sequelize.transaction = originals.transaction;
+        MailAccount.findByPk = originals.findByPk;
+        QualityReviewCase.findOne = originals.caseFindOne;
+    }
+});
+
+test('balanced random sampling prioritizes handlers with lower existing review counts', () => {
+    const plan = service._internal.selectBalancedCandidateRows({
+        candidates: [
+            { id: 101, reviewedHandlerId: 1, reviewedHandlerName: '高负载' },
+            { id: 201, reviewedHandlerId: 2, reviewedHandlerName: '中负载' },
+            { id: 301, reviewedHandlerId: 3, reviewedHandlerName: '低负载' },
+            { id: 302, reviewedHandlerId: 3, reviewedHandlerName: '低负载' },
+        ],
+        existingCounts: new Map([[1, 5], [2, 1], [3, 0]]),
+        limit: 3,
+        random: () => 0,
+    });
+
+    assert.deepEqual(plan.selected.map(item => item.id), [301, 201, 302]);
+    assert.deepEqual(
+        plan.handlerDistribution.map(item => ({
+            id: item.reviewedHandlerId,
+            existing: item.existingCount,
+            candidates: item.candidateCount,
+            selected: item.selectedCount,
+        })),
+        [
+            { id: 3, existing: 0, candidates: 2, selected: 2 },
+            { id: 2, existing: 1, candidates: 1, selected: 1 },
+            { id: 1, existing: 5, candidates: 1, selected: 0 },
+        ]
+    );
+});
+
+test('balanced random sampling continues when a handler candidate pool is exhausted', () => {
+    const plan = service._internal.selectBalancedCandidateRows({
+        candidates: [
+            { id: 101, reviewedHandlerId: 1, reviewedHandlerName: '少候选' },
+            { id: 201, reviewedHandlerId: 2, reviewedHandlerName: '多候选' },
+            { id: 202, reviewedHandlerId: 2, reviewedHandlerName: '多候选' },
+            { id: 203, reviewedHandlerId: 2, reviewedHandlerName: '多候选' },
+        ],
+        existingCounts: new Map([[1, 0], [2, 0]]),
+        limit: 4,
+        random: () => 0,
+    });
+
+    assert.deepEqual([...plan.selected.map(item => item.id)].sort((a, b) => a - b), [101, 201, 202, 203]);
+    assert.equal(plan.handlerDistribution.find(item => item.reviewedHandlerId === 1).selectedCount, 1);
+    assert.equal(plan.handlerDistribution.find(item => item.reviewedHandlerId === 2).selectedCount, 3);
+});
+
+test('reviewed handler list includes zero-record users and left-joins review counts', async () => {
+    const { MailAccount, User, QualityReviewCase } = require('../models');
+    const originalAccountFindByPk = MailAccount.findByPk;
+    const originalUserFindAll = User.findAll;
+    const originalCaseFindAll = QualityReviewCase.findAll;
+    try {
+        MailAccount.findByPk = async () => ({ id: 3, removedAt: null });
+        let capturedUserQuery;
+        let capturedCaseQuery;
+        User.findAll = async query => {
+            capturedUserQuery = query;
+            return [
+                { id: 8, username: 'agent-a', displayName: '客服A', role: 'agent', department: 'agent' },
+                { id: 9, username: 'agent-b', displayName: '客服B', role: 'agent', department: 'agent' },
+            ];
+        };
+        QualityReviewCase.findAll = async query => {
+            capturedCaseQuery = query;
+            return [
+                { reviewedHandlerId: 8, status: 'completed', reviewResult: 'passed' },
+                { reviewedHandlerId: 8, status: 'completed', reviewResult: 'failed' },
+            ];
+        };
+
+        const result = await service.listReviewedHandlers({
+            accountId: 3,
+            handlerGroup: 'agent',
+            reviewedHandlerId: 8,
+            from: '2026-06-01',
+            to: '2026-06-30',
+            dateField: 'reviewedAt',
+        });
+
+        assert.deepEqual(capturedUserQuery.where, { department: 'agent' });
+        assert.deepEqual(capturedCaseQuery.where.reviewedHandlerId, { [Op.in]: [8, 9] });
+        assert.equal(capturedCaseQuery.where.accountId, 3);
+        assert.ok(capturedCaseQuery.where.reviewedAt[Op.between]);
+        assert.deepEqual(result.handlers, [
+            { id: 8, username: 'agent-a', displayName: '客服A', role: 'agent', department: 'agent', reviewedCount: 2, passedCount: 1, failedCount: 1 },
+            { id: 9, username: 'agent-b', displayName: '客服B', role: 'agent', department: 'agent', reviewedCount: 0, passedCount: 0, failedCount: 0 },
+        ]);
+    } finally {
+        MailAccount.findByPk = originalAccountFindByPk;
+        User.findAll = originalUserFindAll;
+        QualityReviewCase.findAll = originalCaseFindAll;
+    }
+});
+
+test('case summary uses shared case filters and computes pass/fail totals', async () => {
+    const { MailAccount, QualityReviewCase } = require('../models');
+    const originalAccountFindByPk = MailAccount.findByPk;
+    const originalFindAll = QualityReviewCase.findAll;
+    try {
+        MailAccount.findByPk = async () => ({ id: 3, removedAt: null });
+        let capturedQuery;
+        QualityReviewCase.findAll = async query => {
+            capturedQuery = query;
+            return [
+                { status: 'completed', reviewResult: 'passed' },
+                { status: 'completed', reviewResult: 'failed' },
+                { status: 'reviewing', reviewResult: null },
+            ];
+        };
+
+        const summary = await service.getCaseSummary({
+            accountId: 3,
+            status: 'completed',
+            reviewedHandlerId: 8,
+            from: '2026-06-01',
+            to: '2026-06-30',
+            dateField: 'reviewedAt',
+        });
+
+        assert.equal(capturedQuery.where.accountId, 3);
+        assert.equal(capturedQuery.where.reviewedHandlerId, 8);
+        assert.equal(capturedQuery.where.status, 'completed');
+        assert.ok(capturedQuery.where.reviewedAt[Op.between]);
+        assert.deepEqual(summary, { total: 3, passed: 1, failed: 1, failedRate: 0.5 });
+    } finally {
+        MailAccount.findByPk = originalAccountFindByPk;
+        QualityReviewCase.findAll = originalFindAll;
+    }
+});
+
+test('random intake uses balanced handler sampling metadata and latestMatchedEmailAt load window', async () => {
+    const { sequelize, MailAccount, Email, EmailTicket, QualityReviewCase, QualityReviewBatch } = require('../models');
+    const originals = {
+        transaction: sequelize.transaction,
+        accountFindByPk: MailAccount.findByPk,
+        emailCount: Email.count,
+        emailFindAll: Email.findAll,
+        ticketFindAll: EmailTicket.findAll,
+        caseFindAll: QualityReviewCase.findAll,
+        caseFindOne: QualityReviewCase.findOne,
+        caseCreate: QualityReviewCase.create,
+        batchCreate: QualityReviewBatch.create,
+    };
+    const createdCases = [];
+    const caseFindAllQueries = [];
+    let createdBatchPayload;
+    try {
+        sequelize.transaction = async callback => callback({});
+        MailAccount.findByPk = async () => ({ id: 3, removedAt: null });
+        Email.count = async () => 4;
+        Email.findAll = async query => {
+            if (query.raw) {
+                return [
+                    { id: 101, receivedAt: new Date('2026-07-02T00:00:00Z') },
+                    { id: 102, receivedAt: new Date('2026-07-03T00:00:00Z') },
+                    { id: 201, receivedAt: new Date('2026-07-04T00:00:00Z') },
+                    { id: 301, receivedAt: new Date('2026-07-05T00:00:00Z') },
+                ];
+            }
+            if (!query.where?.id?.[Op.in]) return [];
+            const ids = query.where.id[Op.in];
+            const usersByEmailId = {
+                101: { id: 1, username: 'high', displayName: '高负载', department: 'agent' },
+                102: { id: 1, username: 'high', displayName: '高负载', department: 'agent' },
+                201: { id: 2, username: 'low', displayName: '低负载', department: 'agent' },
+                301: { id: 3, username: 'empty', displayName: '无候选', department: 'agent' },
+            };
+            return ids.map(id => ({
+                id,
+                accountId: 3,
+                receivedAt: new Date(`2026-07-0${id === 101 ? 2 : id === 102 ? 3 : id === 201 ? 4 : 5}T00:00:00Z`),
+                assignedTo: usersByEmailId[id].id,
+                assignee: usersByEmailId[id],
+            }));
+        };
+        EmailTicket.findAll = async () => [];
+        QualityReviewCase.findAll = async query => {
+            caseFindAllQueries.push(query);
+            return [
+                { reviewedHandlerId: 1 },
+                { reviewedHandlerId: 1 },
+                { reviewedHandlerId: 1 },
+                { reviewedHandlerId: 1 },
+                { reviewedHandlerId: 1 },
+            ];
+        };
+        QualityReviewCase.findOne = async () => null;
+        QualityReviewCase.create = async payload => {
+            createdCases.push(payload);
+            return { id: createdCases.length, ...payload };
+        };
+        QualityReviewBatch.create = async payload => {
+            createdBatchPayload = payload;
+            return {
+                id: 77,
+                ...payload,
+                update: async updates => Object.assign(createdBatchPayload, updates),
+            };
+        };
+
+        const result = await service.createFromCandidateFilter({
+            accountId: 3,
+            filters: {
+                handlerGroup: 'agent',
+                receivedFrom: '2026-07-01',
+                receivedTo: '2026-07-31',
+            },
+            source: service.SOURCES.RANDOM_SAMPLE,
+            sampleSize: 3,
+            userId: 9,
+        });
+
+        const loadQuery = caseFindAllQueries[0];
+        assert.equal(loadQuery.where.accountId, 3);
+        assert.equal(loadQuery.where.reviewedHandlerDepartmentSnapshot, 'agent');
+        assert.deepEqual(loadQuery.where.reviewedHandlerId, { [Op.in]: [1, 2, 3] });
+        assert.ok(loadQuery.where.latestMatchedEmailAt[Op.between]);
+        assert.equal(loadQuery.where.createdAt, undefined);
+        assert.equal(loadQuery.where.reviewedAt, undefined);
+        assert.equal(createdBatchPayload.filters.sampling.strategy, 'balanced_by_handler');
+        assert.equal(createdBatchPayload.filters.sampling.loadDateField, 'latestMatchedEmailAt');
+        assert.deepEqual(
+            createdBatchPayload.filters.sampling.handlerDistribution.map(item => ({
+                id: item.reviewedHandlerId,
+                existing: item.existingCount,
+                candidates: item.candidateCount,
+                selected: item.selectedCount,
+            })),
+            [
+                { id: 2, existing: 0, candidates: 1, selected: 1 },
+                { id: 3, existing: 0, candidates: 1, selected: 1 },
+                { id: 1, existing: 5, candidates: 2, selected: 1 },
+            ]
+        );
+        assert.equal(createdCases.length, 3);
+        assert.equal(createdCases.some(item => item.sourceMetadata?.handlerDistribution), false);
+        assert.equal(result.batch.id, 77);
+    } finally {
+        sequelize.transaction = originals.transaction;
+        MailAccount.findByPk = originals.accountFindByPk;
+        Email.count = originals.emailCount;
+        Email.findAll = originals.emailFindAll;
+        EmailTicket.findAll = originals.ticketFindAll;
+        QualityReviewCase.findAll = originals.caseFindAll;
+        QualityReviewCase.findOne = originals.caseFindOne;
+        QualityReviewCase.create = originals.caseCreate;
+        QualityReviewBatch.create = originals.batchCreate;
+    }
+});
+
 test('candidate query supports handler group with backend department exists filters', () => {
     const query = service._internal.buildCandidateQuery({
         accountId: 1,
@@ -418,10 +881,6 @@ test('stats CSV keeps stable Chinese headers', () => {
 });
 
 test('reviewer workload counts auto-claimed completions without completion-hour metrics', () => {
-    const range = {
-        from: new Date('2026-06-01T00:00:00Z'),
-        to: new Date('2026-06-30T23:59:59Z'),
-    };
     const rows = [
         {
             assignedReviewerId: 3,
@@ -443,7 +902,7 @@ test('reviewer workload counts auto-claimed completions without completion-hour 
         },
     ];
 
-    const [workload] = service._internal.buildReviewerWorkload(rows, range);
+    const [workload] = service._internal.buildReviewerWorkload(rows);
     assert.equal(workload.completedCount, 2);
     assert.equal(workload.passedCount, 1);
     assert.equal(workload.failedCount, 1);
@@ -472,11 +931,56 @@ test('reviewer workload is not limited to a default month when stats range is em
             autoClaimedOnComplete: false,
         },
     ];
-    const [workload] = service._internal.buildReviewerWorkload(rows, null);
+    const [workload] = service._internal.buildReviewerWorkload(rows);
     assert.equal(workload.claimedCount, 2);
     assert.equal(workload.completedCount, 2);
     assert.equal(workload.passedCount, 1);
     assert.equal(workload.failedCount, 1);
+});
+
+test('handler quality counts completed results only within the prefiltered email cohort', () => {
+    const rows = [
+        {
+            reviewedHandlerId: 8,
+            reviewedHandler: { displayName: '客服A' },
+            status: 'pending',
+            reviewResult: null,
+            category: 'account_refund',
+        },
+        {
+            reviewedHandlerId: 8,
+            reviewedHandler: { displayName: '客服A' },
+            status: 'completed',
+            reviewResult: 'passed',
+            reviewedAt: new Date('2026-07-03T01:00:00Z'),
+            category: 'usage_question',
+        },
+    ];
+
+    const [quality] = service._internal.buildHandlerQuality(rows);
+    assert.equal(quality.reviewedCount, 1);
+    assert.equal(quality.passedCount, 1);
+    assert.equal(quality.failedCount, 0);
+    assert.deepEqual(quality.topCategories, [{ category: 'usage_question', count: 1 }]);
+});
+
+test('failed category chart counts global failed review categories without handler top loss', () => {
+    const rows = [
+        { category: 'usage_question' },
+        { category: 'account_refund' },
+        { category: 'usage_question' },
+        { category: 'subscription_fee' },
+        { category: 'account_refund' },
+        { category: 'usage_question' },
+        { category: null },
+    ];
+
+    const categories = service._internal.buildCategoryCounts(rows, 2);
+
+    assert.deepEqual(categories, [
+        { category: 'usage_question', count: 3 },
+        { category: 'account_refund', count: 2 },
+    ]);
 });
 
 test('manual target canonicalization rejects empty selections before database work', async () => {

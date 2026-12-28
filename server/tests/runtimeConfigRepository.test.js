@@ -89,7 +89,6 @@ test('CONFIG_FILES point into the runtime-config directory with expected basenam
     for (const [key, expectedBase] of [
         ['ai', 'ai-config.json'],
         ['announcement', 'announcement.json'],
-        ['autoReply', 'auto-reply-config.json'],
     ]) {
         const filePath = CONFIG_FILES[key];
         assert.equal(path.basename(filePath), expectedBase, `${key} basename`);
