@@ -1,11 +1,7 @@
 const { isSpamAutoHidden } = require('./spamRestoreState');
+const { isSpamFolder } = require('./manualSpamDecision');
 
-const SPAM_FOLDERS = ['垃圾邮件', 'Junk', 'Spam'];
 const INBOX_FOLDERS = ['INBOX', '收件箱'];
-
-function isSpamFolder(folder) {
-    return SPAM_FOLDERS.includes(String(folder || ''));
-}
 
 function isInboxFolder(folder) {
     return INBOX_FOLDERS.includes(String(folder || ''));
@@ -29,12 +25,7 @@ function isSpamMarkedInboxEmail(email) {
 }
 
 module.exports = {
-    SPAM_FOLDERS,
-    INBOX_FOLDERS,
-    isSpamFolder,
-    isInboxFolder,
     isAiLegitimate,
-    isSpamMarked,
     isLegitSpamFolderEmail,
     isSpamMarkedInboxEmail,
 };

@@ -52,8 +52,6 @@ function resolveCloseEmailWorkflow({
 }
 
 module.exports = {
-    DUPLICATE_REQUIRED_HANDLING_STATUS,
-    DUPLICATE_SYSTEM_CATEGORY,
     SPAM_CATEGORY,
     resolveCloseEmailWorkflow,
 };

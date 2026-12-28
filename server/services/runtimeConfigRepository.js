@@ -6,19 +6,18 @@ const crypto = require('crypto');
 // 原因：生产用 docker 单文件 bind-mount 挂载这些 json 时，原子写（写临时文件 + rename 覆盖）
 // 会因 "rename 覆盖挂载点 = EBUSY" 而失败。改为挂载整个目录后，rename 发生在挂载目录内部、
 // 目标不再是挂载点，原子写恢复正常。
-const RUNTIME_DIR = path.join(__dirname, '../runtime-config');
-const LEGACY_DIR = path.join(__dirname, '..');
+const RUNTIME_DIR = (process.env.MAIL_TEST_ROOT && process.env.MAIL_TEST_CONFIG) || path.join(__dirname, '../runtime-config');
+const LEGACY_DIR = process.env.MAIL_TEST_ROOT || path.join(__dirname, '..');
 
 const CONFIG_FILES = Object.freeze({
     ai: path.join(RUNTIME_DIR, 'ai-config.json'),
     announcement: path.join(RUNTIME_DIR, 'announcement.json'),
-    autoReply: path.join(RUNTIME_DIR, 'auto-reply-config.json'),
 });
 
 /**
  * 一次性把旧位置（server/<name>.json）的运行时配置迁移到新位置（server/runtime-config/<name>.json）。
  * 仅用于本地/开发平滑过渡：
- *   - 生产环境直接跳过（生产以宿主机文件迁移为准，避免用镜像默认值覆盖真实数据）。
+ *   - 生产环境直接跳过（生产以宿主机持久化配置为准，避免用镜像默认值覆盖真实数据）。
  *   - 新路径已存在则绝不覆盖。
  *   - 旧路径不存在则不动。
  * 纯函数（路径由参数注入），便于单测。
@@ -147,7 +146,6 @@ function updateJsonConfig(filePath, updater, options = {}) {
 module.exports = {
     CONFIG_FILES,
     RuntimeConfigError,
-    hashContent,
     readJsonConfig,
     writeJsonConfig,
     updateJsonConfig,

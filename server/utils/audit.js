@@ -3,6 +3,7 @@
  */
 
 const { AuditLog } = require('../models');
+const { getClientIp } = require('./requestIp');
 
 /**
  * Log an audit event
@@ -28,15 +29,7 @@ async function logAudit({
     resourceId = null,
 }) {
     try {
-        // Extract IP address (handle proxied requests)
-        let ipAddress = null;
-        if (req) {
-            ipAddress = req.headers['x-forwarded-for']?.split(',')[0]?.trim() ||
-                req.headers['x-real-ip'] ||
-                req.connection?.remoteAddress ||
-                req.socket?.remoteAddress ||
-                req.ip;
-        }
+        const ipAddress = req ? getClientIp(req) : null;
 
         // Extract user agent
         const userAgent = req?.headers?.['user-agent']?.substring(0, 255) || null;
@@ -60,7 +53,7 @@ async function logAudit({
 
         // Log to console for monitoring
         const status = success ? '✔' : '✖';
-        const userInfo = username || (userId ? `user:${userId}` : 'anonymous');
+        const userInfo = userId ? `user:${userId}` : (username ? 'authenticated-user' : 'anonymous');
         console.log(`[Audit] ${status} ${action} by ${userInfo} from ${ipAddress || 'unknown'}`);
 
         return log;

@@ -8,8 +8,12 @@
 const crypto = require('crypto');
 
 const ALGORITHM = 'aes-256-gcm';
-const IV_LENGTH = 16; // GCM recommended IV length
+const IV_LENGTH = 16; // GCM IV length (matches existing stored ciphertexts)
 const TAG_LENGTH = 16; // GCM auth tag length
+
+// Cache derived 32-byte key by raw env value so scryptSync does not block the event loop on every row hydration
+let cachedKeySource = null;
+let cachedDerivedKey = null;
 
 /**
  * Get encryption key from environment variable
@@ -21,22 +25,32 @@ function getEncryptionKey() {
     if (!key) {
         // In development, use a default key (insecure, but allows local testing)
         if (process.env.NODE_ENV !== 'production') {
-            console.warn('[Crypto] ⚠️ MAIL_ENCRYPTION_KEY not set, using insecure default key (dev only)');
-            return crypto.scryptSync('dev-only-default-key', 'salt', 32);
+            if (cachedKeySource !== '__DEV_DEFAULT__') {
+                console.warn('[Crypto] ⚠️ MAIL_ENCRYPTION_KEY not set, using insecure default key (dev only)');
+                cachedKeySource = '__DEV_DEFAULT__';
+                cachedDerivedKey = crypto.scryptSync('dev-only-default-key', 'salt', 32);
+            }
+            return cachedDerivedKey;
         }
         throw new Error('MAIL_ENCRYPTION_KEY environment variable is required in production');
     }
 
+    if (cachedKeySource === key && cachedDerivedKey) {
+        return cachedDerivedKey;
+    }
+
+    let derived;
+    // If key is already 32 bytes hex (64 chars), use directly
     if (key.length === 64 && /^[a-fA-F0-9]+$/.test(key)) {
-        return Buffer.from(key, 'hex');
+        derived = Buffer.from(key, 'hex');
+    } else {
+        // Otherwise, derive key from the provided string using scrypt (cached per env value)
+        derived = crypto.scryptSync(key, 'mailflow-salt', 32);
     }
 
-    if (process.env.NODE_ENV === 'production') {
-        throw new Error('MAIL_ENCRYPTION_KEY must be a 64-character hex string in production');
-    }
-
-    // In development, allow passphrases for local testing convenience.
-    return crypto.scryptSync(key, 'mailflow-salt', 32);
+    cachedKeySource = key;
+    cachedDerivedKey = derived;
+    return derived;
 }
 
 /**
@@ -78,9 +92,17 @@ function decrypt(encryptedText) {
 
     const [ivHex, tagHex, ciphertext] = parts;
 
-    // Validate hex format
-    if (!/^[a-fA-F0-9]+$/.test(ivHex) || !/^[a-fA-F0-9]+$/.test(tagHex) || !/^[a-fA-F0-9]+$/.test(ciphertext)) {
-        // Not valid encrypted format, return as-is
+    // Validate hex format and exact IV/tag lengths (prevents truncated GCM auth tags)
+    if (
+        ivHex.length !== IV_LENGTH * 2
+        || tagHex.length !== TAG_LENGTH * 2
+        || ciphertext.length === 0
+        || ciphertext.length % 2 !== 0
+        || !/^[a-fA-F0-9]+$/.test(ivHex)
+        || !/^[a-fA-F0-9]+$/.test(tagHex)
+        || !/^[a-fA-F0-9]+$/.test(ciphertext)
+    ) {
+        // Not valid encrypted format, return as-is (legacy plaintext compatibility)
         return encryptedText;
     }
 
@@ -89,7 +111,7 @@ function decrypt(encryptedText) {
         const iv = Buffer.from(ivHex, 'hex');
         const tag = Buffer.from(tagHex, 'hex');
 
-        const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
+        const decipher = crypto.createDecipheriv(ALGORITHM, key, iv, { authTagLength: TAG_LENGTH });
         decipher.setAuthTag(tag);
 
         let decrypted = decipher.update(ciphertext, 'hex', 'utf8');
@@ -98,7 +120,10 @@ function decrypt(encryptedText) {
         return decrypted;
     } catch (error) {
         console.error('[Crypto] Decryption failed:', error.message);
-        // Return original value if decryption fails (migration scenario)
+        if (process.env.NODE_ENV === 'production') {
+            throw new Error('Credential decryption failed');
+        }
+        // Preserve dev/test migration fallback
         return encryptedText;
     }
 }
@@ -126,17 +151,8 @@ function isEncrypted(text) {
     );
 }
 
-/**
- * Generate a random encryption key
- * @returns {string} 64-character hex string (256-bit key)
- */
-function generateKey() {
-    return crypto.randomBytes(32).toString('hex');
-}
-
 module.exports = {
     encrypt,
     decrypt,
     isEncrypted,
-    generateKey,
 };

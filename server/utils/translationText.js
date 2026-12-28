@@ -7,25 +7,13 @@
  * - Apply a hard size cap to avoid reverse-proxy timeouts and provider limits.
  */
 
-function stripHtml(html) {
-    if (!html || typeof html !== 'string') return '';
+const {
+    stripHtmlForTranslation,
+    stripHtmlLegacy,
+} = require('./htmlText');
 
-    let text = html.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '');
-    text = text.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '');
-    text = text.replace(/<br\s*\/?>/gi, '\n');
-    text = text.replace(/<\/(p|div|h[1-6]|li|tr)>/gi, '\n');
-    text = text.replace(/<[^>]+>/g, '');
-    text = text.replace(/&nbsp;/gi, ' ');
-    text = text.replace(/&lt;/g, '<');
-    text = text.replace(/&gt;/g, '>');
-    text = text.replace(/&amp;/g, '&');
-    text = text.replace(/&quot;/g, '"');
-    text = text.replace(/&#39;/g, "'");
-    text = text.replace(/&#(\d+);/g, (match, dec) => String.fromCharCode(dec));
-    text = text.replace(/\r\n/g, '\n');
-    text = text.replace(/[ \t]+/g, ' ');
-    text = text.replace(/\n{3,}/g, '\n\n');
-    return text.trim();
+function stripHtml(html) {
+    return stripHtmlForTranslation(html);
 }
 
 function dropVeryLongLines(text, maxLineLength = 2000) {
@@ -110,8 +98,9 @@ function capText(text, maxChars) {
 
 function getEmailTextForTranslation(email, options = {}) {
     if (!email) return '';
-    const rawBody = email.htmlBody || email.body || '';
-    const stripped = email.htmlBody ? stripHtml(rawBody) : String(rawBody || '').trim();
+    const stripped = email.htmlBody
+        ? stripHtml(email.htmlBody)
+        : String(email.body || '').trim();
     // 不再移除引用内容，保留完整的邮件历史记录
     // const noThreads = stripQuotedThread(stripped);
     const withoutLongLines = dropVeryLongLines(stripped, options.maxLineLength);
@@ -122,15 +111,86 @@ function getEmailTextForTranslation(email, options = {}) {
 // Used only for cache compatibility so old pre-translation results can still be surfaced.
 function getLegacyEmailTextForTranslation(email) {
     if (!email) return '';
-    const rawBody = email.htmlBody || email.body || '';
-    return stripHtml(rawBody);
+    return email.htmlBody
+        ? stripHtml(email.htmlBody)
+        : String(email.body || '').trim();
+}
+
+function getLegacyPreEntityFixTranslationInput(email, options = {}) {
+    if (!email || !email.htmlBody) return '';
+    const stripped = stripHtmlLegacy(email.htmlBody);
+    const withoutLongLines = dropVeryLongLines(stripped, options.maxLineLength);
+    return capText(withoutLongLines, options.maxChars);
+}
+
+function getLegacyPreEntityFixUncappedText(email) {
+    if (!email || !email.htmlBody) return '';
+    return stripHtmlLegacy(email.htmlBody);
+}
+
+function getTranslationInput(email) {
+    return getEmailTextForTranslation(email, {
+        maxChars: process.env.TRANSLATION_MAX_CHARS,
+        maxLineLength: process.env.TRANSLATION_MAX_LINE_LENGTH,
+    });
+}
+
+/**
+ * 解析缓存的翻译
+ */
+function parseCachedTranslation(value) {
+    if (typeof value !== 'string') return value;
+    const trimmed = value.trim();
+    if (!trimmed) return '';
+    // Only parse JSON arrays/objects so numeric/boolean/null plain-text translations
+    // like "12345" stay strings symmetrically with saveTranslationCache.
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        try {
+            return JSON.parse(trimmed);
+        } catch {
+            return trimmed;
+        }
+    }
+    return trimmed;
+}
+
+/**
+ * 检测文本是否主要是中文
+ */
+function isMainlyChinese(text) {
+    if (!text || typeof text !== 'string') return false;
+    const chineseRegex = /[\u4e00-\u9fff\u3400-\u4dbf\uff00-\uffef\u3000-\u303f]/g;
+    const chineseMatches = text.match(chineseRegex) || [];
+    const allCharsRegex = /\S/g;
+    const allMatches = text.match(allCharsRegex) || [];
+    if (allMatches.length === 0) return false;
+    const chineseRatio = chineseMatches.length / allMatches.length;
+    return chineseRatio > 0.5;
+}
+
+function hasTranslationErrorSegments(value) {
+    if (typeof value === 'string') {
+        return value.includes('[Translation Error:') || value.includes('Invalid JSON response');
+    }
+    if (!Array.isArray(value)) return false;
+    return value.some(seg => {
+        const translated = String(seg?.translated || '');
+        return translated.includes('[Translation Error:') || translated.includes('Invalid JSON response');
+    });
 }
 
 module.exports = {
     getEmailTextForTranslation,
     getLegacyEmailTextForTranslation,
+    getLegacyPreEntityFixTranslationInput,
+    getLegacyPreEntityFixUncappedText,
     stripHtml,
+    stripHtmlLegacy,
     stripQuotedThread,
     dropVeryLongLines,
     capText,
+    getTranslationInput,
+    parseCachedTranslation,
+    isMainlyChinese,
+    hasTranslationErrorSegments,
 };

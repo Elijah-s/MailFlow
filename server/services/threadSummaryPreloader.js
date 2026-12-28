@@ -10,6 +10,7 @@ const { Email, MailAccount, ThreadSummaryCache } = require('../models');
 const { estimateTokens } = require('./tokenUsageService');
 const workloadScheduler = require('./workloadScheduler');
 const {
+    readThreadSummaryCaches,
     buildThreadItems,
     buildThreadHash,
     buildThreadSummaryCacheKey,
@@ -25,6 +26,7 @@ const DEFAULT_REALTIME_MAX_QUEUE = 50;
 
 const realtimeQueue = new Map();
 let realtimeDraining = false;
+let resumeTimer;
 
 function parseNonNegativeInt(value, fallback) {
     const parsed = Number.parseInt(value, 10);
@@ -151,7 +153,7 @@ async function processSingleEmail(emailInput, options = {}) {
         seenThreadHashes?.add(threadHash);
 
         const cacheKey = buildThreadSummaryCacheKey(threadHash);
-        if (await hasActiveCache(cacheKey, cacheModel, now)) {
+        if (options.cachedKeys ? options.cachedKeys.has(cacheKey) : await hasActiveCache(cacheKey, cacheModel, now)) {
             return { skipped: true, reason: 'cache_hit', threadHash, cacheKey, count: items.length };
         }
 
@@ -232,7 +234,7 @@ function enqueueSingleEmail(emailInput, options = {}) {
 }
 
 async function drainRealtimeQueue(logger = console) {
-    if (realtimeDraining) return;
+    if (realtimeDraining || resumeTimer) return;
     realtimeDraining = true;
 
     const seenThreadHashes = new Set();
@@ -251,8 +253,13 @@ async function drainRealtimeQueue(logger = console) {
             });
 
             if (result.reason === 'token_budget_exceeded') {
-                realtimeQueue.clear();
-                logger.log('[ThreadSummaryPreloader] Realtime token budget reached; cleared pending preload queue');
+                // Keep work for the next window. An oversized seed is left to the scheduled sweep.
+                if (budgetState.estimatedTokens > 0 && realtimeQueue.size < item.options.config.realtimeMaxQueue) realtimeQueue.set(key,item);
+                resumeTimer = setTimeout(() => {
+                    resumeTimer = null;
+                    drainRealtimeQueue(logger).catch(() => logger.error('[ThreadSummaryPreloader] Resume failed'));
+                }, 30*60000);
+                resumeTimer.unref?.();
                 break;
             }
 
@@ -260,6 +267,33 @@ async function drainRealtimeQueue(logger = console) {
         }
     } finally {
         realtimeDraining = false;
+    }
+}
+
+async function* candidateBatches(candidates, accountId, options) {
+    const service = require('./emailThreadService');
+    for (let offset=0; offset<candidates.length; offset+=12) {
+        const group = candidates.slice(offset,offset+12);
+        const perSeed = new Map();
+        if (!options.threadLoader && group.length > 1) {
+            try {
+                const batch = await service.getEmailThreadsForSeeds(group.map(item=>item.id), {accountId,maxTotalEmails:240});
+                if (!batch.truncated && !batch.queryBudgetExceeded && !batch.missingSeedIds.length) {
+                    for (const seed of batch.seedEmails) {
+                        const thread = batch.bySeed.get(seed.id);
+                        if (thread && thread.emails.length <= 50 && thread.emails.every(row=>row.accountId === accountId)) {
+                            perSeed.set(seed.id,{seed,emails:thread.emails});
+                        }
+                    }
+                }
+            } catch { (options.logger || console).warn('[ThreadSummaryPreloader] Batch unavailable, using individual lookup'); }
+        }
+        const keys = [...perSeed.values()].map(thread=>buildThreadSummaryCacheKey(buildThreadHash(buildThreadItems(thread.emails))));
+        const cachedKeys = keys.length ? await readThreadSummaryCaches(keys,options) : null;
+        for (const candidate of group) {
+            const thread = perSeed.get(candidate.id);
+            yield { candidate, lookup:thread ? {threadLoader:async()=>thread,cachedKeys} : {} };
+        }
     }
 }
 
@@ -275,7 +309,9 @@ async function processAllAccounts(options = {}) {
 
     const accountModel = options.accountModel || MailAccount;
     const candidateLoader = options.candidateLoader || (account => getCandidateEmails(account.id, options));
-    const accounts = await accountModel.findAll({ where: { isActive: true } });
+    const accounts = await accountModel.findAll({
+        where: { isActive: true, removedAt: null },
+    });
     const seenThreadHashes = new Set();
     const budgetState = { estimatedTokens: 0 };
     const totals = { enabled: true, generated: 0, cached: 0, skipped: 0, errors: 0, estimatedTokens: 0 };
@@ -284,11 +320,11 @@ async function processAllAccounts(options = {}) {
         if (config.maxPerRun > 0 && totals.generated >= config.maxPerRun) break;
 
         const candidates = await candidateLoader(account, config);
-        for (const candidate of candidates) {
+        for await (const {candidate,lookup} of candidateBatches(candidates,account.id,options)) {
             if (config.maxPerRun > 0 && totals.generated >= config.maxPerRun) break;
 
             const result = await processSingleEmail(candidate, {
-                ...options,
+                ...options, ...lookup,
                 config,
                 seenThreadHashes,
                 budgetState,

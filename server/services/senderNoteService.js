@@ -48,6 +48,19 @@ async function resolveCustomerEmailForEmail(email, options = {}) {
     if (direction === 'outgoing') {
         const replyTo = getModelValue(email, 'replyTo');
         if (!replyTo) {
+            const rawTo = String(getModelValue(email, 'to') || '').trim();
+            const toParts = rawTo.split(/[;,]/).map(part => part.trim()).filter(Boolean);
+            if (toParts.length === 1) {
+                const customerEmail = normalizeCustomerEmail(toParts[0]);
+                if (customerEmail) {
+                    return {
+                        customerEmail,
+                        rawCustomerEmail: toParts[0],
+                        disabledReason: null,
+                        sourceEmail: email,
+                    };
+                }
+            }
             return {
                 customerEmail: null,
                 rawCustomerEmail: null,
@@ -142,7 +155,7 @@ async function findHistoricalNotes({ seedEmail, customerEmail, limit = DEFAULT_H
                 accountId: seedAccountId,
                 notes: { [Op.ne]: null },
             },
-            attributes: ['id', 'accountId', 'from', 'subject', 'receivedAt', 'direction', 'replyTo', 'notes'],
+            attributes: ['id', 'accountId', 'from', 'to', 'subject', 'receivedAt', 'direction', 'replyTo', 'notes'],
             order: [['receivedAt', 'DESC'], ['id', 'DESC']],
             limit: batchSize,
             offset,
@@ -283,7 +296,7 @@ async function buildSenderNoteBackfillPlan(options = {}) {
         where: {
             notes: { [Op.ne]: null },
         },
-        attributes: ['id', 'accountId', 'from', 'subject', 'receivedAt', 'direction', 'replyTo', 'notes'],
+        attributes: ['id', 'accountId', 'from', 'to', 'subject', 'receivedAt', 'direction', 'replyTo', 'notes'],
         order: [['receivedAt', 'DESC'], ['id', 'DESC']],
     });
 

@@ -19,5 +19,4 @@ function isSentFolder(folder) {
 module.exports = {
     SENT_FOLDERS,
     isSentFolder,
-    normalizeFolderName,
 };

@@ -7,18 +7,28 @@
  */
 
 const crypto = require('crypto');
-const { ThreadSummaryCache } = require('../models');
+const { Op } = require('sequelize');
+const { Email, MailAccount, ThreadSummaryCache } = require('../models');
 const { stripHtml, stripQuotedThread, dropVeryLongLines, capText } = require('../utils/translationText');
 const { getEmailThread } = require('./emailThreadService');
 const { estimateTokens, logTokenUsage } = require('./tokenUsageService');
 const workloadScheduler = require('./workloadScheduler');
+const { assertMailAccountOperational } = require('./mailAccountLifecycleService');
+const { assertSafeHttpUrl, getSafeAllowLoopback } = require('../utils/ssrfGuard');
+const { buildChatCompletionsEndpoint, buildReasoningControlParams, extractTextFromResponse } = require('./smartPolishService');
 
 const SUMMARY_VERSION = 'v2';
-const MAX_EMAIL_INPUT_CHARS = 3000;
-const MAX_THREAD_INPUT_CHARS = 12000;
+// Sized from a 2026-11-06 benchmark on deepseek-v4.1-flash: 40k chars covers 273 of 274 recent
+// threads and the longest ones finish in 23-32 s; larger inputs approach the request timeout.
+const MAX_EMAIL_INPUT_CHARS = 6000;
+const MAX_THREAD_INPUT_CHARS = 40000;
 const MAX_FIELD_CHARS = 240;
-const SUMMARY_MAX_TOKENS = 1024;
-const CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+// Reasoning models spend 1-2.6k tokens thinking before the JSON on long threads (output peaked at
+// ~3.4k in the benchmark); 1024 truncated about a quarter of summaries into empty or invalid JSON.
+const SUMMARY_MAX_TOKENS = 8192;
+const SUMMARY_TIMEOUT_MS = 90_000;
+const CACHE_TTL_DAYS = 45;
+const CACHE_TTL_MS = CACHE_TTL_DAYS * 24 * 60 * 60 * 1000;
 const inFlightSummaries = new Map();
 
 function sha256(value) {
@@ -51,27 +61,43 @@ function getParticipantLabel(email, field) {
 }
 
 function getVisibleText(email) {
+    return buildVisibleTextDetails(email).text;
+}
+
+function buildVisibleTextDetails(email) {
     const rawBody = email.htmlBody || email.body || email.preview || '';
     const text = email.htmlBody ? stripHtml(rawBody) : String(rawBody || '');
     const latest = stripQuotedThread(text);
     const withoutLongLines = dropVeryLongLines(latest, 1200);
-    return capText(withoutLongLines, MAX_EMAIL_INPUT_CHARS);
+    const hasDroppedLongLines = String(latest || '')
+        .split('\n')
+        .some(line => line.length > 1200);
+    const bounded = capText(withoutLongLines, MAX_EMAIL_INPUT_CHARS);
+    return {
+        text: bounded,
+        truncated: hasDroppedLongLines || bounded !== withoutLongLines.trim(),
+    };
+}
+
+function buildThreadItem(email) {
+    const plainEmail = emailToPlainObject(email);
+    if (!plainEmail) return null;
+    return {
+        id: Number(plainEmail.id),
+        direction: plainEmail.direction || 'incoming',
+        receivedAt: plainEmail.receivedAt ? new Date(plainEmail.receivedAt).toISOString() : null,
+        updatedAt: plainEmail.updatedAt ? new Date(plainEmail.updatedAt).toISOString() : null,
+        from: getParticipantLabel(plainEmail, 'from'),
+        to: getParticipantLabel(plainEmail, 'to'),
+        subject: plainEmail.subject || '',
+        text: getVisibleText(plainEmail),
+    };
 }
 
 function buildThreadItems(emails) {
     return emails
-        .map(emailToPlainObject)
-        .filter(Boolean)
-        .map(email => ({
-            id: Number(email.id),
-            direction: email.direction || 'incoming',
-            receivedAt: email.receivedAt ? new Date(email.receivedAt).toISOString() : null,
-            updatedAt: email.updatedAt ? new Date(email.updatedAt).toISOString() : null,
-            from: getParticipantLabel(email, 'from'),
-            to: getParticipantLabel(email, 'to'),
-            subject: email.subject || '',
-            text: getVisibleText(email),
-        }));
+        .map(buildThreadItem)
+        .filter(Boolean);
 }
 
 function buildThreadHash(items) {
@@ -89,11 +115,78 @@ function buildThreadSummaryCacheKey(threadHash) {
     return `thread-summary:${SUMMARY_VERSION}:${threadHash}`;
 }
 
+function isThreadSummaryCacheUsable(cache, now = new Date()) {
+    if (!cache) return false;
+    if (cache.summaryVersion && cache.summaryVersion !== SUMMARY_VERSION) return false;
+    if (!cache.expiresAt) return true;
+    const expiresAt = new Date(cache.expiresAt).getTime();
+    return Number.isFinite(expiresAt) && expiresAt > new Date(now).getTime();
+}
+
+function normalizeCacheOnlyPayload(cache) {
+    try {
+        const parsed = typeof cache.summaryJson === 'string'
+            ? JSON.parse(cache.summaryJson)
+            : cache.summaryJson;
+        const payload = normalizeSummaryPayload(parsed, []);
+        return {
+            overviewZh: normalizeSummaryTerminology(payload.overviewZh, 420),
+            previousActions: payload.previousActions
+                .slice(0, 4)
+                .map(item => normalizeSummaryTerminology(item, 240)),
+            pendingItems: payload.pendingItems
+                .slice(0, 4)
+                .map(item => normalizeSummaryTerminology(item, 240)),
+        };
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Read only currently valid summaries for a set of content-addressed keys.
+ * There is deliberately one cache query for the complete input set and no
+ * generation or workload scheduling on a miss.
+ */
+async function readThreadSummaryCaches(cacheKeys, options = {}) {
+    const keys = Array.from(new Set((cacheKeys || [])
+        .map(key => String(key || '').trim())
+        .filter(Boolean)));
+    const result = new Map();
+    if (keys.length === 0) return result;
+
+    const cacheModel = options.cacheModel || ThreadSummaryCache;
+    const now = options.now || new Date();
+    const requestedKeys = new Set(keys);
+    const rows = await cacheModel.findAll({
+        attributes: ['cacheKey', 'summaryJson', 'summaryVersion', 'expiresAt'],
+        where: {
+            cacheKey: { [Op.in]: keys },
+            summaryVersion: SUMMARY_VERSION,
+            [Op.or]: [
+                { expiresAt: null },
+                { expiresAt: { [Op.gt]: now } },
+            ],
+        },
+    });
+
+    for (const row of rows || []) {
+        const cache = emailToPlainObject(row);
+        if (!requestedKeys.has(cache?.cacheKey)) continue;
+        if (!isThreadSummaryCacheUsable(cache, now)) continue;
+        const payload = normalizeCacheOnlyPayload(cache);
+        if (payload) result.set(cache.cacheKey, payload);
+    }
+    return result;
+}
+
 function buildPromptInput(items) {
+    // Spend the budget newest-first so repeat writers never lose their latest emails;
+    // when the thread is too long, the oldest emails are the ones dropped or cut.
     let remaining = MAX_THREAD_INPUT_CHARS;
     const bounded = [];
 
-    for (const item of items) {
+    for (const item of [...items].reverse()) {
         const header = [
             `邮件ID: ${item.id}`,
             `方向: ${item.direction === 'outgoing' ? '客服回复' : '用户来信'}`,
@@ -111,7 +204,10 @@ function buildPromptInput(items) {
         remaining -= block.length;
     }
 
-    return bounded.join('\n\n---\n\n');
+    const omitted = items.length - bounded.length;
+    const blocks = bounded.reverse();
+    if (omitted > 0) blocks.unshift(`[更早的 ${omitted} 封邮件因长度限制未提供]`);
+    return blocks.join('\n\n---\n\n');
 }
 
 function parseJsonObject(content) {
@@ -167,7 +263,7 @@ function normalizeSummaryPayload(value, items) {
 }
 
 function getProviderConfig() {
-    const { getAiConfig, buildChatCompletionsEndpoint } = require('../routes/ai');
+    const { getAiConfig } = require('./aiConfigStore');
     const config = getAiConfig();
     const summaryCfg = config.featureAssignment?.threadSummary;
     const translationCfg = config.featureAssignment?.translation;
@@ -221,7 +317,8 @@ async function callSummaryModel(items, seedEmailId, options = {}) {
 
     return workloadScheduler.runFeature(feature, {
         candidates,
-        run: async ({ provider, model }) => {
+        run: async ({ provider, model, usedFallback, queueWaitMs }) => {
+            const started = Date.now();
             const requestBody = {
                 model,
                 messages: [
@@ -230,17 +327,21 @@ async function callSummaryModel(items, seedEmailId, options = {}) {
                 ],
                 temperature: 0,
                 max_tokens: SUMMARY_MAX_TOKENS,
+                ...buildReasoningControlParams(model, 'disabled'),
             };
 
-            const { fetchWithTimeout } = require('../routes/ai');
-            const response = await fetchWithTimeout(cfg.endpointFor(provider), {
+            const endpoint = cfg.endpointFor(provider);
+            await assertSafeHttpUrl(endpoint, { allowLoopback: getSafeAllowLoopback() });
+            const response = await fetch(endpoint, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                     'Authorization': `Bearer ${provider.apiKey}`,
                 },
                 body: JSON.stringify(requestBody),
-            }, 45_000);
+                redirect: 'error',
+                signal: AbortSignal.timeout(SUMMARY_TIMEOUT_MS),
+            });
 
             if (!response.ok) {
                 const errText = await response.text().catch(() => '');
@@ -248,7 +349,7 @@ async function callSummaryModel(items, seedEmailId, options = {}) {
             }
 
             const data = await response.json();
-            const content = data?.choices?.[0]?.message?.content?.trim();
+            const content = extractTextFromResponse(data)?.trim();
             if (!content) {
                 throw new Error(`AI summary returned empty content for email ${seedEmailId}`);
             }
@@ -256,7 +357,7 @@ async function callSummaryModel(items, seedEmailId, options = {}) {
             const usage = data.usage;
             const promptTokens = usage?.prompt_tokens || estimateTokens(systemPrompt + threadText);
             const completionTokens = usage?.completion_tokens || estimateTokens(content);
-            logTokenUsage({
+            logTokenUsage({ usage, usedFallback, queueWaitMs, durationMs: Date.now()-started,
                 feature: 'thread_summary',
                 providerId: provider.id || provider.name,
                 model,
@@ -275,23 +376,71 @@ async function callSummaryModel(items, seedEmailId, options = {}) {
 }
 
 function parseCachedSummary(cache, items) {
-    const expired = cache.expiresAt && new Date(cache.expiresAt).getTime() <= Date.now();
-    if (expired) return null;
+    if (!isThreadSummaryCacheUsable(cache)) return null;
     return normalizeSummaryPayload(JSON.parse(cache.summaryJson), items);
 }
 
+async function loadOperationalSeedEmail(emailId) {
+    const seed = await Email.findByPk(emailId, {
+        attributes: ['id'],
+        include: [{
+            model: MailAccount,
+            attributes: ['id', 'removedAt'],
+            required: false,
+        }],
+    });
+    if (!seed) return null;
+    assertMailAccountOperational(seed.MailAccount);
+    return seed;
+}
+
+function filterThreadEmailsAsOf(emails, targetEmailId, asOf) {
+    const cutoffMs = asOf instanceof Date ? asOf.getTime() : new Date(asOf).getTime();
+    if (!Number.isFinite(cutoffMs)) return null;
+    const list = Array.isArray(emails) ? emails : [];
+    const targetId = String(targetEmailId);
+    const hasTarget = list.some(item => String(emailToPlainObject(item)?.id) === targetId);
+    if (!hasTarget) return null;
+    return list.filter(item => {
+        const plain = emailToPlainObject(item);
+        if (!plain) return false;
+        if (String(plain.id) === targetId) return true;
+        if (plain.direction === 'outgoing' && plain.replyTo != null && String(plain.replyTo) === targetId) {
+            return false;
+        }
+        const rawTime = plain.direction === 'outgoing' ? (plain.sentAt || plain.receivedAt) : plain.receivedAt;
+        const timeMs = rawTime ? new Date(rawTime).getTime() : NaN;
+        return Number.isFinite(timeMs) && timeMs < cutoffMs;
+    });
+}
+
 async function getThreadSummary(emailId, options = {}) {
+    const hasAsOf = options.asOf !== undefined;
+    if (hasAsOf && !options.cacheOnly) {
+        throw new Error('asOf cutoff is only supported with cacheOnly=true');
+    }
+    const operationalEmailLoader = options.operationalEmailLoader || (!options.threadLoader ? loadOperationalSeedEmail : null);
+    if (operationalEmailLoader) {
+        const operationalSeed = await operationalEmailLoader(emailId);
+        if (!operationalSeed) return null;
+    }
+
     const loadThread = options.threadLoader || getEmailThread;
     const thread = await loadThread(emailId);
     if (!thread) return null;
 
-    const items = buildThreadItems(thread.emails);
+    const sourceEmails = hasAsOf
+        ? filterThreadEmailsAsOf(thread.emails, emailId, options.asOf)
+        : thread.emails;
+    if (!sourceEmails) return null;
+
+    const items = buildThreadItems(sourceEmails);
     const threadHash = buildThreadHash(items);
     const cacheKey = buildThreadSummaryCacheKey(threadHash);
     const cacheModel = options.cacheModel || ThreadSummaryCache;
     const generate = options.generateSummary || callSummaryModel;
 
-    const existingGeneration = !options.force ? inFlightSummaries.get(cacheKey) : null;
+    const existingGeneration = !options.force && !options.cacheOnly ? inFlightSummaries.get(cacheKey) : null;
     if (existingGeneration) {
         const result = await existingGeneration;
         return { ...result, cached: true };
@@ -313,6 +462,8 @@ async function getThreadSummary(emailId, options = {}) {
             }
         }
     }
+
+    if (options.cacheOnly) return null;
 
     const generationAfterCacheMiss = !options.force ? inFlightSummaries.get(cacheKey) : null;
     if (generationAfterCacheMiss) {
@@ -364,17 +515,22 @@ async function getThreadSummary(emailId, options = {}) {
 module.exports = {
     SUMMARY_VERSION,
     getThreadSummary,
+    buildThreadItem,
     buildThreadItems,
     buildThreadHash,
     buildThreadSummaryCacheKey,
+    readThreadSummaryCaches,
+    isThreadSummaryCacheUsable,
     normalizeSummaryPayload,
     parseJsonObject,
     _internal: {
+        CACHE_TTL_DAYS,
+        CACHE_TTL_MS,
         getVisibleText,
+        buildVisibleTextDetails,
         buildPromptInput,
-        callSummaryModel,
-        getProviderConfig,
         parseCachedSummary,
+        loadOperationalSeedEmail,
         inFlightSummaries,
     },
 };

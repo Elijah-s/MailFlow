@@ -1,4 +1,5 @@
 const { EmailTicket, EmailProcessingEvent } = require('../models');
+const { resolveUserGroupSnapshot } = require('../services/emailAssignmentEligibility');
 
 const PROCESSING_EVENT_TYPES = Object.freeze({
     ASSIGNED: 'assigned',
@@ -46,16 +47,61 @@ function isResetEventType(eventType) {
     return RESET_EVENT_TYPES.has(eventType);
 }
 
+async function enrichEventMetadata({ eventType, actorUserId, metadata, actorGroupKind, actorGroupId, transaction }) {
+    if (!isHandlingEventType(eventType)) return metadata;
+
+    const base = metadata && typeof metadata === 'object' ? { ...metadata } : {};
+    if (base.actorGroupKind !== undefined) return base;
+
+    if (actorGroupKind !== undefined) {
+        return {
+            ...base,
+            actorGroupKind,
+            ...(actorGroupId !== undefined ? { actorGroupId } : {}),
+        };
+    }
+
+    const numericActorId = Number(actorUserId);
+    if (!Number.isInteger(numericActorId) || numericActorId <= 0) {
+        return metadata;
+    }
+
+    try {
+        const snapshot = await resolveUserGroupSnapshot(numericActorId, { transaction });
+        if (snapshot?.groupKind) {
+            return {
+                ...base,
+                actorGroupKind: snapshot.groupKind,
+                ...(snapshot.groupId ? { actorGroupId: snapshot.groupId } : {}),
+            };
+        }
+    } catch {
+        // Keep event recording resilient in tests or minimal contexts without personnel tables.
+    }
+    return metadata;
+}
+
 async function recordProcessingEvents({
     emailId,
     ticketIds = [],
     actorUserId = null,
+    actorGroupKind,
+    actorGroupId,
     eventType,
     eventAt = new Date(),
     metadata = null,
     transaction,
 } = {}) {
     if (!emailId || !eventType) return [];
+
+    const resolvedMetadata = await enrichEventMetadata({
+        eventType,
+        actorUserId,
+        metadata,
+        actorGroupKind,
+        actorGroupId,
+        transaction,
+    });
 
     const uniqueTicketIds = [...new Set((ticketIds || []).map(id => Number(id)).filter(Number.isFinite))];
     const rows = uniqueTicketIds.length > 0
@@ -65,7 +111,7 @@ async function recordProcessingEvents({
             actorUserId,
             eventType,
             eventAt,
-            metadata,
+            metadata: resolvedMetadata,
         }))
         : [{
             emailId,
@@ -73,7 +119,7 @@ async function recordProcessingEvents({
             actorUserId,
             eventType,
             eventAt,
-            metadata,
+            metadata: resolvedMetadata,
         }];
 
     return EmailProcessingEvent.bulkCreate(rows, { transaction });
@@ -82,6 +128,8 @@ async function recordProcessingEvents({
 async function recordProcessingEventsForEmail({
     emailId,
     actorUserId = null,
+    actorGroupKind,
+    actorGroupId,
     eventType,
     eventAt = new Date(),
     metadata = null,
@@ -102,6 +150,8 @@ async function recordProcessingEventsForEmail({
         emailId,
         ticketIds,
         actorUserId,
+        actorGroupKind,
+        actorGroupId,
         eventType,
         eventAt,
         metadata,

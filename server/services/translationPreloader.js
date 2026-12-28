@@ -11,10 +11,16 @@
  * - 直接调用翻译服务模块，避免 HTTP 调用和认证问题
  */
 
-const { Email, MailAccount, TranslationCache } = require('../models');
+const { Email, MailAccount, TranslationCache, TranslationJob } = require('../models');
 const { Op } = require('sequelize');
 const translationService = require('./translationService');
 const translationJobs = require('./translationJobs');
+const {
+    hashTranslationText,
+    isMatchingActiveJob,
+    getLegacyPreEntityFixHashes,
+    resolveUsableTranslation,
+} = require('../utils/translationReuse');
 
 // 每次处理的最大邮件数（0 表示不限制）
 const MAX_EMAILS_PER_RUN = Number.isFinite(Number(process.env.TRANSLATION_PRELOADER_MAX_EMAILS_PER_RUN))
@@ -27,9 +33,16 @@ const DELAY_BETWEEN_EMAILS_MS = Number.isFinite(Number(process.env.TRANSLATION_P
     : 1000;
 
 // 预翻译回填窗口（天）：用于覆盖“已存在但尚未预翻译”的邮件
-const LOOKBACK_DAYS = Number.isFinite(Number(process.env.TRANSLATION_PRELOADER_LOOKBACK_DAYS))
-    ? Math.max(1, Number(process.env.TRANSLATION_PRELOADER_LOOKBACK_DAYS))
-    : 30;
+function resolvePreloaderLookbackDays(env = process.env) {
+    const raw = env?.TRANSLATION_PRELOADER_LOOKBACK_DAYS;
+    if (raw === undefined || raw === null || String(raw).trim() === '') {
+        return 30;
+    }
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? Math.max(1, Math.floor(parsed)) : 30;
+}
+
+const LOOKBACK_DAYS = resolvePreloaderLookbackDays();
 
 /**
  * 去除 HTML 标签，获取纯文本（使用服务模块的函数）
@@ -44,14 +57,6 @@ const isMainlyChinese = translationService.isMainlyChinese;
 const PRELOAD_FOLDER_KEYWORDS = [
     'inbox',
     '收件箱',
-    'spam',
-    'junk',
-    '垃圾',
-    'trash',
-    'deleted',
-    'bin',
-    '已删除',
-    '垃圾箱',
     'sent',
     '已发送',
     '已发',
@@ -89,17 +94,31 @@ async function enqueueEmailSubjectTranslation(emailId) {
 
 /**
  * 获取需要预翻译的邮件
- * 支持“回填”：翻译最近一段时间内的未翻译邮件（cron 每 5 分钟执行一次）
+ * 支持“回填”：翻译最近一段时间内的未翻译邮件（cron 每 30 分钟执行一次）
  */
-async function getEmailsToTranslate(accountId) {
+const verified = new Map();
+const cursors = new Map();
+let accountOffset = 0;
+const {estimateTokens} = require('./tokenUsageService');
+function scanBudget() {
+    return { remaining: Number(process.env.TRANSLATION_PRELOAD_INPUT_BUDGET) || 100000,
+        candidates: Number(process.env.TRANSLATION_PRELOAD_CANDIDATES) || 3000 };
+}
+async function getEmailsToTranslate(accountId, budget = scanBudget()) {
     const lookbackCutoff = new Date(Date.now() - LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
     const now = new Date();
-    const candidateLimit = Math.min((MAX_EMAILS_PER_RUN || 100) * 6, 500);
+    const candidateLimit = Math.min((MAX_EMAILS_PER_RUN || 100) * 6, 500, budget.candidates);
+    if (candidateLimit <= 0) return [];
+    const targetLanguage = translationService.getTargetLanguage();
+    const position = cursors.get(accountId);
+    const cursor = position?.deep ? position.cursor : null;
 
     // 查询新同步的、在目标文件夹中的往来邮件。outgoing 也预翻译，避免客服展开已发记录时才等待模型。
-    const emails = await Email.findAll({
+    const headers = await Email.findAll({
         where: {
             accountId,
+            ...(cursor ? { [Op.or]: [ {receivedAt:{[Op.lt]:cursor.receivedAt}},
+                {receivedAt:cursor.receivedAt,id:{[Op.lt]:cursor.id}} ] } : {}),
             direction: { [Op.in]: ['incoming', 'outgoing'] },
             receivedAt: { [Op.gte]: lookbackCutoff },
             folder: {
@@ -107,17 +126,7 @@ async function getEmailsToTranslate(accountId) {
                     // 收件箱
                     { [Op.iLike]: '%inbox%' },
                     { [Op.iLike]: '%收件箱%' },
-                    // 垃圾邮件
-                    { [Op.iLike]: '%spam%' },
-                    { [Op.iLike]: '%junk%' },
-                    { [Op.iLike]: '%垃圾%' },
-                    // 回收站/已删除（部分邮箱把“垃圾邮件/垃圾箱”混用）
-                    { [Op.iLike]: '%trash%' },
-                    { [Op.iLike]: '%deleted%' },
-                    { [Op.iLike]: '%bin%' },
-                    { [Op.iLike]: '%已删除%' },
-                    { [Op.iLike]: '%垃圾箱%' },
-                    // 已发/发件箱
+                    // 已发/发件箱（保留，便于其他客服接手时直接查看历史回复）
                     { [Op.iLike]: '%sent%' },
                     { [Op.iLike]: '%已发送%' },
                     { [Op.iLike]: '%已发%' },
@@ -125,52 +134,280 @@ async function getEmailsToTranslate(accountId) {
                 ]
             }
         },
-        attributes: ['id', 'subject', 'body', 'htmlBody', 'folder', 'direction', 'receivedAt'],
-        order: [['receivedAt', 'DESC']],
-        limit: candidateLimit
+        attributes: ['id','receivedAt','updatedAt','folder','direction'],
+        order: [['receivedAt','DESC'],['id','DESC']], limit:candidateLimit,
     });
-
-    if (emails.length === 0) return [];
-
+    budget.candidates -= headers.length;
+    if (headers.length === candidateLimit) {
+        const {id, receivedAt} = headers.at(-1);
+        cursors.set(accountId,{deep:!cursor,cursor:cursor ? {id,receivedAt} : position?.cursor || {id,receivedAt}});
+    }
+    else cursors.delete(accountId);
+    // Alternate fresh sweeps and progressively deeper pages without storing any message body.
+    const keyOf = row => [accountId,row.id,targetLanguage,process.env.TRANSLATION_MAX_CHARS,process.env.TRANSLATION_MAX_LINE_LENGTH].join(':');
+    const ids = headers.filter(row => {
+        const match = verified.get(keyOf(row));
+        return !row.updatedAt || !match || match.version !== +new Date(row.updatedAt) || match.until <= +now;
+    }).map(row=>row.id);
+    const emails = [];
+    for (let index=0; index<ids.length; index+=50) {
+        const chunk = await Email.findAll({ where:{accountId,id:{[Op.in]:ids.slice(index,index+50)}},
+            attributes:['id','subject','body','htmlBody','folder','direction','receivedAt','updatedAt'],
+            order:[['receivedAt','DESC'],['id','DESC']] });
+        emails.push(...chunk);
+    }
+    if (!emails.length) return [];
     const emailIds = emails.map(e => e.id);
+    const translationOptions = {
+        maxChars: process.env.TRANSLATION_MAX_CHARS,
+        maxLineLength: process.env.TRANSLATION_MAX_LINE_LENGTH,
+    };
 
-    // 批量读取缓存：正文（structured）与主题（simple）
-    const caches = await TranslationCache.findAll({
-        where: {
-            emailId: { [Op.in]: emailIds },
-            [Op.or]: [
-                { expiresAt: null },
-                { expiresAt: { [Op.gt]: now } },
-            ],
-            // Ignore "placeholder error" caches; otherwise UI will hide them, and preloader would never re-translate.
-            translation: { [Op.notILike]: '%[Translation Error:%' },
-        },
-        attributes: ['emailId', 'isStructured'],
-    });
-
-    const bodyCachedEmailIds = new Set();
-    const subjectCachedEmailIds = new Set();
-    for (const cache of caches) {
-        if (cache.isStructured) bodyCachedEmailIds.add(cache.emailId);
-        else subjectCachedEmailIds.add(cache.emailId);
+    // 预计算每封邮件的当前权威正文、标题及其哈希（显式区分 HTML 与纯文本）
+    const emailMetaById = new Map();
+    for (const email of emails) {
+        const bodyText = translationService.getTranslationInput(email);
+        const bodyHash = bodyText ? hashTranslationText(bodyText) : null;
+        const subjectText = String(email.subject || '').trim();
+        const subjectHash = subjectText ? hashTranslationText(subjectText) : null;
+        const legacyInfo = email.htmlBody ? getLegacyPreEntityFixHashes(email, translationOptions) : null;
+        const legacyBodyHashes = new Set();
+        if (legacyInfo?.legacyHash && legacyInfo.legacyHash !== bodyHash) {
+            legacyBodyHashes.add(legacyInfo.legacyHash);
+        }
+        if (legacyInfo?.legacyUncappedHash && legacyInfo.legacyUncappedHash !== bodyHash) {
+            legacyBodyHashes.add(legacyInfo.legacyUncappedHash);
+        }
+        emailMetaById.set(email.id, {
+            email,
+            bodyText,
+            bodyHash,
+            subjectText,
+            subjectHash,
+            legacyBodyHashes,
+        });
     }
 
-    // 过滤：跳过中文邮件 + 跳过已缓存
+    // 第 1 步：只读取缓存与任务的轻量元数据，不一次性全量加载所有历史译文
+    const [cacheMetaRows, jobMetaRows] = await Promise.all([
+        TranslationCache.findAll({
+            where: {
+                emailId: { [Op.in]: emailIds },
+                [Op.or]: [
+                    { expiresAt: null },
+                    { expiresAt: { [Op.gt]: now } },
+                ],
+                translation: { [Op.notILike]: '%[Translation Error:%' },
+            },
+            attributes: ['id', 'emailId', 'isStructured', 'targetLanguage', 'sourceHash', 'expiresAt'],
+        }),
+        typeof TranslationJob?.findAll === 'function'
+            ? TranslationJob.findAll({
+                where: {
+                    emailId: { [Op.in]: emailIds },
+                    type: { [Op.in]: ['body', 'subject'] },
+                    [Op.or]: [
+                        { status: { [Op.in]: ['queued', 'running', 'retrying'] } },
+                        {
+                            status: 'succeeded',
+                            translation: {
+                                [Op.ne]: null,
+                                [Op.notILike]: '%[Translation Error:%',
+                            },
+                        },
+                    ],
+                },
+                attributes: ['id', 'emailId', 'type', 'status', 'simple', 'isStructured', 'targetLanguage', 'sourceHash'],
+            })
+            : Promise.resolve([]),
+    ]);
+
+    const activeIds = new Set(jobMetaRows.filter(job=>job.status!=='succeeded').map(job=>job.emailId));
+    const expiry = new Map();
+    for (const cache of cacheMetaRows) if (cache.expiresAt) {
+        expiry.set(cache.emailId, Math.min(expiry.get(cache.emailId) ?? Infinity, +new Date(cache.expiresAt)));
+    }
+    const bodyReadyEmailIds = new Set();
+    const subjectReadyEmailIds = new Set();
+
+    // 进行中任务统一通过 isMatchingActiveJob 校验（含 simple/isStructured 与目标语言）
+    for (const job of jobMetaRows) {
+        const meta = emailMetaById.get(job.emailId);
+        if (!meta) continue;
+        if (job.type === 'subject') {
+            if (meta.subjectHash && isMatchingActiveJob(job, {
+                type: 'subject',
+                targetLanguage,
+                sourceHash: meta.subjectHash,
+            })) {
+                subjectReadyEmailIds.add(job.emailId);
+            }
+        } else if (meta.bodyHash && isMatchingActiveJob(job, {
+            type: 'body',
+            targetLanguage,
+            sourceHash: meta.bodyHash,
+        })) {
+            bodyReadyEmailIds.add(job.emailId);
+        }
+    }
+
+    // 筛选需要校验实际译文内容的候选行（包括精确命中和可修复旧哈希，防止无效/空译文被永久跳过）
+    const candidateCacheMeta = [];
+    for (const cache of cacheMetaRows) {
+        const meta = emailMetaById.get(cache.emailId);
+        if (!meta) continue;
+        if (cache.targetLanguage !== targetLanguage) continue;
+        if (cache.isStructured) {
+            if (bodyReadyEmailIds.has(cache.emailId) || !meta.bodyHash) continue;
+            if (cache.sourceHash === meta.bodyHash || meta.legacyBodyHashes.has(cache.sourceHash)) {
+                candidateCacheMeta.push(cache);
+            }
+        } else {
+            if (subjectReadyEmailIds.has(cache.emailId) || !meta.subjectHash) continue;
+            if (cache.sourceHash === meta.subjectHash) {
+                candidateCacheMeta.push(cache);
+            }
+        }
+    }
+
+    const candidateJobMeta = [];
+    for (const job of jobMetaRows) {
+        if (job.status !== 'succeeded') continue;
+        const meta = emailMetaById.get(job.emailId);
+        if (!meta) continue;
+        if (job.targetLanguage !== targetLanguage) continue;
+        const isSubject = job.type === 'subject';
+        if (Boolean(job.isStructured) !== !isSubject) continue;
+        if (isSubject) {
+            if (subjectReadyEmailIds.has(job.emailId) || !meta.subjectHash) continue;
+            if (job.sourceHash === meta.subjectHash || job.sourceHash == null) {
+                candidateJobMeta.push(job);
+            }
+        } else {
+            if (bodyReadyEmailIds.has(job.emailId) || !meta.bodyHash) continue;
+            if (
+                job.sourceHash === meta.bodyHash
+                || meta.legacyBodyHashes.has(job.sourceHash)
+                || job.sourceHash == null
+            ) {
+                candidateJobMeta.push(job);
+            }
+        }
+    }
+
+    // 第 2 步：分批按 ID 加载候选记录的译文内容并逐项校验
+    const HYDRATE_CHUNK_SIZE = 50;
+    const hydrateByIds = async (Model, rows, attributes) => {
+        const inlineRows = [];
+        const idsToFetch = [];
+        for (const row of rows) {
+            if (row.translation !== undefined) {
+                inlineRows.push(row);
+            } else if (row.id != null) {
+                idsToFetch.push(row.id);
+            }
+        }
+        if (idsToFetch.length === 0) return inlineRows;
+        const fetched = [];
+        for (let i = 0; i < idsToFetch.length; i += HYDRATE_CHUNK_SIZE) {
+            const chunk = idsToFetch.slice(i, i + HYDRATE_CHUNK_SIZE);
+            const loaded = await Model.findAll({
+                where: { id: { [Op.in]: chunk } },
+                attributes,
+            });
+            fetched.push(...loaded);
+        }
+        return [...inlineRows, ...fetched];
+    };
+
+    const hydratedCaches = await hydrateByIds(
+        TranslationCache,
+        candidateCacheMeta,
+        ['id', 'emailId', 'isStructured', 'targetLanguage', 'sourceHash', 'expiresAt', 'translation'],
+    );
+    for (const cache of hydratedCaches) {
+        const meta = emailMetaById.get(cache.emailId);
+        if (!meta) continue;
+        const type = cache.isStructured ? 'body' : 'subject';
+        const readySet = type === 'body' ? bodyReadyEmailIds : subjectReadyEmailIds;
+        if (readySet.has(cache.emailId)) continue;
+        const currentText = type === 'body' ? meta.bodyText : meta.subjectText;
+        const currentSourceHash = type === 'body' ? meta.bodyHash : meta.subjectHash;
+        if (!currentSourceHash) continue;
+
+        const resolved = resolveUsableTranslation({
+            email: meta.email,
+            type,
+            targetLanguage,
+            candidate: cache,
+            currentText,
+            currentSourceHash,
+            options: translationOptions,
+        });
+        if (resolved.usable) {
+            readySet.add(cache.emailId);
+        }
+    }
+
+    const remainingJobMeta = candidateJobMeta.filter(job => (
+        job.type === 'subject'
+            ? !subjectReadyEmailIds.has(job.emailId)
+            : !bodyReadyEmailIds.has(job.emailId)
+    ));
+    const hydratedJobs = await hydrateByIds(
+        TranslationJob,
+        remainingJobMeta,
+        ['id', 'emailId', 'type', 'status', 'isStructured', 'targetLanguage', 'sourceHash', 'sourceText', 'translation'],
+    );
+    for (const job of hydratedJobs) {
+        const meta = emailMetaById.get(job.emailId);
+        if (!meta) continue;
+        const type = job.type === 'subject' ? 'subject' : 'body';
+        const readySet = type === 'body' ? bodyReadyEmailIds : subjectReadyEmailIds;
+        if (readySet.has(job.emailId)) continue;
+        const currentText = type === 'body' ? meta.bodyText : meta.subjectText;
+        const currentSourceHash = type === 'body' ? meta.bodyHash : meta.subjectHash;
+        if (!currentSourceHash) continue;
+
+        const resolved = resolveUsableTranslation({
+            email: meta.email,
+            type,
+            targetLanguage,
+            candidate: job,
+            currentText,
+            currentSourceHash,
+            options: translationOptions,
+        });
+        if (resolved.usable) {
+            readySet.add(job.emailId);
+        }
+    }
+
+    // 过滤：跳过中文邮件 + 跳过已具备有效翻译/进行中任务的邮件
     const toTranslate = [];
 
     for (const email of emails) {
-        // 使用与前端完全相同的文本获取方式：优先 htmlBody，然后 body
-        const rawBody = email.htmlBody || email.body || '';
-        const text = stripHtml(rawBody).trim();
+        const meta = emailMetaById.get(email.id);
+        const text = meta?.bodyText || '';
 
         // 标题翻译独立于正文：正文为空/中文时标题仍可入队
-        const needsSubject = Boolean(email.subject && email.subject.trim() && !isMainlyChinese(email.subject) && !subjectCachedEmailIds.has(email.id));
+        const needsSubject = Boolean(meta?.subjectText && !isMainlyChinese(meta.subjectText) && !subjectReadyEmailIds.has(email.id));
 
         // 正文为空或纯中文时跳过正文翻译，但标题仍可入队
         const bodySkipped = !text || isMainlyChinese(text);
-        const needsBody = !bodySkipped && !bodyCachedEmailIds.has(email.id);
+        const needsBody = !bodySkipped && !bodyReadyEmailIds.has(email.id);
 
-        if (!needsBody && !needsSubject) continue;
+        if (!needsBody && !needsSubject) {
+            if (email.updatedAt && !activeIds.has(email.id)) {
+                verified.set(keyOf(email), { version:+new Date(email.updatedAt),
+                    until:Math.min(+now+2*3600000,expiry.get(email.id) ?? Infinity) });
+                while (verified.size > 10000) verified.delete(verified.keys().next().value);
+            }
+            continue;
+        }
+        const estimate = estimateTokens((needsBody ? text : '') + (needsSubject ? meta.subjectText : ''));
+        if (estimate > budget.remaining) continue;
+        budget.remaining -= estimate;
 
         toTranslate.push({
             email,
@@ -188,13 +425,13 @@ async function getEmailsToTranslate(accountId) {
 /**
  * 处理单个账户的邮件预翻译
  */
-async function processAccountTranslation(account) {
-    console.log(`[TranslationPreloader] Processing account: ${account.email}`);
+async function processAccountTranslation(account, budget) {
+    console.log(`[TranslationPreloader] Processing account id=${account.id}`);
 
-    const emailsToTranslate = await getEmailsToTranslate(account.id);
+    const emailsToTranslate = await getEmailsToTranslate(account.id,budget);
 
     if (emailsToTranslate.length === 0) {
-        console.log(`[TranslationPreloader] No emails need translation for ${account.email}`);
+        console.log(`[TranslationPreloader] No emails need translation for account id=${account.id}`);
         return { translated: 0, skipped: 0 };
     }
 
@@ -209,7 +446,7 @@ async function processAccountTranslation(account) {
             if (item.needsBody !== false) {
                 const result = await enqueueEmailBodyTranslation(item.email.id);
                 if (result.success) {
-                    console.log(`[TranslationPreloader] 📥 Enqueued body job#${result.jobId} (${result.status}): ${item.email.subject?.substring(0, 40)}...`);
+                    console.log(`[TranslationPreloader] Enqueued body job#${result.jobId} status=${result.status} emailId=${item.email.id}`);
                     enqueuedCount++;
                 } else {
                     skippedCount++;
@@ -221,7 +458,7 @@ async function processAccountTranslation(account) {
                 await new Promise(resolve => setTimeout(resolve, 50)); // 短延迟
                 const subjectResult = await enqueueEmailSubjectTranslation(item.email.id);
                 if (subjectResult.success) {
-                    console.log(`[TranslationPreloader] 📥 Enqueued subject job#${subjectResult.jobId} (${subjectResult.status}): ${item.email.subject?.substring(0, 40)}...`);
+                    console.log(`[TranslationPreloader] Enqueued subject job#${subjectResult.jobId} status=${subjectResult.status} emailId=${item.email.id}`);
                 }
             }
 
@@ -234,7 +471,7 @@ async function processAccountTranslation(account) {
         }
     }
 
-    console.log(`[TranslationPreloader] ✅ Completed ${account.email}: ${enqueuedCount} enqueued, ${skippedCount} skipped`);
+    console.log(`[TranslationPreloader] Completed account id=${account.id}: ${enqueuedCount} enqueued, ${skippedCount} skipped`);
     return { translated: enqueuedCount, skipped: skippedCount };
 }
 
@@ -245,7 +482,9 @@ async function processAllAccounts() {
     console.log('[TranslationPreloader] Starting email pre-translation...');
 
     try {
-        const accounts = await MailAccount.findAll({ where: { isActive: true } });
+        const accounts = await MailAccount.findAll({
+            where: { isActive: true, removedAt: null },
+        });
 
         if (accounts.length === 0) {
             console.log('[TranslationPreloader] No active accounts found');
@@ -255,8 +494,12 @@ async function processAllAccounts() {
         let totalTranslated = 0;
         let totalSkipped = 0;
 
-        for (const account of accounts) {
-            const result = await processAccountTranslation(account);
+        const budget = scanBudget();
+        const first = accountOffset % accounts.length;
+        accountOffset = (first+1) % accounts.length;
+        for (const account of [...accounts.slice(first),...accounts.slice(0,first)]) {
+            if (budget.remaining <= 0 || budget.candidates <= 0) break;
+            const result = await processAccountTranslation(account,budget);
             totalTranslated += result.translated;
             totalSkipped += result.skipped;
         }
@@ -296,7 +539,7 @@ async function processSingleEmail(email) {
         try {
             const subjectResult = await enqueueEmailSubjectTranslation(email.id);
             if (subjectResult.success) {
-                console.log(`[TranslationPreloader] 🚀 Real-time enqueued subject job#${subjectResult.jobId}: ${subject.substring(0, 30)}...`);
+                console.log(`[TranslationPreloader] Real-time enqueued subject job#${subjectResult.jobId} emailId=${email.id}`);
                 enqueuedSubject = true;
             }
         } catch (err) {
@@ -304,9 +547,8 @@ async function processSingleEmail(email) {
         }
     }
 
-    // 内容检查（仅影响正文翻译，标题翻译已独立入队）
-    const rawBody = email.htmlBody || email.body || '';
-    const text = stripHtml(rawBody).trim();
+    // 内容检查（仅影响正文翻译，标题翻译已独立入队；显式区分 HTML 与纯文本）
+    const text = translationService.getTranslationInput(email);
     if (!text) {
         return { skipped: enqueuedSubject ? false : true, reason: enqueuedSubject ? undefined : 'empty_body', enqueuedBody, enqueuedSubject };
     }
@@ -320,7 +562,7 @@ async function processSingleEmail(email) {
     try {
         const bodyResult = await enqueueEmailBodyTranslation(email.id);
         if (bodyResult.success) {
-            console.log(`[TranslationPreloader] 🚀 Real-time enqueued body job#${bodyResult.jobId}: ${String(email.subject || '').substring(0, 30)}...`);
+            console.log(`[TranslationPreloader] Real-time enqueued body job#${bodyResult.jobId} emailId=${email.id}`);
             enqueuedBody = true;
         }
     } catch (err) {
@@ -337,5 +579,9 @@ module.exports = {
     isMainlyChinese,
     isTranslationPreloadDirection,
     isTranslationPreloadFolder,
+    resolvePreloaderLookbackDays,
     stripHtml,
+    _internal: {
+        getEmailsToTranslate,
+    },
 };

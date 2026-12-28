@@ -4,6 +4,10 @@ const FEATURE_RUNTIME = {
     polish: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_POLISH_ENABLED' },
     smart_polish: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_POLISH_ENABLED' },
     smart_polish_stream: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_POLISH_ENABLED' },
+    knowledge_answer: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_KNOWLEDGE_ENABLED' },
+    knowledge_edit: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_KNOWLEDGE_ENABLED' },
+    knowledge_gap: { lane: 'background_automatic', waitBudgetMs: 0, flag: 'AI_GATEWAY_KNOWLEDGE_ENABLED', deferred: true },
+    reply_suggestion: { lane: 'background_automatic', waitBudgetMs: 0, flag: 'AI_GATEWAY_KNOWLEDGE_ENABLED', deferred: true },
     translation_manual: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_TRANSLATION_ENABLED' },
     translation_retranslation: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_TRANSLATION_ENABLED' },
     translation_job_foreground: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_TRANSLATION_ENABLED' },
@@ -12,10 +16,15 @@ const FEATURE_RUNTIME = {
     thread_summary_manual: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_THREAD_SUMMARY_ENABLED' },
     thread_summary_preload: { lane: 'realtime_assist', waitBudgetMs: 0, flag: 'AI_GATEWAY_THREAD_SUMMARY_ENABLED', deferred: true },
     analytics_report: { lane: 'manual_analysis', waitBudgetMs: 4000, flag: 'AI_GATEWAY_ANALYTICS_ENABLED' },
+    bot_notification_analysis: {
+        lane: 'background_automatic',
+        waitBudgetMs: 0,
+        flag: 'AI_GATEWAY_BOT_NOTIFICATION_ANALYSIS_ENABLED',
+        deferred: true,
+    },
     spam_filter: { lane: 'background_automatic', waitBudgetMs: 0, flag: 'AI_GATEWAY_SPAM_FILTER_ENABLED', deferred: true },
     chat: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_CHAT_ENABLED' },
     chat_stream: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_CHAT_ENABLED' },
-    draft_generation: { lane: 'customer_foreground', waitBudgetMs: 4000, flag: 'AI_GATEWAY_DRAFT_ENABLED' },
 };
 
 function envEnabled(name, defaultValue = true) {
@@ -117,20 +126,6 @@ function buildValidCandidate(provider, model) {
     return { provider, model: selectedModel };
 }
 
-function findPreferredAnalyticsDefault(aiConfig = {}) {
-    const providers = (aiConfig.providers || []).filter(isUsableProvider);
-    const vrace = providers.find(provider => String(provider.name || '').trim().toLowerCase() === 'vrace');
-    if (vrace) {
-        return buildValidCandidate(vrace, 'gemini-3.1-pro') || buildValidCandidate(vrace);
-    }
-
-    for (const provider of providers) {
-        const candidate = buildValidCandidate(provider);
-        if (candidate) return candidate;
-    }
-    return null;
-}
-
 function resolveAnalyticsCandidates(aiConfig = {}, { requestedProviderId, requestedModel } = {}) {
     const assignment = aiConfig.featureAssignment?.analysis || {};
     const hasExplicitSelection = Boolean(requestedProviderId || requestedModel);
@@ -146,10 +141,15 @@ function resolveAnalyticsCandidates(aiConfig = {}, { requestedProviderId, reques
         return [{ provider, model: requestedModel }];
     }
 
-    const preferredDefault = findPreferredAnalyticsDefault(aiConfig);
     const primary = buildValidCandidate(findProvider(aiConfig, assignment.providerId), assignment.model);
     const fallback = buildValidCandidate(findProvider(aiConfig, assignment.fallbackProviderId), assignment.fallbackModel);
-    const candidates = dedupeCandidates([preferredDefault, primary, fallback]);
+    const candidates = dedupeCandidates([primary, fallback]);
+    if (!candidates.length) {
+        for (const provider of aiConfig.providers || []) {
+            const candidate = buildValidCandidate(provider);
+            if (candidate) return [candidate];
+        }
+    }
 
     return candidates;
 }
@@ -162,25 +162,59 @@ function resolveChatCandidates(aiConfig = {}, { providerId, model } = {}) {
     if (!provider) {
         provider = pickActiveProvider(aiConfig) || (aiConfig.providers || []).find(item => item?.apiKey);
     }
-    return [buildCandidate(provider, model || provider?.models?.[0])].filter(Boolean);
+    if (!provider) return [];
+    const configuredModels = Array.isArray(provider.models) ? provider.models.filter(Boolean) : [];
+    let selectedModel = configuredModels[0];
+    if (model) {
+        if (configuredModels.length > 0 && !configuredModels.includes(model)) {
+            const err = new Error('所选对话模型不在该服务商配置列表中');
+            err.statusCode = 400;
+            err.code = 'AI_MODEL_NOT_ALLOWED';
+            throw err;
+        }
+        selectedModel = model;
+    }
+    return [buildCandidate(provider, selectedModel)].filter(Boolean);
 }
 
-async function runFeature(feature, { candidates, run, waitBudgetMs } = {}) {
+async function runFeature(feature, { candidates, run, waitBudgetMs, disabledMode, signal, deadline } = {}) {
     const runtime = getFeatureRuntime(feature);
-    if (!isFeatureEnabled(feature)) {
+    if (!isFeatureEnabled(feature) && (disabledMode==='defer' || !require('./sharedState').split())) {
+        const control = gateway.createExecutionControl({ signal, deadline });
+        try {
+        control.check();
+        if (disabledMode === 'defer') {
+            const error = new gateway.AiProviderBusyError({
+                feature,
+                lane: runtime.lane,
+                reason: 'disabled',
+                waitMs: 0,
+                deferred: true,
+            });
+            error.disabled = true;
+            error.deferred = true;
+            throw error;
+        }
+
         let lastError = null;
         for (let index = 0; index < (candidates || []).length; index += 1) {
             const candidate = candidates[index];
             try {
-                return await run({
+                control.check();
+                const result = await run({
                     provider: candidate?.provider,
                     model: candidate?.model,
                     usedFallback: index > 0,
                     queueWaitMs: 0,
                     lane: runtime.lane,
                     feature,
+                    signal: control.signal,
+                    deadline: control.deadline,
                 });
+                control.check();
+                return result;
             } catch (err) {
+                control.check();
                 lastError = err;
                 const canTryNext = index < candidates.length - 1 &&
                     typeof gateway.isRetryableProviderError === 'function' &&
@@ -189,6 +223,7 @@ async function runFeature(feature, { candidates, run, waitBudgetMs } = {}) {
             }
         }
         throw lastError || new Error(`No AI provider candidates available for feature ${feature}`);
+        } finally { control.dispose(); }
     }
 
     return gateway.execute({
@@ -198,6 +233,8 @@ async function runFeature(feature, { candidates, run, waitBudgetMs } = {}) {
         waitBudgetMs: waitBudgetMs ?? runtime.waitBudgetMs,
         deferred: Boolean(runtime.deferred),
         run,
+        signal,
+        deadline,
     });
 }
 
@@ -211,4 +248,6 @@ module.exports = {
     resolveChatCandidates,
     runFeature,
     isBusyError: gateway.isBusyError || require('./aiProviderGateway').isBusyError,
+    isRetryableProviderError: gateway.isRetryableProviderError,
+    AiProviderBusyError: gateway.AiProviderBusyError,
 };

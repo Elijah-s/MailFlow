@@ -1,23 +1,14 @@
-const LEGACY_ACCOUNT_CODE_MAP = Object.freeze({});
-
-const LEGACY_CODE_ACCOUNT_MAP = Object.freeze(
-    Object.fromEntries(Object.entries(LEGACY_ACCOUNT_CODE_MAP).map(([accountId, code]) => [code, Number(accountId)]))
-);
-
-const RESERVED_EXTERNAL_CODES = new Set(Object.values(LEGACY_ACCOUNT_CODE_MAP));
+const LEGACY_CODE_ACCOUNT_MAP = Object.freeze({});
+const RESERVED_EXTERNAL_CODES = new Set();
 const EXTERNAL_CODE_MAX_LENGTH = 32;
 const API_KEY_PREFIX_MAX_LENGTH = 10;
 
-function getLegacyExternalCodeByAccountId(accountId) {
-    return LEGACY_ACCOUNT_CODE_MAP[Number(accountId)] || null;
+function getLegacyExternalCodeByAccountId(_accountId) {
+    return null;
 }
 
-function getLegacyAccountIdByExternalCode(code) {
-    return LEGACY_CODE_ACCOUNT_MAP[String(code || '').trim().toUpperCase()] || null;
-}
-
-function isLegacyAccountId(accountId) {
-    return Boolean(getLegacyExternalCodeByAccountId(accountId));
+function getLegacyAccountIdByExternalCode(_code) {
+    return null;
 }
 
 function normalizeExternalCode(value) {
@@ -45,15 +36,10 @@ function deriveExternalCodeFromEmail(email) {
     return normalizeExternalCode(mainPart) || 'ACCOUNT';
 }
 
-function buildApiKeyPrefix(accountId, externalCode) {
-    const legacyCode = getLegacyExternalCodeByAccountId(accountId);
-    if (legacyCode) {
-        return legacyCode.toLowerCase();
-    }
-
+function buildApiKeyPrefix(_accountId, externalCode) {
     const normalized = normalizeExternalCode(externalCode);
     const sanitized = normalized.toLowerCase().replace(/[^a-z0-9]+/g, '');
-    return (sanitized || 'account').slice(0, API_KEY_PREFIX_MAX_LENGTH);
+    return (sanitized || 'mf').slice(0, API_KEY_PREFIX_MAX_LENGTH);
 }
 
 async function findUniqueExternalCode({
@@ -80,27 +66,16 @@ async function findUniqueExternalCode({
 }
 
 async function buildAccountExternalCode({
-    accountId,
     email,
     requestedCode,
     excludeAccountId = null,
     findAccountByCode,
 }) {
-    const legacyCode = getLegacyExternalCodeByAccountId(accountId);
-    if (legacyCode) {
-        return legacyCode;
-    }
-
     const normalizedRequested = normalizeExternalCode(requestedCode);
-    if (normalizedRequested && isReservedExternalCode(normalizedRequested)) {
-        throw new Error(`externalCode ${normalizedRequested} is reserved`);
-    }
-
     const desiredCode = normalizedRequested || deriveExternalCodeFromEmail(email);
-    const safeDesiredCode = isReservedExternalCode(desiredCode) ? `${desiredCode}_ACCOUNT` : desiredCode;
 
     return findUniqueExternalCode({
-        desiredCode: safeDesiredCode,
+        desiredCode,
         email,
         excludeAccountId,
         findAccountByCode,
@@ -112,20 +87,14 @@ function resolveBusinessLine(value) {
 }
 
 module.exports = {
-    LEGACY_ACCOUNT_CODE_MAP,
     LEGACY_CODE_ACCOUNT_MAP,
-    RESERVED_EXTERNAL_CODES,
-    EXTERNAL_CODE_MAX_LENGTH,
-    API_KEY_PREFIX_MAX_LENGTH,
     getLegacyExternalCodeByAccountId,
     getLegacyAccountIdByExternalCode,
-    isLegacyAccountId,
     normalizeExternalCode,
     isValidExternalCodeFormat,
     isReservedExternalCode,
     deriveExternalCodeFromEmail,
     buildApiKeyPrefix,
-    findUniqueExternalCode,
     buildAccountExternalCode,
     resolveBusinessLine,
 };

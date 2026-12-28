@@ -20,25 +20,42 @@ const { TokenUsageLog } = require('../models');
  * @param {number} [params.totalTokens=0] - 总 token 数
  * @param {number} [params.emailId] - 关联邮件 ID
  */
-async function logTokenUsage({ feature, providerId, model, promptTokens = 0, completionTokens = 0, totalTokens = 0, emailId }) {
-    try {
-        // 如果没有精确的 token 数，用字符数估算
-        const total = totalTokens || (promptTokens + completionTokens);
-        if (total <= 0) return;
+function usageValues(entry) {
+    const { feature, providerId, model, emailId, stage, usedFallback, queueWaitMs, durationMs, usage } = entry;
+    const count = value => Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+    const input = count(usage?.prompt_tokens ?? usage?.input_tokens ?? usage?.promptTokens ?? usage?.promptTokenCount);
+    const output = count(usage?.completion_tokens ?? usage?.output_tokens ?? usage?.completionTokens ?? usage?.candidatesTokenCount);
+    const measured = count(usage?.total_tokens ?? usage?.totalTokens ?? usage?.totalTokenCount);
+    const actual = measured !== null || (input !== null && output !== null);
+    const promptTokens = input ?? (actual ? 0 : count(entry.promptTokens)) ?? 0;
+    const completionTokens = output ?? (actual ? 0 : count(entry.completionTokens)) ?? 0;
+    const totalTokens = measured ?? (actual ? input + output : count(entry.totalTokens) ?? promptTokens + completionTokens);
+    return { feature, providerId: providerId || null, model: model || null, stage: stage || feature,
+        usageSource: actual ? 'actual' : totalTokens > 0 ? 'estimated' : 'unknown',
+        usedFallback: typeof usedFallback === 'boolean' ? usedFallback : null,
+        durationMs: count(durationMs), queueWaitMs: count(queueWaitMs), promptTokens, completionTokens, totalTokens,
+        emailId: emailId != null && Number.isSafeInteger(Number(emailId)) ? Number(emailId) : null };
+}
 
-        await TokenUsageLog.create({
-            feature: String(feature || 'unknown'),
-            providerId: providerId ? String(providerId) : null,
-            model: model ? String(model) : null,
-            promptTokens: Math.max(0, Math.round(promptTokens)),
-            completionTokens: Math.max(0, Math.round(completionTokens)),
-            totalTokens: Math.max(0, Math.round(total)),
-            emailId: Number.isFinite(Number(emailId)) ? Number(emailId) : null,
-        });
+async function logTokenUsage(entry) {
+    if (process.env.NODE_ENV !== 'production' || process.env.MAIL_TEST_ROOT || entry.cached || entry.simulated || entry.sent === false) return;
+    try {
+        await TokenUsageLog.create(usageValues(entry));
     } catch (err) {
-        // 静默失败，不影响主业务
-        console.warn('[TokenUsage] Log failed:', err.message);
+        console.warn('[TokenUsage] Write failed', err.name);
     }
+}
+
+// One recorder per actual provider request, including fallbacks and individual chunks.
+function startUsage(entry, record = logTokenUsage) {
+    const start = Date.now();
+    let done = false;
+    return (usage, input, output) => {
+        if (done) return;
+        done = true;
+        return record({ ...entry, usage, durationMs: Date.now() - start,
+            promptTokens: estimateTokens(input), completionTokens: estimateTokens(output) });
+    };
 }
 
 /**
@@ -55,4 +72,4 @@ function estimateTokens(text) {
     return Math.ceil(chineseChars / 2 + otherChars / 4);
 }
 
-module.exports = { logTokenUsage, estimateTokens };
+module.exports = { logTokenUsage, estimateTokens, usageValues, startUsage };

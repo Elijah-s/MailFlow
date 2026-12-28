@@ -10,7 +10,13 @@ const { Email, ExternalApiKey, ExternalApiLog, MailAccount } = require('../model
 const { apiLimiter } = require('../middleware/rateLimit');
 const { Op, fn, col, where } = require('sequelize');
 const qualityReviewService = require('../services/qualityReviewService');
+const { getClientIp } = require('../utils/requestIp');
 const {
+    assertMailAccountOperational,
+    sendLifecycleError,
+} = require('../services/mailAccountLifecycleService');
+const {
+    LEGACY_CODE_ACCOUNT_MAP,
     getLegacyAccountIdByExternalCode,
     resolveBusinessLine,
 } = require('../utils/externalAccounts');
@@ -36,11 +42,11 @@ function hashApiKey(key) {
 
 /**
  * 数据库验证 API Key 中间件
- * 支持环境变量回退（用于迁移过渡期）
+ * 仅启用的数据库 Key 可以通过认证
  */
 async function verifyApiKey(req, res, next) {
     const apiKey = req.headers['x-api-key'];
-    const clientIp = req.ip || req.connection?.remoteAddress || 'unknown';
+    const clientIp = getClientIp(req);
 
     if (!apiKey) {
         // 记录失败日志
@@ -51,7 +57,7 @@ async function verifyApiKey(req, res, next) {
             ipAddress: clientIp,
             success: false,
             errorMessage: 'API Key is required',
-        }).catch(err => console.error('[External API] Log error:', err));
+        }).catch(() => console.error('[External API] Audit log write failed'));
 
         return res.status(401).json({ error: 'API Key is required' });
     }
@@ -69,15 +75,6 @@ async function verifyApiKey(req, res, next) {
         return next();
     }
 
-    // 回退：检查环境变量（用于迁移过渡期）
-    const envApiKey = process.env.EXTERNAL_API_KEY;
-    if (envApiKey && apiKey === envApiKey) {
-        // 环境变量验证成功，但不记录到特定 Key
-        req.apiKeyRecord = null; // 标记为环境变量验证
-        console.warn('[External API] Using legacy env EXTERNAL_API_KEY (migrate to database)');
-        return next();
-    }
-
     // 验证失败
     await ExternalApiLog.create({
         apiKeyId: null,
@@ -86,9 +83,9 @@ async function verifyApiKey(req, res, next) {
         ipAddress: clientIp,
         success: false,
         errorMessage: 'Invalid API Key',
-    }).catch(err => console.error('[External API] Log error:', err));
+    }).catch(() => console.error('[External API] Audit log write failed'));
 
-    console.warn(`[External API] Invalid API Key attempt, IP: ${clientIp}`);
+    console.warn('[External API] Invalid API key attempt');
     return res.status(401).json({ error: 'Invalid API Key' });
 }
 
@@ -108,7 +105,7 @@ async function verifyApiKey(req, res, next) {
  *   - receivedDates: string[] - 各邮件的接收时间（ISO 格式，倒序）
  */
 router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
-    const clientIp = req.ip || req.connection?.remoteAddress || 'unknown';
+    const clientIp = getClientIp(req);
     const apiKeyRecord = req.apiKeyRecord;
     let requestedBusinessLine = null;
     let targetAccount = null;
@@ -132,13 +129,13 @@ router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
         }
 
         if (!requestedBusinessLine) {
-            return res.status(400).json({ error: 'Invalid businessLine. Provide an account externalCode.' });
+            return res.status(400).json({ error: 'Invalid businessLine. Provide a valid mailbox externalCode.' });
         }
 
         targetAccount = await resolveAccountForBusinessLine(requestedBusinessLine);
 
         if (!targetAccount) {
-            return res.status(400).json({ error: 'Invalid businessLine. Provide an account externalCode.' });
+            return res.status(400).json({ error: 'Invalid businessLine. Mailbox externalCode not found.' });
         }
 
         targetAccountId = targetAccount.id;
@@ -152,9 +149,26 @@ router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
                 ipAddress: clientIp,
                 success: false,
                 errorMessage: `API Key is not allowed for businessLine ${requestedBusinessLine}`,
-            }).catch(err => console.error('[External API] Log error:', err));
+            }).catch(() => console.error('[External API] Audit log write failed'));
 
             return res.status(403).json({ error: 'API Key has no access to this businessLine' });
+        }
+
+        try {
+            assertMailAccountOperational(targetAccount);
+        } catch (error) {
+            await ExternalApiLog.create({
+                apiKeyId: apiKeyRecord?.id || null,
+                endpoint: '/email-check',
+                queryEmail: cleanEmail,
+                accountId: targetAccountId,
+                ipAddress: clientIp,
+                success: false,
+                errorMessage: error.code || 'ACCOUNT_REMOVED',
+            }).catch(() => console.error('[External API] Audit log write failed'));
+
+            if (sendLifecycleError(res, error)) return;
+            throw error;
         }
 
         // 查询指定业务线的来信
@@ -217,10 +231,10 @@ router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
             await apiKeyRecord.update({
                 lastUsedAt: new Date(),
                 usageCount: apiKeyRecord.usageCount + 1,
-            }).catch(err => console.error('[External API] Update usage error:', err));
+            }).catch(() => console.error('[External API] API key usage update failed'));
         }
 
-        console.log(`[External API] email-check: ${cleanEmail}, found: ${count > 0}, count: ${count}`);
+        console.log(`[External API] email-check completed: found=${count > 0}, count=${count}`);
 
         res.json({
             businessLine: targetAccount.externalCode,
@@ -230,7 +244,7 @@ router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
         });
 
     } catch (error) {
-        console.error('[External API] email-check error:', error);
+        console.error('[External API] email-check failed');
 
         // 记录错误日志
         await ExternalApiLog.create({
@@ -241,7 +255,7 @@ router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
             ipAddress: clientIp,
             success: false,
             errorMessage: error.message || 'Internal server error',
-        }).catch(err => console.error('[External API] Log error:', err));
+        }).catch(() => console.error('[External API] Audit log write failed'));
 
         res.status(500).json({ error: 'Internal server error' });
     }
@@ -250,5 +264,7 @@ router.get('/email-check', apiLimiter, verifyApiKey, async (req, res) => {
 module.exports = router;
 module.exports._internal = {
     resolveBusinessLine,
+    LEGACY_CODE_ACCOUNT_MAP,
     resolveAccountForBusinessLine,
+    verifyApiKey,
 };

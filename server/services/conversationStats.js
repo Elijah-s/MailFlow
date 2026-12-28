@@ -2,7 +2,7 @@ const { QueryTypes } = require('sequelize');
 const { sequelize, EmailCategory } = require('../models');
 
 const DEFAULT_SESSION_GAP_HOURS = 24;
-const DEFAULT_CUTOVER_DATE = '2025-12-18';
+const DEFAULT_CUTOVER_DATE = '';
 
 function parseIntSafe(value) {
     const n = Number.parseInt(String(value ?? ''), 10);
@@ -35,11 +35,14 @@ function resolvePeriodRange(query) {
     const asOf = new Date();
 
     if (startDate && endDate) {
-        periodStart = new Date(startDate);
-        periodEnd = new Date(endDate);
-        if (String(endDate).length === 10) {
-            periodEnd.setHours(23, 59, 59, 999);
-        }
+        const startStr = String(startDate);
+        const endStr = String(endDate);
+        periodStart = startStr.length === 10
+            ? new Date(`${startStr}T00:00:00+08:00`)
+            : new Date(startStr);
+        periodEnd = endStr.length === 10
+            ? new Date(`${endStr}T23:59:59+08:00`)
+            : new Date(endStr);
     } else {
         let periodDays = 30;
         if (period === '7d') periodDays = 7;
@@ -95,6 +98,14 @@ function toSqlTextArrayLiteral(values) {
     return `ARRAY[${escaped.join(', ')}]::text[]`;
 }
 
+function toSqlIntArrayLiteral(values) {
+    const items = (Array.isArray(values) ? values : [])
+        .map(v => Number(v))
+        .filter(n => Number.isSafeInteger(n) && n > 0);
+    if (items.length === 0) return null;
+    return `ARRAY[${items.join(', ')}]::int[]`;
+}
+
 function buildConversationCteSql(options = {}) {
     // NOTE:
     // - "sender" is normalized to lowercase. We extract "<email>" if present, otherwise use raw "from".
@@ -106,6 +117,13 @@ function buildConversationCteSql(options = {}) {
     // This is designed for management/ops analytics; it does not attempt to attribute to staff.
     const inboxFoldersSql = toSqlTextArrayLiteral(options.inboxFolders || ['INBOX', '收件箱']);
     const outOfScopeFoldersSql = toSqlTextArrayLiteral(options.outOfScopeFolders || ['Trash', 'Deleted', '已删除', '已发送', '草稿箱']);
+    const allowedAccountIdsSql = toSqlIntArrayLiteral(options.accountIds);
+    const incomingAccountScopeClause = allowedAccountIdsSql
+        ? `AND e."accountId" = ANY(${allowedAccountIdsSql})`
+        : '';
+    const outgoingAccountScopeClause = allowedAccountIdsSql
+        ? `AND o."accountId" = ANY(${allowedAccountIdsSql})`
+        : '';
 
     return `
 WITH incoming AS (
@@ -128,6 +146,12 @@ WITH incoming AS (
     AND e."receivedAt" >= :periodStart
     AND e."receivedAt" <= :periodEnd
     AND (:accountId::int IS NULL OR e."accountId" = :accountId::int)
+    ${incomingAccountScopeClause}
+    AND EXISTS (
+      SELECT 1 FROM "MailAccounts" ma
+      WHERE ma."id" = e."accountId"
+        AND ma."removedAt" IS NULL
+    )
 ),
 marked AS (
   SELECT
@@ -172,9 +196,16 @@ replies AS (
   FROM "Emails" o
   WHERE o.direction = 'outgoing'
     AND o."replyTo" IS NOT NULL
+    AND o."replyTo" IN (SELECT id FROM incoming)
     AND o."sentAt" IS NOT NULL
     AND o."sentAt" <= :asOf
     AND (:accountId::int IS NULL OR o."accountId" = :accountId::int)
+    ${outgoingAccountScopeClause}
+    AND EXISTS (
+      SELECT 1 FROM "MailAccounts" ma
+      WHERE ma."id" = o."accountId"
+        AND ma."removedAt" IS NULL
+    )
   GROUP BY o."replyTo"
 ),
 session_replies AS (
@@ -234,15 +265,41 @@ function clamp(value, min, max) {
 
 async function getConversationOverviewStats(options) {
     const accountId = parseIntSafe(options?.accountId);
+    const hasScopedAccountIds = Array.isArray(options?.accountIds);
+    const scopedAccountIds = hasScopedAccountIds
+        ? options.accountIds.map(Number).filter(n => Number.isSafeInteger(n) && n > 0)
+        : null;
     const periodStart = options?.periodStart;
     const periodEnd = options?.periodEnd;
     const sessionGapHours = Number.isFinite(Number(options?.sessionGapHours))
         ? clamp(Number(options.sessionGapHours), 1, 72)
         : DEFAULT_SESSION_GAP_HOURS;
 
+    if (hasScopedAccountIds && scopedAccountIds.length === 0) {
+        return {
+            summary: {
+                incomingEmails: 0,
+                uniqueUsers: 0,
+                sessions: 0,
+                emailDensity: 0,
+                handledSessions: 0,
+                completedSessions: 0,
+                uncompletedSessions: 0,
+                replyCompletedSessions: 0,
+                closeCompletedSessions: 0,
+                coverageRate: 0,
+                completionRate: 0,
+            },
+            trend: { sessions: [], completed: [] },
+            categoryDistribution: { all: [], completed: [], uncompleted: [] },
+            meta: { sessionGapHours },
+        };
+    }
+
     const cte = buildConversationCteSql({
         inboxFolders: options?.inboxFolders,
         outOfScopeFolders: options?.outOfScopeFolders,
+        accountIds: scopedAccountIds,
     });
     const sql = `
 ${cte}
@@ -257,20 +314,20 @@ SELECT
   (SELECT count(*)::int FROM session_final WHERE close_completed) AS "closeCompletedSessions",
   (SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json) FROM (
     SELECT
-      to_char(date_trunc('day', session_start), 'YYYY-MM-DD') AS date,
+      to_char(date_trunc('day', session_start AT TIME ZONE 'Asia/Shanghai'), 'YYYY-MM-DD') AS date,
       count(*)::int AS count
     FROM session_final
-    GROUP BY date_trunc('day', session_start)
-    ORDER BY date_trunc('day', session_start) ASC
+    GROUP BY date_trunc('day', session_start AT TIME ZONE 'Asia/Shanghai')
+    ORDER BY date_trunc('day', session_start AT TIME ZONE 'Asia/Shanghai') ASC
   ) t) AS "sessionsTrend",
   (SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json) FROM (
     SELECT
-      to_char(date_trunc('day', session_start), 'YYYY-MM-DD') AS date,
+      to_char(date_trunc('day', session_start AT TIME ZONE 'Asia/Shanghai'), 'YYYY-MM-DD') AS date,
       count(*)::int AS count
     FROM session_final
     WHERE completed
-    GROUP BY date_trunc('day', session_start)
-    ORDER BY date_trunc('day', session_start) ASC
+    GROUP BY date_trunc('day', session_start AT TIME ZONE 'Asia/Shanghai')
+    ORDER BY date_trunc('day', session_start AT TIME ZONE 'Asia/Shanghai') ASC
   ) t) AS "completedTrend",
   (SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json) FROM (
     SELECT
@@ -377,6 +434,10 @@ SELECT
 
 async function getIncompleteConversationSessions(options) {
     const accountId = parseIntSafe(options?.accountId);
+    const hasScopedAccountIds = Array.isArray(options?.accountIds);
+    const scopedAccountIds = hasScopedAccountIds
+        ? options.accountIds.map(Number).filter(n => Number.isSafeInteger(n) && n > 0)
+        : null;
     const periodStart = options?.periodStart;
     const periodEnd = options?.periodEnd;
     const sessionGapHours = Number.isFinite(Number(options?.sessionGapHours))
@@ -387,9 +448,22 @@ async function getIncompleteConversationSessions(options) {
     const limit = clamp(Number.parseInt(String(options?.limit || '50'), 10) || 50, 1, 200);
     const offset = (page - 1) * limit;
 
+    if (hasScopedAccountIds && scopedAccountIds.length === 0) {
+        return {
+            items: [],
+            pagination: {
+                page,
+                limit,
+                total: 0,
+                totalPages: 0,
+            },
+        };
+    }
+
     const cte = buildConversationCteSql({
         inboxFolders: options?.inboxFolders,
         outOfScopeFolders: options?.outOfScopeFolders,
+        accountIds: scopedAccountIds,
     });
     const sql = `
 ${cte}

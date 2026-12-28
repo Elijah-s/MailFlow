@@ -1,7 +1,8 @@
-require('dotenv').config();
+if (!process.env.MAIL_TEST_ROOT) require('dotenv').config();
 
 const express = require('express');
 const cors = require('cors');
+
 const { sequelize: defaultSequelize } = require('./models');
 const apiRoutes = require('./routes/api');
 const aiRoutes = require('./routes/ai');
@@ -15,11 +16,17 @@ const replyAuditRoutes = require('./routes/replyAudit');
 const qualityReviewRoutes = require('./routes/qualityReview');
 const externalRoutes = require('./routes/external');
 const tokenUsageRoutes = require('./routes/tokenUsage');
-const draftReplyRoutes = require('./routes/draftReply');
-const autoReplyV3Routes = require('./routes/autoReplyV3');
-const autoReplyLegacyDisabledRoutes = require('./routes/autoReplyLegacyDisabled');
 const replyFaqRoutes = require('./routes/replyFaqs');
+const personnelAuthorizationRoutes = require('./routes/personnelAuthorization');
 const errorHandler = require('./middleware/errorHandler');
+const securityHeaders = require('./middleware/securityHeaders');
+const { getExpressTrustProxy } = require('./utils/requestIp');
+const {
+    authorizedRoute,
+    authorizedFallback,
+    mountAuthorizedRouter,
+    useInfrastructure,
+} = require('./authorization/routeRegistry');
 
 function createRuntimeState() {
     return {
@@ -44,14 +51,22 @@ function serializeError(error) {
 
 function createApp(options = {}) {
     const app = express();
+    app.disable('x-powered-by');
     const runtimeState = options.runtimeState || createRuntimeState();
     const db = options.sequelize || defaultSequelize;
+
+
+
+    app.set('trust proxy', getExpressTrustProxy());
 
     const allowedOrigins = process.env.ALLOWED_ORIGINS
         ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim())
         : ['http://localhost:5173', 'http://localhost:3000'];
 
-    app.use(cors({
+    useInfrastructure(app, 'app.runtime-metrics', 'Measure registered requests without request data.', require('./services/runtimeMetrics').observeRequest);
+    useInfrastructure(app, 'app.security-headers', 'Security headers are non-terminal response hardening.', securityHeaders);
+
+    useInfrastructure(app, 'app.cors', 'CORS is non-terminal request admission infrastructure.', cors({
         origin: (origin, callback) => {
             if (!origin || allowedOrigins.includes(origin)) {
                 callback(null, true);
@@ -59,16 +74,19 @@ function createApp(options = {}) {
                 console.warn(`[CORS] Allowing non-listed origin in dev mode: ${origin}`);
                 callback(null, true);
             } else {
-                callback(new Error('CORS not allowed'));
+                const err = new Error('CORS not allowed');
+                err.status = 403;
+                err.code = 'CORS_NOT_ALLOWED';
+                callback(err);
             }
         },
         credentials: true,
     }));
 
-    app.use(express.json({ limit: '50mb' }));
-    app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+    useInfrastructure(app, 'app.json-parser', 'JSON body parsing is non-terminal request infrastructure.', express.json({ limit: '10mb' }));
+    useInfrastructure(app, 'app.urlencoded-parser', 'URL-encoded body parsing is non-terminal request infrastructure.', express.urlencoded({ extended: true, limit: '10mb' }));
 
-    app.get('/api/health', async (req, res) => {
+    authorizedRoute(app, 'get', '/api/health', 'runtime.health', async (req, res) => {
         try {
             await db.authenticate();
             res.json({
@@ -92,7 +110,7 @@ function createApp(options = {}) {
         }
     });
 
-    app.get('/api/ready', async (req, res) => {
+    authorizedRoute(app, 'get', '/api/ready', 'runtime.ready', async (req, res) => {
         if (!runtimeState.ready) {
             return res.status(503).json({
                 status: 'not_ready',
@@ -123,24 +141,40 @@ function createApp(options = {}) {
         }
     });
 
-    app.use('/api/auth', authRoutes);
-    app.use('/api/users', usersRoutes);
-    app.use('/api', ticketsRoutes);
-    app.use('/api', apiRoutes);
-    app.use('/api', aiRoutes);
-    app.use('/api', draftReplyRoutes);
-    app.use('/api', autoReplyV3Routes);
-    app.use('/api', autoReplyLegacyDisabledRoutes);
-    app.use('/api', replyFaqRoutes);
-    app.use('/api', syncRoutes);
-    app.use('/api', uploadRoutes);
-    app.use('/api/analytics', analyticsRoutes);
-    app.use('/api/reply-audit', replyAuditRoutes);
-    app.use('/api', qualityReviewRoutes);
-    app.use('/api/token-usage', tokenUsageRoutes);
-    app.use('/api', externalRoutes);
+    mountAuthorizedRouter(app, '/api/auth', 'auth', authRoutes);
+    mountAuthorizedRouter(app, '/api', 'personnel-authorization', personnelAuthorizationRoutes);
+    mountAuthorizedRouter(app, '/api/users', 'users', usersRoutes);
+    mountAuthorizedRouter(app, '/api', 'tickets', ticketsRoutes);
+    mountAuthorizedRouter(app, '/api', 'api', apiRoutes);
+    mountAuthorizedRouter(app, '/api', 'ai', aiRoutes);
+    mountAuthorizedRouter(app, '/api', 'reply-faq', replyFaqRoutes);
+    mountAuthorizedRouter(app, '/api', 'sync', syncRoutes);
+    mountAuthorizedRouter(app, '/api', 'upload', uploadRoutes);
+    mountAuthorizedRouter(app, '/api/analytics', 'analytics', analyticsRoutes);
+    mountAuthorizedRouter(app, '/api/reply-audit', 'reply-audit', replyAuditRoutes);
+    mountAuthorizedRouter(app, '/api', 'quality-review', qualityReviewRoutes);
+    mountAuthorizedRouter(app, '/api/token-usage', 'token-usage', tokenUsageRoutes);
+    mountAuthorizedRouter(app, '/api', 'external', externalRoutes);
+    if (process.env.BOT_NOTIFICATION_ENABLED === 'true') {
+        mountAuthorizedRouter(app, '/api/bot-notification', 'bot-notification', require('./routes/botNotification'));
+    }
+    if (process.env.KNOWLEDGE_ENABLED === 'true') {
+        mountAuthorizedRouter(app, '/api/knowledge-admin', 'knowledge-admin', require('./routes/knowledgeAdmin').createKnowledgeAdminRouter());
+        mountAuthorizedRouter(app, '/api/knowledge-qa', 'knowledge-qa', require('./routes/knowledgeQa').createKnowledgeQaRouter());
+        if (process.env.AI_REPLY_SUGGESTIONS_ENABLED === 'true') {
+            mountAuthorizedRouter(app, '/api', 'ai-reply', require('./routes/aiReply').createAiReplyRouter());
+        }
+    }
 
-    app.use(errorHandler);
+    authorizedFallback(app, 'not-found', 'http.not-found', (req, res) => {
+        res.status(404).json({
+            error: 'Not Found',
+            code: 'HTTP_NOT_FOUND',
+            requestId: req.id || null,
+        });
+    });
+
+    authorizedFallback(app, 'error', 'http.error', errorHandler);
 
     return app;
 }

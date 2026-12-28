@@ -3,6 +3,7 @@ const router = express.Router();
 const { authMiddleware } = require('../middleware/auth');
 const { requireQualityReviewAccess, requireQualityReviewManage } = require('../middleware/permissions');
 const qualityReviewService = require('../services/qualityReviewService');
+const { useInfrastructure } = require('../authorization/routeRegistry');
 
 function asyncRoute(handler) {
     return async (req, res, next) => {
@@ -14,10 +15,15 @@ function asyncRoute(handler) {
     };
 }
 
-router.use(authMiddleware, requireQualityReviewAccess);
+useInfrastructure(router, '/quality-review', 'quality-review.auth', 'Quality review routes require primary application authentication.', authMiddleware);
+useInfrastructure(router, '/quality-review', 'quality-review.access', 'Quality review routes share the current legacy access gate until operation-level cutover.', requireQualityReviewAccess);
 
 router.get('/quality-review/reviewers', asyncRoute(async (req, res) => {
     res.json(await qualityReviewService.listReviewers());
+}));
+
+router.get('/quality-review/handlers', asyncRoute(async (req, res) => {
+    res.json(await qualityReviewService.listReviewedHandlers(req.query));
 }));
 
 router.get('/quality-review/overview', asyncRoute(async (req, res) => {
@@ -25,6 +31,10 @@ router.get('/quality-review/overview', asyncRoute(async (req, res) => {
         ...req.query,
         userId: req.user.id,
     }));
+}));
+
+router.get('/quality-review/case-summary', asyncRoute(async (req, res) => {
+    res.json(await qualityReviewService.getCaseSummary(req.query));
 }));
 
 router.get('/quality-review/cases', asyncRoute(async (req, res) => {

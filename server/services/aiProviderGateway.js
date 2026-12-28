@@ -24,37 +24,87 @@ function buildProviderKey(provider, model) {
     return `${normalizeProviderId(provider)}::${String(model || '').trim()}`;
 }
 
-function sleep(ms) {
+function sleep(ms, signal) {
     if (!ms) return Promise.resolve();
-    return new Promise(resolve => setTimeout(resolve, ms));
+    return new Promise((resolve, reject) => {
+        const finish = failure => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', abort);
+            failure ? reject(failure) : resolve();
+        };
+        const abort = () => finish(signal.reason);
+        const timer = setTimeout(() => finish(), ms);
+        signal?.addEventListener('abort', abort, { once: true });
+        if (signal?.aborted) abort();
+    });
+}
+
+function executionError(code, message) {
+    const failure = new Error(message);
+    failure.code = code;
+    failure.retryable = false;
+    failure.executionTerminal = true;
+    return failure;
+}
+
+// Cancellation requests a worker exit. It never races the worker or releases its slot.
+function createExecutionControl({ signal, deadline } = {}) {
+    const controller = new AbortController();
+    const absolute = deadline == null ? null : new Date(deadline).getTime();
+    if (absolute !== null && !Number.isFinite(absolute)) throw new TypeError('Invalid AI execution deadline');
+    const cancel = () => {
+        const reason = signal?.reason;
+        const code = typeof reason?.code === 'string' && reason.code ? reason.code : 'AI_EXECUTION_CANCELLED';
+        const failure = executionError(code, reason?.message || 'AI execution cancelled');
+        controller.abort(failure);
+    };
+    const expire = () => controller.abort(executionError('AI_EXECUTION_DEADLINE', 'AI execution deadline exceeded'));
+    signal?.addEventListener('abort', cancel, { once: true });
+    if (signal?.aborted) cancel();
+    const timer = absolute === null ? null : setTimeout(expire, Math.max(0, absolute - Date.now()));
+    return {
+        signal: controller.signal, deadline: absolute,
+        check() {
+            if (!controller.signal.aborted && absolute !== null && Date.now() >= absolute) expire();
+            if (controller.signal.aborted) throw controller.signal.reason;
+        },
+        dispose() { clearTimeout(timer); signal?.removeEventListener('abort', cancel); },
+    };
 }
 
 function isRetryableProviderError(err) {
     if (!err) return false;
-    const code = String(err.code || '').trim();
-    if (code === 'AI_PROVIDER_BUSY') return false;
+    const failures = [];
+    const pending = [err];
+    const seen = new Set();
+    while (pending.length) {
+        const failure = pending.shift();
+        if (!failure || seen.has(failure)) continue;
+        seen.add(failure);
+        failures.push(failure);
+        if (failure.cause) pending.push(failure.cause);
+        if (Array.isArray(failure.errors)) pending.push(...failure.errors);
+    }
 
-    const msg = String(err.message || err || '');
-    const serverErrorMatch = msg.match(/\b5\d{2}\b/);
-    return (
-        msg.includes('terminated') ||
-        msg.includes('中断') ||
-        msg.includes('超时') ||
-        msg.includes('AbortError') ||
-        msg.includes('ETIMEDOUT') ||
-        msg.includes('ECONNRESET') ||
-        msg.includes('ECONN') ||
-        msg.includes('socket') ||
-        Boolean(serverErrorMatch) ||
-        msg.includes('internal server error') ||
-        msg.includes('503') ||
-        msg.includes('502') ||
-        msg.includes('504') ||
-        msg.includes('429') ||
-        msg.includes('rate') ||
-        msg.includes('timeout') ||
-        msg.includes('UND_ERR_CONNECT_TIMEOUT')
-    );
+    // Fetch wraps transport failures in a TypeError; permanent causes still win.
+    const terminalCodes = ['AI_PROVIDER_BUSY', 'AI_EXECUTION_CANCELLED', 'AI_EXECUTION_DEADLINE',
+        'KNOWLEDGE_FORBIDDEN', 'KNOWLEDGE_SESSION_INVALID', 'KNOWLEDGE_SCOPE_CHANGED', 'KNOWLEDGE_GONE'];
+    const statusOf = failure => Number(failure.status || failure.statusCode || failure.response?.status)
+        || Number(String(failure.message || failure).match(/\b([45]\d{2})\b/)?.[1]);
+    for (const failure of failures) {
+        const code = String(failure.code || '');
+        const message = String(failure.message || failure);
+        const status = statusOf(failure);
+        if (failure.executionTerminal || failure.retryable === false || terminalCodes.includes(code)
+            || (status >= 400 && status < 500 && status !== 429)
+            || /insufficient balance|余额不足|invalid_api_key|incorrect api key|model_not_found/i.test(message)
+            || /CERT_|CERTIFICATE|TLS_CERT|SELF_SIGNED|UNABLE_TO_VERIFY/.test(code)) return false;
+    }
+    return failures.some(failure => failure.retryable === true
+        || statusOf(failure) === 429 || (statusOf(failure) >= 500 && statusOf(failure) < 600)
+        || /^(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|UND_ERR_(?:CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|SOCKET))$/.test(String(failure.code || ''))
+        || failure.name === 'AbortError'
+        || /fetch failed|terminated|中断|超时|AbortError|ETIMEDOUT|ECONN|socket|\b5\d{2}\b|internal server error|\b429\b|rate limit|timeout/i.test(String(failure.message || failure)));
 }
 
 class AiProviderBusyError extends Error {
@@ -293,7 +343,8 @@ class AiProviderGateway {
     }
 
     recordFailure(provider, model, err) {
-        if (!isRetryableProviderError(err)) return;
+        // A feature's response contract can require fallback without indicating provider downtime.
+        if (err?.affectsProviderHealth === false || !isRetryableProviderError(err)) return;
         const laneConfig = this.getLaneConfig();
         const providerKey = buildProviderKey(provider, model);
         const failureCount = (this.failures.get(providerKey) || 0) + 1;
@@ -311,11 +362,16 @@ class AiProviderGateway {
         waitBudgetMs = 0,
         deferred = false,
         run,
+        signal,
+        deadline,
     }) {
         if (typeof run !== 'function') {
             throw new Error('AiProviderGateway.execute requires run()');
         }
 
+        const control = createExecutionControl({ signal, deadline });
+        try {
+        control.check();
         const start = Date.now();
         const laneConfig = this.getLaneConfig();
         const normalizedCandidates = candidates.filter(candidate => candidate?.provider && candidate?.model);
@@ -327,7 +383,9 @@ class AiProviderGateway {
         let lastCandidate = normalizedCandidates[0];
 
         while (true) {
+            control.check();
             for (let index = 0; index < normalizedCandidates.length; index += 1) {
+                control.check();
                 const candidate = normalizedCandidates[index];
                 lastCandidate = candidate;
 
@@ -336,7 +394,8 @@ class AiProviderGateway {
                     continue;
                 }
 
-                const token = this.tryAcquire({
+                const {split,admit}=require('./sharedState');
+                const token = split() ? await admit(this,lane,candidate.provider,candidate.model) : this.tryAcquire({
                     lane,
                     provider: candidate.provider,
                     model: candidate.model,
@@ -348,7 +407,9 @@ class AiProviderGateway {
                 }
 
                 const queueWaitMs = Date.now() - start;
+                let outcome;
                 try {
+                    control.check();
                     const result = await run({
                         provider: candidate.provider,
                         model: candidate.model,
@@ -356,7 +417,11 @@ class AiProviderGateway {
                         queueWaitMs,
                         lane,
                         feature,
+                        signal: control.signal,
+                        deadline: control.deadline,
                     });
+                    control.check();
+                    outcome='success';
                     this.recordSuccess(candidate.provider, candidate.model);
                     this.logEvent('info', {
                         event: 'ai_gateway_success',
@@ -373,13 +438,16 @@ class AiProviderGateway {
                     }
                     return result;
                 } catch (err) {
+                    control.check();
+                    if (err?.affectsProviderHealth!==false && isRetryableProviderError(err)) outcome='failure';
                     this.recordFailure(candidate.provider, candidate.model, err);
                     const canTryNext = index < normalizedCandidates.length - 1 && isRetryableProviderError(err);
                     if (!canTryNext) {
                         throw err;
                     }
                 } finally {
-                    this.release(token);
+                    if (token.finish) await token.finish(outcome).catch(error=>console.error('[AI] Slot release deferred',error.code||error.name));
+                    else this.release(token);
                 }
             }
 
@@ -406,8 +474,9 @@ class AiProviderGateway {
                 });
             }
 
-            await sleep(Math.min(laneConfig.waitPollMs, Math.max(1, waitBudgetMs - elapsed)));
+            await sleep(Math.min(laneConfig.waitPollMs, Math.max(1, waitBudgetMs - elapsed)), control.signal);
         }
+        } finally { control.dispose(); }
     }
 }
 
@@ -417,6 +486,7 @@ module.exports = gateway;
 module.exports.AiProviderBusyError = AiProviderBusyError;
 module.exports.isBusyError = isBusyError;
 module.exports.isRetryableProviderError = isRetryableProviderError;
+module.exports.createExecutionControl = createExecutionControl;
 module.exports._internal = {
     buildProviderKey,
     normalizeProviderId,

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-require('dotenv').config();
+if (!process.env.MAIL_TEST_ROOT) require('dotenv').config();
 
 const threadSummaryPreloader = require('../services/threadSummaryPreloader');
 const { sequelize } = require('../models');

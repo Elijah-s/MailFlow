@@ -1,65 +1,21 @@
-const DEFAULT_WORKFLOW_CUTOVER_DATE = '2025-12-18';
-
-function parseDateValue(value, { endOfDay = false } = {}) {
-    const raw = String(value || '').trim();
-    if (!raw) return null;
-
-    const date = raw.length === 10
-        ? new Date(`${raw}T00:00:00.000Z`)
-        : new Date(raw);
-
-    if (!Number.isFinite(date.getTime())) return null;
-
-    if (endOfDay && raw.length === 10) {
-        date.setUTCHours(23, 59, 59, 999);
-    }
-
-    return date;
-}
+const { beijingDateRange } = require('./beijingDateRange');
+const DEFAULT_WORKFLOW_CUTOVER_DATE = '';
 
 function resolveWorkflowSearchDateRange({ dateFrom, dateTo, hasWorkflowFilters, cutoverDateValue }) {
-    const cutoverDate = parseDateValue(cutoverDateValue || DEFAULT_WORKFLOW_CUTOVER_DATE);
-
-    if (!hasWorkflowFilters || !cutoverDate) {
-        return {
-            cutoverDate: cutoverDate ? cutoverDate.toISOString().slice(0, 10) : null,
-            cutoverApplied: false,
-            emptyResult: false,
-            effectiveDateFrom: parseDateValue(dateFrom),
-            effectiveDateTo: parseDateValue(dateTo, { endOfDay: true }),
-        };
-    }
-
-    let effectiveDateFrom = parseDateValue(dateFrom);
-    const effectiveDateTo = parseDateValue(dateTo, { endOfDay: true });
-    let cutoverApplied = false;
-
-    if (effectiveDateTo && effectiveDateTo < cutoverDate) {
-        return {
-            cutoverDate: cutoverDate.toISOString().slice(0, 10),
-            cutoverApplied: true,
-            emptyResult: true,
-            effectiveDateFrom: cutoverDate,
-            effectiveDateTo,
-        };
-    }
-
-    if (!effectiveDateFrom || effectiveDateFrom < cutoverDate) {
-        effectiveDateFrom = cutoverDate;
-        cutoverApplied = true;
-    }
-
+    const { start, endExclusive, endInclusive } = beijingDateRange(dateFrom, dateTo);
+    const raw = String(cutoverDateValue || DEFAULT_WORKFLOW_CUTOVER_DATE).trim();
+    const cutover = raw ? new Date(raw.length === 10 ? raw + 'T00:00:00.000Z' : raw) : null;
+    const valid = Boolean(cutover && Number.isFinite(+cutover));
+    const active = Boolean(hasWorkflowFilters && valid);
+    const cutoverApplied = active && (!start || start < cutover);
     return {
-        cutoverDate: cutoverDate.toISOString().slice(0, 10),
+        cutoverDate: valid ? cutover.toISOString().slice(0, 10) : null,
         cutoverApplied,
-        emptyResult: false,
-        effectiveDateFrom,
-        effectiveDateTo,
+        emptyResult: active && Boolean(endExclusive ? endExclusive <= cutover : endInclusive && endInclusive < cutover),
+        effectiveDateFrom: cutoverApplied ? cutover : start,
+        effectiveDateTo: endInclusive,
+        endExclusive,
     };
 }
 
-module.exports = {
-    DEFAULT_WORKFLOW_CUTOVER_DATE,
-    parseDateValue,
-    resolveWorkflowSearchDateRange,
-};
+module.exports = { DEFAULT_WORKFLOW_CUTOVER_DATE, resolveWorkflowSearchDateRange };

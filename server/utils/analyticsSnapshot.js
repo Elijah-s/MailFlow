@@ -10,7 +10,7 @@ function normalizeNumber(value) {
     return Number.isFinite(num) ? num : null;
 }
 
-function buildReportSnapshot({ currentTotal, previousTotal, changeRate, periodLabel, accountLabel, categoryStats }) {
+function buildReportSnapshot({ currentTotal, previousTotal, changeRate, periodLabel, accountLabel, categoryStats, overallDedupe = null }) {
     return {
         currentTotal,
         previousTotal,
@@ -18,6 +18,7 @@ function buildReportSnapshot({ currentTotal, previousTotal, changeRate, periodLa
         periodLabel,
         accountLabel,
         categoryStats,
+        overallDedupe,
     };
 }
 
@@ -134,6 +135,4 @@ module.exports = {
     buildReportSnapshot,
     buildReportStaleness,
     buildSnapshotMeta,
-    normalizeDateTime,
-    normalizeNumber,
 };

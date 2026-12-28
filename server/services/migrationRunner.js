@@ -177,8 +177,10 @@ async function runMigrations(options = {}) {
         };
     }
 
+    if (!allowNonTransactional && plan.pending.some(m=>!m.transaction)) {
+        throw new Error('Pending migration is non-transactional; rerun with --allow-non-transactional after review');
+    }
     await ensureMigrationTable(sequelize);
-
     for (const migration of plan.pending) {
         await applyMigration(sequelize, migration, { allowNonTransactional });
     }
@@ -212,14 +214,9 @@ function formatMigrationPlan(result) {
 }
 
 module.exports = {
-    DEFAULT_MIGRATIONS_DIR,
-    MIGRATION_TABLE_NAME,
     parseArgs,
-    validateMigration,
     loadMigrations,
     buildMigrationPlan,
-    migrationTableExists,
-    fetchAppliedMigrationIds,
     runMigrations,
     formatMigrationPlan,
 };

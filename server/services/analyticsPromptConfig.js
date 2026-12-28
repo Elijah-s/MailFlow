@@ -44,7 +44,6 @@ function updateCustomPrompt(accountId, prompt) {
 }
 
 module.exports = {
-    DEFAULT_AI_CONFIG_FOR_ANALYTICS,
     normalizeAnalyticsAiConfig,
     loadAiConfigForAnalytics,
     getCustomPrompt,

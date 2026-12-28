@@ -50,7 +50,6 @@ function buildReplyProcessWhere({ handled, Op }) {
 
 module.exports = {
     TERMINAL_REPLY_PROCESS_STATUSES,
-    normalizeHandlingStatus,
     isTerminalReplyProcessStatus,
     deriveIsRepliedFromHandlingStatus,
     isHandledByReplyProcess,

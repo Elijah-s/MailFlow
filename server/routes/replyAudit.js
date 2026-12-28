@@ -5,10 +5,15 @@ const {
     getReplyAuditMessages,
     getReplyAuditSummary,
 } = require('../services/replyAuditService');
+const {
+    getAuthorizedAnalyticsAccountIds,
+    sendAnalyticsScopeError,
+} = require('../services/analyticsScopeService');
 
 const router = express.Router();
 
 function sendError(res, error) {
+    if (sendAnalyticsScopeError(res, error)) return;
     const status = error.status || 500;
     if (status >= 500) {
         console.error('[ReplyAudit] API error:', error);
@@ -18,7 +23,8 @@ function sendError(res, error) {
 
 router.get('/summary', authMiddleware, requireReplyAuditAccess, async (req, res) => {
     try {
-        const summary = await getReplyAuditSummary(req.query);
+        const authorizedAccountIds = await getAuthorizedAnalyticsAccountIds(req.user);
+        const summary = await getReplyAuditSummary(req.query, { authorizedAccountIds });
         res.json(summary);
     } catch (error) {
         sendError(res, error);
@@ -27,7 +33,8 @@ router.get('/summary', authMiddleware, requireReplyAuditAccess, async (req, res)
 
 router.get('/messages', authMiddleware, requireReplyAuditAccess, async (req, res) => {
     try {
-        const messages = await getReplyAuditMessages(req.query);
+        const authorizedAccountIds = await getAuthorizedAnalyticsAccountIds(req.user);
+        const messages = await getReplyAuditMessages(req.query, { authorizedAccountIds });
         res.json(messages);
     } catch (error) {
         sendError(res, error);

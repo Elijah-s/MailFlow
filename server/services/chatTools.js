@@ -5,13 +5,24 @@
 
 const { Email, EmailTicket, EmailCategory, User, MailAccount, sequelize } = require('../models');
 const { Op } = require('sequelize');
+const {
+    ACCOUNT_LIFECYCLE_CODES,
+    assertMailAccountOperational,
+    buildOperationalAccountWhere,
+    buildOperationalEmailWhere,
+} = require('./mailAccountLifecycleService');
+const {
+    buildAgentStatsPeriod,
+    loadAgentStatisticsContext,
+} = require('./agentStatisticsService');
+const { buildAgentProcessingStats } = require('../utils/agentProcessingStats');
+const { GROUP_KINDS } = require('../authorization/permissionCatalog');
 
 // ============================================
 // 时区处理辅助函数 (中国时区 UTC+8)
 // ============================================
 
 const CHINA_TIMEZONE_OFFSET_MS = 8 * 60 * 60 * 1000; // 8 hours in milliseconds
-
 /**
  * 获取中国时区的"今日开始时间"（转换为 UTC）
  * @returns {Date} UTC 时间
@@ -41,6 +52,41 @@ function toUTCFromChinaDate(dateStr, type = 'start') {
     }
     // 当日结束 = 开始 + 24小时 - 1毫秒
     return new Date(chinaStartUTC.getTime() + 24 * 60 * 60 * 1000 - 1);
+}
+
+function lifecycleErrorPayload(error) {
+    return {
+        code: error.code || ACCOUNT_LIFECYCLE_CODES.REMOVED,
+        error: error.message || '该邮箱已解除接入，无法执行此操作',
+    };
+}
+
+function resolveToolAccountScope(context = {}) {
+    if (!Array.isArray(context?.authorizedAccountIds)) return null;
+    return context.authorizedAccountIds
+        .map(Number)
+        .filter(id => Number.isSafeInteger(id) && id > 0);
+}
+
+function buildScopedEmailWhere(emailWhere = {}, context = {}) {
+    const scopeIds = resolveToolAccountScope(context);
+    if (scopeIds === null) {
+        return buildOperationalEmailWhere(emailWhere);
+    }
+    if (scopeIds.length === 0) {
+        return buildOperationalEmailWhere({ ...emailWhere, accountId: -1 });
+    }
+    return buildOperationalEmailWhere({ ...emailWhere, accountId: { [Op.in]: scopeIds } });
+}
+
+function buildTicketEmailInclude(emailWhere = {}, attributes = ['id', 'subject', 'from', 'receivedAt', 'handlingStatus', 'isReplied'], context = {}) {
+    return {
+        model: Email,
+        as: 'email',
+        required: true,
+        where: buildScopedEmailWhere(emailWhere, context),
+        attributes,
+    };
 }
 
 // ============================================
@@ -230,24 +276,6 @@ const TOOL_DECLARATIONS = [
             type: 'object',
             properties: {}
         }
-    },
-    {
-        name: 'query_database',
-        description: '直接查询数据库，执行只读 SQL 查询。可用表：Users（用户）、Emails（邮件）、EmailTickets（工单）、EmailCategories（分类）、MailAccounts（邮箱账号）、EmailTicketAssignments（工单指派）。返回最多100条记录。',
-        parameters: {
-            type: 'object',
-            properties: {
-                sql: {
-                    type: 'string',
-                    description: 'SQL SELECT 查询语句。只允许 SELECT 查询，禁止 INSERT/UPDATE/DELETE。例如: SELECT id, username, "displayName", role FROM "Users"'
-                },
-                description: {
-                    type: 'string',
-                    description: '对查询目的的简短描述，帮助理解查询意图'
-                }
-            },
-            required: ['sql']
-        }
     }
 ];
 
@@ -255,29 +283,33 @@ const TOOL_DECLARATIONS = [
 // Tool Executor (工具执行分发)
 // ============================================
 
-async function executeTool(toolName, args = {}) {
-    console.log(`[ChatTools] Executing tool: ${toolName}`, args);
+async function executeTool(toolName, args = {}, context = {}) {
+    console.log(`[ChatTools] Executing tool: ${toolName}`);
 
     try {
         switch (toolName) {
             case 'get_statistics_overview':
-                return await executeGetStatisticsOverview(args);
+                return await executeGetStatisticsOverview(args, context);
             case 'get_ticket_list':
-                return await executeGetTicketList(args);
+                return await executeGetTicketList(args, context);
             case 'get_agent_stats':
-                return await executeGetAgentStats(args);
+                return await executeGetAgentStats(args, context);
             case 'get_category_distribution':
-                return await executeGetCategoryDistribution(args);
+                return await executeGetCategoryDistribution(args, context);
             case 'get_email_detail':
-                return await executeGetEmailDetail(args);
+                return await executeGetEmailDetail(args, context);
             case 'get_daily_trend':
-                return await executeGetDailyTrend(args);
+                return await executeGetDailyTrend(args, context);
             case 'search_inbox':
-                return await executeSearchInbox(args);
+                return await executeSearchInbox(args, context);
             case 'get_system_status':
-                return await executeGetSystemStatus(args);
+                return await executeGetSystemStatus(args, context);
             case 'query_database':
-                return await executeQueryDatabase(args);
+                return {
+                    code: 'RAW_DATABASE_QUERY_DISABLED',
+                    error: 'Chat 不开放原始数据库查询，请使用专用工具访问已限定运营范围的数据。',
+                    suggestion: '可使用 get_ticket_list、get_email_detail、search_inbox 或 get_statistics_overview',
+                };
             default:
                 return { error: `Unknown tool: ${toolName}` };
         }
@@ -294,7 +326,7 @@ async function executeTool(toolName, args = {}) {
 /**
  * 获取统计概览
  */
-async function executeGetStatisticsOverview(args) {
+async function executeGetStatisticsOverview(args, context = {}) {
     const { startDate, endDate, period = '30d' } = args;
 
     // 计算日期范围
@@ -323,32 +355,32 @@ async function executeGetStatisticsOverview(args) {
 
     // 总收件
     const totalReceived = await Email.count({
-        where: { ...inScopeFilter, ...dateFilter }
+        where: buildScopedEmailWhere({ ...inScopeFilter, ...dateFilter }, context)
     });
 
     // 总回复（发件）
     const totalSent = await Email.count({
-        where: {
+        where: buildScopedEmailWhere({
             direction: 'outgoing',
             ...dateFilter
-        }
+        }, context)
     });
 
     // 今日新增
     const todayStart = getChinaTodayStartUTC();
     const todayNew = await Email.count({
-        where: {
+        where: buildScopedEmailWhere({
             ...inScopeFilter,
             receivedAt: { [Op.gte]: todayStart }
-        }
+        }, context)
     });
 
     // 待处理（未设置处理状态的收件）
     const pending = await Email.count({
-        where: {
+        where: buildScopedEmailWhere({
             ...inScopeFilter,
             handlingStatus: null
-        }
+        }, context)
     });
 
     return {
@@ -365,7 +397,7 @@ async function executeGetStatisticsOverview(args) {
 /**
  * 获取工单列表
  */
-async function executeGetTicketList(args) {
+async function executeGetTicketList(args, context = {}) {
     const { handlingStatus, category, assignedTo, from, startDate, endDate, limit = 10 } = args;
 
     const where = {};
@@ -398,12 +430,7 @@ async function executeGetTicketList(args) {
     const tickets = await EmailTicket.findAll({
         where,
         include: [
-            {
-                model: Email,
-                as: 'email',
-                where: Object.keys(emailWhere).length > 0 ? emailWhere : undefined,
-                attributes: ['id', 'subject', 'from', 'receivedAt', 'handlingStatus', 'isReplied']
-            },
+            buildTicketEmailInclude(emailWhere, undefined, context),
             {
                 model: User,
                 as: 'assignee',
@@ -429,103 +456,108 @@ async function executeGetTicketList(args) {
     };
 }
 
+function formatPersonnelGroupLabel(user) {
+    if (user.role === 'superadmin') return '超级管理员';
+    if (user.groupKind === GROUP_KINDS.SUPPORT) return '支持组';
+    if (user.groupKind === GROUP_KINDS.OPERATIONS) return '运营组';
+    return '客服';
+}
+
 /**
- * 获取客服统计
+ * 获取客服与支持组统计（复用统一事件回放口径）
  */
-async function executeGetAgentStats(args) {
+async function executeGetAgentStats(args, context = {}) {
     const { userId, agentName, startDate, endDate, period = '30d' } = args;
-
-    // 计算日期范围
-    let dateFilter = {};
-    if (startDate && endDate) {
-        dateFilter = {
-            assignedAt: {
-                [Op.gte]: toUTCFromChinaDate(startDate, 'start'),
-                [Op.lte]: toUTCFromChinaDate(endDate, 'end')
-            }
-        };
-    } else {
-        const days = period === '7d' ? 7 : period === '90d' ? 90 : 30;
-        const todayStart = getChinaTodayStartUTC();
-        const fromDate = new Date(todayStart.getTime() - days * 24 * 60 * 60 * 1000);
-        dateFilter = {
-            assignedAt: { [Op.gte]: fromDate }
-        };
-    }
-
-    // 查询客服（包括 superadmin、admin 和 agent）
-    const userWhere = { role: { [Op.in]: ['superadmin', 'admin', 'agent'] } };
-    if (userId) {
-        userWhere.id = userId;
-    }
-    if (agentName) {
-        userWhere.displayName = { [Op.iLike]: `%${agentName}%` };
-    }
-
-    // 排除系统账号
-    const excludeUsernames = (process.env.EXCLUDED_HANDLER_USERNAMES || '').split(',').filter(Boolean);
-    userWhere.username = { [Op.notIn]: excludeUsernames };
-
-    const agents = await User.findAll({
-        where: userWhere,
-        attributes: ['id', 'username', 'displayName', 'role']
+    const { periodStart, periodEnd } = buildAgentStatsPeriod({
+        startDate,
+        endDate,
+        period,
     });
 
-    const results = [];
+    const authorizedAccountIds = resolveToolAccountScope(context);
+    if (authorizedAccountIds && authorizedAccountIds.length === 0) {
+        return {
+            agentCount: 0,
+            dateRange: startDate && endDate
+                ? `${startDate} 至 ${endDate}`
+                : `最近 ${period.replace('d', '')} 天`,
+            agents: [],
+        };
+    }
 
-    for (const agent of agents) {
-        // 指派数
-        const assignedCount = await EmailTicket.count({
-            where: {
-                assignedTo: agent.id,
-                ...dateFilter
-            }
-        });
+    const emailBaseWhere = authorizedAccountIds
+        ? { accountId: { [Op.in]: authorizedAccountIds } }
+        : {};
 
-        // 已处理数（关联邮件的 handlingStatus 在处理状态列表中）
-        const handledCount = await EmailTicket.count({
-            where: {
-                assignedTo: agent.id,
-                ...dateFilter
-            },
-            include: [{
-                model: Email,
-                as: 'email',
-                where: {
-                    handlingStatus: { [Op.in]: ['replied_closed', 'replied_followup', 'pending_verification', 'on_hold'] }
-                },
-                required: true
-            }]
-        });
+    const {
+        users,
+        userGroupKindByUserId,
+        userGroupHistoryByUserId,
+        customerServiceUserIds,
+        baseTicketRows,
+        processingEvents,
+    } = await loadAgentStatisticsContext({
+        emailBaseWhere,
+        periodStart,
+        periodEnd,
+    });
 
+    const processingStats = buildAgentProcessingStats({
+        ticketRows: baseTicketRows,
+        eventRows: processingEvents,
+        periodStart,
+        periodEnd,
+        assignableUserIds: customerServiceUserIds,
+        userGroupKindByUserId,
+        userGroupHistoryByUserId,
+    });
+
+    const normalizedName = agentName ? String(agentName).trim().toLowerCase() : null;
+    const matchedUsers = users.filter(user => {
+        if (!['superadmin', 'agent'].includes(user.role)) return false;
+        if (userId && Number(user.id) !== Number(userId)) return false;
+        if (normalizedName && !String(user.displayName || '').toLowerCase().includes(normalizedName)) return false;
+        return true;
+    });
+
+    const results = matchedUsers.map(agent => {
+        const assignedCount = processingStats.assignedTicketCountByUserId[agent.id] || 0;
+        const completedAssignedCount = processingStats.completedAssignedTicketCountByUserId[agent.id] || 0;
+        const actualHandledCount = processingStats.actualHandledTicketCountByUserId[agent.id] || 0;
+        const handledCount = processingStats.handledTicketCountByUserId[agent.id] || 0;
+        const pendingCount = processingStats.pendingAssignedTicketCountByUserId[agent.id] || 0;
         const completionRate = assignedCount > 0
-            ? ((handledCount / assignedCount) * 100).toFixed(1) + '%'
+            ? `${((completedAssignedCount / assignedCount) * 100).toFixed(1)}%`
             : 'N/A';
 
-        results.push({
+        return {
             userId: agent.id,
             name: agent.displayName,
-            role: agent.role === 'superadmin' ? '超级管理员' : agent.role === 'admin' ? '管理员' : '客服',
+            role: formatPersonnelGroupLabel(agent),
+            groupKind: agent.groupKind,
             assignedCount,
+            completedAssignedCount,
+            actualHandledCount,
             handledCount,
-            pendingCount: assignedCount - handledCount,
-            completionRate
-        });
-    }
+            pendingCount,
+            completionRate,
+        };
+    });
 
     return {
         agentCount: results.length,
         dateRange: startDate && endDate
             ? `${startDate} 至 ${endDate}`
             : `最近 ${period.replace('d', '')} 天`,
-        agents: results
+        totals: processingStats.totals,
+        agents: results,
     };
 }
 
 /**
  * 获取问题类型分布
  */
-async function executeGetCategoryDistribution(args) {
+async function executeGetCategoryDistribution(args, context = {}) {
     const { startDate, endDate } = args;
 
     const where = {
@@ -542,7 +574,7 @@ async function executeGetCategoryDistribution(args) {
 
     // 按 category 分组统计
     const distribution = await Email.findAll({
-        where,
+        where: buildScopedEmailWhere(where, context),
         attributes: [
             'category',
             [sequelize.fn('COUNT', sequelize.col('id')), 'count']
@@ -584,7 +616,7 @@ async function executeGetCategoryDistribution(args) {
 /**
  * 获取邮件详情
  */
-async function executeGetEmailDetail(args) {
+async function executeGetEmailDetail(args, context = {}) {
     const { emailId } = args;
 
     if (!emailId) {
@@ -595,7 +627,7 @@ async function executeGetEmailDetail(args) {
         include: [
             {
                 model: MailAccount,
-                attributes: ['email']
+                attributes: ['id', 'email', 'removedAt']
             },
             {
                 model: User,
@@ -607,6 +639,18 @@ async function executeGetEmailDetail(args) {
 
     if (!email) {
         return { error: `未找到ID为 ${emailId} 的邮件` };
+    }
+    try {
+        assertMailAccountOperational(email.MailAccount);
+    } catch (error) {
+        return lifecycleErrorPayload(error);
+    }
+    const scopeIds = resolveToolAccountScope(context);
+    if (scopeIds !== null && !scopeIds.includes(Number(email.accountId))) {
+        return {
+            code: 'ANALYTICS_ACCOUNT_SCOPE_DENIED',
+            error: '您没有该业务线邮箱的数据分析权限',
+        };
     }
 
     // 截取正文前1000字符
@@ -635,7 +679,7 @@ async function executeGetEmailDetail(args) {
 /**
  * 获取每日趋势
  */
-async function executeGetDailyTrend(args) {
+async function executeGetDailyTrend(args, context = {}) {
     const { days = 30, startDate, endDate } = args;
 
     let fromDate, toDate;
@@ -661,7 +705,7 @@ async function executeGetDailyTrend(args) {
 
     // 按日期分组统计
     const trend = await Email.findAll({
-        where: inScopeFilter,
+        where: buildScopedEmailWhere(inScopeFilter, context),
         attributes: [
             [sequelize.fn('DATE', sequelize.col('receivedAt')), 'date'],
             [sequelize.fn('COUNT', sequelize.col('id')), 'count']
@@ -684,7 +728,7 @@ async function executeGetDailyTrend(args) {
 /**
  * 搜索收件箱
  */
-async function executeSearchInbox(args) {
+async function executeSearchInbox(args, context = {}) {
     const { query, subject, from, hasAttachment, isRead, limit = 10 } = args;
 
     const where = {
@@ -721,7 +765,7 @@ async function executeSearchInbox(args) {
     }
 
     const emails = await Email.findAll({
-        where,
+        where: buildScopedEmailWhere(where, context),
         attributes: ['id', 'subject', 'from', 'receivedAt', 'isRead', 'hasAttachment', 'category', 'handlingStatus'],
         order: [['receivedAt', 'DESC']],
         limit: Math.min(limit, 50)
@@ -745,25 +789,30 @@ async function executeSearchInbox(args) {
 /**
  * 获取系统状态
  */
-async function executeGetSystemStatus(args) {
+async function executeGetSystemStatus(_args, context = {}) {
     // 数据库连接测试
     let dbStatus = 'unknown';
     try {
         await sequelize.authenticate();
         dbStatus = 'connected';
-    } catch (e) {
+    } catch {
         dbStatus = 'disconnected';
     }
 
+    const scopeIds = resolveToolAccountScope(context);
+    const accountWhere = scopeIds === null
+        ? buildOperationalAccountWhere()
+        : buildOperationalAccountWhere({ id: { [Op.in]: scopeIds.length > 0 ? scopeIds : [-1] } });
+
     // 统计
-    const emailCount = await Email.count();
-    const ticketCount = await EmailTicket.count();
-    const accountCount = await MailAccount.count();
+    const emailCount = await Email.count({ where: buildScopedEmailWhere({}, context) });
+    const ticketCount = await EmailTicket.count({ include: [buildTicketEmailInclude({}, [], context)] });
+    const accountCount = await MailAccount.count({ where: accountWhere });
     const userCount = await User.count();
 
     // 最近收件时间
     const latestEmail = await Email.findOne({
-        where: { direction: 'incoming' },
+        where: buildScopedEmailWhere({ direction: 'incoming' }, context),
         order: [['receivedAt', 'DESC']],
         attributes: ['receivedAt']
     });
@@ -780,65 +829,6 @@ async function executeGetSystemStatus(args) {
         lastEmailReceived: latestEmail?.receivedAt || null,
         serverTime: new Date().toISOString()
     };
-}
-
-/**
- * 直接查询数据库
- */
-async function executeQueryDatabase(args) {
-    const { sql, description } = args;
-
-    if (!sql) {
-        return { error: '请提供 SQL 查询语句' };
-    }
-
-    // 安全检查：只允许 SELECT 查询
-    const normalizedSql = sql.trim().toLowerCase();
-    if (!normalizedSql.startsWith('select')) {
-        return {
-            error: '安全限制：只允许 SELECT 查询。禁止 INSERT, UPDATE, DELETE, DROP, CREATE 等操作。',
-            suggestion: '请使用 SELECT 语句来查询数据'
-        };
-    }
-
-    // 检查是否包含危险关键词
-    const dangerousKeywords = ['insert', 'update', 'delete', 'drop', 'truncate', 'alter', 'create', 'grant', 'revoke'];
-    for (const keyword of dangerousKeywords) {
-        // 检查是否作为独立单词存在
-        const regex = new RegExp(`\\b${keyword}\\b`, 'i');
-        if (regex.test(sql)) {
-            return {
-                error: `安全限制：检测到危险关键词 "${keyword.toUpperCase()}"`,
-                suggestion: '只允许 SELECT 查询'
-            };
-        }
-    }
-
-    console.log(`[ChatTools] Executing SQL query: ${sql}`);
-
-    try {
-        // 执行查询，添加 LIMIT 保护
-        let finalSql = sql.trim();
-        if (!normalizedSql.includes('limit')) {
-            finalSql = `${finalSql} LIMIT 100`;
-        }
-
-        const [results] = await sequelize.query(finalSql);
-
-        return {
-            success: true,
-            description: description || '数据库查询结果',
-            rowCount: results.length,
-            data: results,
-            note: results.length >= 100 ? '结果已限制为最多100条记录' : undefined
-        };
-    } catch (error) {
-        console.error(`[ChatTools] SQL query error:`, error);
-        return {
-            error: `SQL 执行错误: ${error.message}`,
-            suggestion: '请检查 SQL 语法。表名需要用双引号包裹（PostgreSQL），例如 "Users" 而不是 Users'
-        };
-    }
 }
 
 // ============================================

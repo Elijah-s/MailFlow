@@ -37,7 +37,6 @@ function saveAnnouncement(data) {
 }
 
 module.exports = {
-    DEFAULT_ANNOUNCEMENT,
     normalizeAnnouncement,
     loadAnnouncement,
     saveAnnouncement,

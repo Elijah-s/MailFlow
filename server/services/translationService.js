@@ -5,48 +5,24 @@
  * 这避免了后台服务需要通过 HTTP 调用受保护的 API 端点。
  */
 
-const crypto = require('crypto');
-const { TranslationCache, Email } = require('../models');
-const { getEmailTextForTranslation, stripHtml } = require('../utils/translationText');
-const { logTokenUsage, estimateTokens } = require('./tokenUsageService');
+const { translationFormatError, translateStructureWithOpenAICompatible,
+    translateByParagraphsWithOpenAICompatible } = require('./aiTranslationClient');
+const { TranslationCache, Email, MailAccount } = require('../models');
+const { getEmailTextForTranslation, stripHtml, getTranslationInput, parseCachedTranslation,
+    isMainlyChinese, hasTranslationErrorSegments } = require('../utils/translationText');
+const {
+    buildTranslationCacheKey,
+    hashTranslationText,
+    isValidTranslationPayload,
+} = require('../utils/translationReuse');
+const { startUsage } = require('./tokenUsageService');
 const workloadScheduler = require('./workloadScheduler');
+const { assertMailAccountOperational } = require('./mailAccountLifecycleService');
 
-const DEFAULT_TRANSLATION_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const DEFAULT_TRANSLATION_CACHE_TTL_DAYS = 45;
+const DEFAULT_TRANSLATION_CACHE_TTL_MS = DEFAULT_TRANSLATION_CACHE_TTL_DAYS * 24 * 60 * 60 * 1000;
 
 let translationProviderClient = null;
-
-function hasTranslationErrorSegments(value) {
-    if (!Array.isArray(value)) return false;
-    return value.some(seg => {
-        const translated = String(seg?.translated || '');
-        return translated.includes('[Translation Error:');
-    });
-}
-
-/**
- * 判断是否应该触发故障转移
- * 网络超时、连接错误等可重试错误应该切换到备用服务商
- */
-function isFailoverError(err) {
-    if (!err) return false;
-    const msg = String(err.message || err || '');
-    return (
-        msg.includes('terminated') ||
-        msg.includes('中断') ||
-        msg.includes('超时') ||
-        msg.includes('AbortError') ||
-        msg.includes('ETIMEDOUT') ||
-        msg.includes('ECONNRESET') ||
-        msg.includes('ECONN') ||
-        msg.includes('socket') ||
-        msg.includes('503') ||
-        msg.includes('502') ||
-        msg.includes('504') ||
-        msg.includes('429') ||
-        msg.includes('rate') ||
-        msg.includes('timeout')
-    );
-}
 
 /**
  * 获取翻译功能的主/备用服务商配置
@@ -113,6 +89,31 @@ function configureTranslationProvider(client) {
 
 const initTranslationService = configureTranslationProvider;
 
+function isTranslationProviderConfigured() {
+    return Boolean(translationProviderClient);
+}
+
+/**
+ * 在纯后台 worker 进程（未加载 server/app.js 及 Express 路由）启动时，
+ * 显式注册默认翻译客户端，避免后台 TranslationJobs 因未初始化而全部失败。
+ */
+function ensureTranslationProviderConfigured() {
+    if (translationProviderClient) return true;
+    const { getAiConfig } = require('./aiConfigStore');
+    const {
+        translateWithOpenAICompatible,
+        resolveBaseUrl,
+    } = require('./smartPolishService');
+    configureTranslationProvider({
+        getAiConfig,
+        translateWithOpenAICompatible,
+        translateStructureWithOpenAICompatible,
+        translateByParagraphsWithOpenAICompatible,
+        resolveBaseUrl,
+    });
+    return true;
+}
+
 /**
  * 获取 AI 配置
  */
@@ -123,40 +124,43 @@ function getAiConfig() {
     return translationProviderClient.getAiConfig();
 }
 
-function getTranslationInput(email) {
-    return getEmailTextForTranslation(email, {
-        maxChars: process.env.TRANSLATION_MAX_CHARS,
-        maxLineLength: process.env.TRANSLATION_MAX_LINE_LENGTH,
+async function loadOperationalEmailForTranslation(emailId, options = {}) {
+    const id = Number.parseInt(String(emailId || ''), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+        throw new Error('邮件不存在');
+    }
+
+    const email = await Email.findByPk(id, {
+        ...(options.transaction ? { transaction: options.transaction, lock: options.transaction.LOCK.SHARE } : {}),
+        ...(options.attributes ? { attributes: options.attributes } : {}),
+        include: [{
+            model: MailAccount,
+            attributes: ['id', 'removedAt'],
+            required: Boolean(options.transaction),
+        }],
     });
+    if (!email) {
+        throw new Error('邮件不存在');
+    }
+    assertMailAccountOperational(email.MailAccount);
+    return email;
 }
 
 /**
- * 构建翻译缓存键
- * 注意：缓存 key 不绑定 providerId/model，确保切换服务商/模型后仍能命中缓存
+ * 获取当前配置的目标翻译语言
  */
-function buildTranslationCacheKey({ targetLanguage, sourceHash }) {
-    const safeLang = String(targetLanguage || 'zh-CN');
-    return `tr:${safeLang}:${sourceHash}`;
-}
-
-/**
- * 解析缓存的翻译
- */
-function parseCachedTranslation(value) {
-    if (typeof value !== 'string') return value;
-    const trimmed = value.trim();
-    if (!trimmed) return '';
+function getTargetLanguage() {
     try {
-        return JSON.parse(trimmed);
+        return String(getProviderConfig()?.targetLanguage || 'zh-CN');
     } catch {
-        return trimmed;
+        return 'zh-CN';
     }
 }
 
 /**
  * 保存翻译到缓存
  */
-async function saveTranslationCache({ cacheKey, emailId, providerId, model, targetLanguage, sourceHash, isStructured, translation }) {
+async function saveTranslationCache({ cacheKey, emailId, providerId, model, targetLanguage, sourceHash, isStructured, translation, transaction }) {
     const expiresAt = new Date(Date.now() + DEFAULT_TRANSLATION_CACHE_TTL_MS);
     const serialized = typeof translation === 'string' ? translation : JSON.stringify(translation);
 
@@ -170,7 +174,7 @@ async function saveTranslationCache({ cacheKey, emailId, providerId, model, targ
         isStructured: Boolean(isStructured),
         translation: serialized,
         expiresAt,
-    });
+    }, { transaction });
 }
 
 /**
@@ -197,13 +201,15 @@ async function tryTranslateWithProvider(options) {
         sourceHash,
         cacheKey,
         sourceText,
-        force,
         type,
     } = options;
 
     // 根据翻译类型区分 Token 统计的 feature 名称
     const featureName = type === 'subject' ? 'translation_subject' : 'translation_body';
 
+    const execution = { ...options.execution, startUsage: stage => startUsage({ feature: featureName,
+        stage, providerId: provider.id || provider.name, model, emailId, usedFallback: options.execution?.usedFallback,
+        queueWaitMs: options.execution?.queueWaitMs }) };
     // 调用 AI 模块的翻译函数
     const {
         translateWithOpenAICompatible,
@@ -227,12 +233,16 @@ async function tryTranslateWithProvider(options) {
             targetLanguage,
             maxTokens,
             timeoutMs,
-            provider.sendMaxTokens !== false
+            provider.sendMaxTokens !== false, execution
         );
+
+        if (!isValidTranslationPayload(translatedText, { isStructured: false })) {
+            throw new Error('上游翻译返回空内容或错误标记，将自动重试');
+        }
 
         // 仅在非强制模式下写入缓存（避免覆盖可能存在的更好版本，虽然理论上 force 才会调这里）
         // 但为了统一，这里总是写入缓存，覆盖旧的
-        saveTranslationCache({
+        if (!options.deferCache) saveTranslationCache({
             cacheKey,
             emailId,
             providerId: provider.id || provider.name || null,
@@ -243,18 +253,6 @@ async function tryTranslateWithProvider(options) {
             translation: translatedText,
         }).catch(err => console.warn('[TranslationService] Cache write failed:', err.message));
 
-        // 记录 token 消耗
-        const promptEst = estimateTokens(text);
-        const completionEst = estimateTokens(translatedText);
-        logTokenUsage({
-            feature: featureName,
-            providerId: provider.id || provider.name,
-            model,
-            promptTokens: promptEst,
-            completionTokens: completionEst,
-            totalTokens: promptEst + completionEst,
-            emailId,
-        });
 
         return {
             translation: translatedText,
@@ -278,14 +276,14 @@ async function tryTranslateWithProvider(options) {
             targetLanguage,
             maxTokens,
             timeoutMs,
-            provider.sendMaxTokens !== false
+            provider.sendMaxTokens !== false, execution
         );
 
-        if (hasTranslationErrorSegments(translationSegments)) {
-            throw new Error('上游翻译请求被中断（terminated），将自动重试/回退');
+        if (!isValidTranslationPayload(translationSegments, { isStructured: true })) {
+            throw new Error('上游翻译返回无效或中断（terminated），将自动重试/回退');
         }
 
-        saveTranslationCache({
+        if (!options.deferCache) saveTranslationCache({
             cacheKey,
             emailId,
             providerId: provider.id || provider.name || null,
@@ -296,19 +294,6 @@ async function tryTranslateWithProvider(options) {
             translation: translationSegments,
         }).catch(err => console.warn('[TranslationService] Cache write failed:', err.message));
 
-        // 记录 token 消耗
-        const translatedContent = Array.isArray(translationSegments) ? translationSegments.map(s => s?.translated || '').join(' ') : String(translationSegments);
-        const promptEst = estimateTokens(text);
-        const completionEst = estimateTokens(translatedContent);
-        logTokenUsage({
-            feature: featureName,
-            providerId: provider.id || provider.name,
-            model,
-            promptTokens: promptEst,
-            completionTokens: completionEst,
-            totalTokens: promptEst + completionEst,
-            emailId,
-        });
 
         return {
             translation: translationSegments,
@@ -321,12 +306,12 @@ async function tryTranslateWithProvider(options) {
             sourceHash,
         };
     } catch (structureError) {
-        // 如果是 terminated/timeout 等网络错误，直接抛出，由上层决定是否切换服务商
-        if (isFailoverError(structureError)) {
+        // Only content parsing permits another format; provider errors keep their cause.
+        if (structureError.code !== 'AI_TRANSLATION_FORMAT') {
             throw structureError;
         }
 
-        console.warn(`[TranslationService] Structured translation failed with ${provider.name}, falling back to paragraphs:`, structureError.message);
+        console.warn('[TranslationService] Structured translation failed. Retrying by paragraph.');
 
         const translationSegments = await translateByParagraphsWithOpenAICompatible(
             text,
@@ -336,14 +321,14 @@ async function tryTranslateWithProvider(options) {
             targetLanguage,
             maxTokens,
             timeoutMs,
-            provider.sendMaxTokens !== false
+            provider.sendMaxTokens !== false, execution
         );
 
-        if (hasTranslationErrorSegments(translationSegments)) {
-            throw new Error('上游翻译请求被中断（terminated），将自动重试');
+        if (!isValidTranslationPayload(translationSegments, { isStructured: true })) {
+            throw new Error('上游翻译返回无效或中断（terminated），将自动重试');
         }
 
-        saveTranslationCache({
+        if (!options.deferCache) saveTranslationCache({
             cacheKey,
             emailId,
             providerId: provider.id || provider.name || null,
@@ -378,19 +363,16 @@ async function tryTranslateWithProvider(options) {
  * @param {boolean} [options.simple=false] - 是否使用简单模式（用于短文本如主题）
  * @returns {Promise<{translation: any, isStructured: boolean, cached: boolean}>}
  */
-async function translateEmail({ emailId, text, force = false, simple = false, type = 'body', workloadFeature } = {}) {
-    if (!translationProviderClient) {
-        throw new Error('Translation service not initialized');
-    }
-
+async function translateEmail({ emailId, text, force = false, simple = false, type = 'body', workloadFeature, signal, deadline, deferCache = false } = {}) {
     let sourceText = null;
 
+    let email = null;
+    if (emailId) {
+        email = await loadOperationalEmailForTranslation(emailId);
+    }
+
     // 如果没有提供 text 但提供了 emailId，从数据库获取邮件内容
-    if (!text && emailId) {
-        const email = await Email.findByPk(emailId);
-        if (!email) {
-            throw new Error('邮件不存在');
-        }
+    if (!text && email) {
         text = getTranslationInput(email);
         sourceText = text;
         if (!text) {
@@ -402,6 +384,10 @@ async function translateEmail({ emailId, text, force = false, simple = false, ty
         throw new Error('请提供翻译内容或邮件ID');
     }
 
+    if (!translationProviderClient) {
+        throw new Error('Translation service not initialized');
+    }
+
     // 获取配置（主 + 备用）
     const { targetLanguage } = getProviderConfig();
     const aiConfig = getAiConfig();
@@ -411,36 +397,54 @@ async function translateEmail({ emailId, text, force = false, simple = false, ty
         throw new Error('未配置翻译服务商');
     }
 
-    const sourceHash = crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
+    const normalizedType = type === 'subject' || simple ? 'subject' : 'body';
+    const isSimple = normalizedType === 'subject';
+    const expectedStructured = !isSimple;
+    const sourceHash = hashTranslationText(text);
     const cacheKey = buildTranslationCacheKey({
         targetLanguage,
         sourceHash,
+        type: normalizedType,
     });
 
     // 1. 检查缓存
     if (!force) {
         try {
-            const cached = await TranslationCache.findOne({ where: { cacheKey } });
-            if (cached) {
+            const candidateKeys = [cacheKey];
+            if (isSimple) {
+                const legacySubjectKey = buildTranslationCacheKey({
+                    targetLanguage,
+                    sourceHash,
+                    type: 'body',
+                });
+                if (legacySubjectKey !== cacheKey) candidateKeys.push(legacySubjectKey);
+            }
+
+            for (const key of candidateKeys) {
+                const cached = await TranslationCache.findOne({ where: { cacheKey: key } });
+                if (!cached) continue;
                 const expired = cached.expiresAt && new Date(cached.expiresAt).getTime() <= Date.now();
-                if (!expired) {
-                    const payload = parseCachedTranslation(cached.translation);
-                    if (hasTranslationErrorSegments(payload)) {
-                        console.warn(`[TranslationService] Cache contains error segments, skipping cache: ${cacheKey.substring(0, 50)}...`);
-                    } else {
-                        console.log(`[TranslationService] Cache hit: ${cacheKey.substring(0, 50)}...`);
-                        return {
-                            translation: payload,
-                            isStructured: Boolean(cached.isStructured),
-                            cached: true,
-                            sourceText: sourceText || text,
-                            providerId: cached.providerId,
-                            model: cached.model,
-                            targetLanguage,
-                            sourceHash,
-                        };
-                    }
+                if (expired) continue;
+                if (cached.targetLanguage && cached.targetLanguage !== targetLanguage) continue;
+                if (Boolean(cached.isStructured) !== expectedStructured) continue;
+
+                const payload = parseCachedTranslation(cached.translation);
+                if (!isValidTranslationPayload(payload, { isStructured: expectedStructured })) {
+                    console.warn(`[TranslationService] Cache contains invalid/error payload, skipping cache: ${key.substring(0, 50)}...`);
+                    continue;
                 }
+
+                console.log(`[TranslationService] Cache hit: ${key.substring(0, 50)}...`);
+                return {
+                    translation: payload,
+                    isStructured: Boolean(cached.isStructured),
+                    cached: true,
+                    sourceText: sourceText || text,
+                    providerId: cached.providerId,
+                    model: cached.model,
+                    targetLanguage,
+                    sourceHash,
+                };
             }
         } catch (cacheErr) {
             console.warn('[TranslationService] Cache read failed:', cacheErr.message);
@@ -452,45 +456,43 @@ async function translateEmail({ emailId, text, force = false, simple = false, ty
         : 'translation_manual');
 
     return workloadScheduler.runFeature(selectedFeature, {
-        candidates,
-        run: async ({ provider, model }) => tryTranslateWithProvider({
+        candidates, signal, deadline,
+        run: async ({ provider, model, signal: workerSignal = signal, deadline: end = deadline, usedFallback, queueWaitMs }) => tryTranslateWithProvider({
+            deferCache, execution: { signal: workerSignal, deadline: end, usedFallback, queueWaitMs },
             text,
             provider,
             model,
-            simple,
+            simple: isSimple,
             targetLanguage,
             emailId,
             sourceHash,
             cacheKey,
             sourceText,
             force,
-            type,
+            type: normalizedType,
         }),
     });
 }
 
-/**
- * 检测文本是否主要是中文
- */
-function isMainlyChinese(text) {
-    if (!text || typeof text !== 'string') return false;
-    const chineseRegex = /[\u4e00-\u9fff\u3400-\u4dbf\uff00-\uffef\u3000-\u303f]/g;
-    const chineseMatches = text.match(chineseRegex) || [];
-    const allCharsRegex = /\S/g;
-    const allMatches = text.match(allCharsRegex) || [];
-    if (allMatches.length === 0) return false;
-    const chineseRatio = chineseMatches.length / allMatches.length;
-    return chineseRatio > 0.5;
-}
-
 module.exports = {
+    translationFormatError,
     configureTranslationProvider,
     initTranslationService,
+    isTranslationProviderConfigured,
+    ensureTranslationProviderConfigured,
     translateEmail,
     getEmailTextForTranslation,
     stripHtml,
     isMainlyChinese,
     buildTranslationCacheKey,
+    getTargetLanguage,
     parseCachedTranslation,
     saveTranslationCache,
+    getTranslationInput,
+    hasTranslationErrorSegments,
+    _internal: {
+        DEFAULT_TRANSLATION_CACHE_TTL_DAYS,
+        DEFAULT_TRANSLATION_CACHE_TTL_MS,
+        loadOperationalEmailForTranslation,
+    },
 };

@@ -1,27 +1,58 @@
 const { WebSocketServer } = require('ws');
-const jwt = require('jsonwebtoken');
 const path = require('path');
 const fs = require('fs');
-const { JWT_SECRET } = require('../middleware/auth');
+const {
+    SCOPED_ACCESS_PURPOSES,
+    authenticateScopedAccessToken,
+    issueScopedAccessToken,
+} = require('../services/scopedAccessTokens');
+const { hasPermission, PERMISSIONS } = require('../middleware/permissions');
+const {
+    IMAGE_MIMES,
+    canonicalUploadMime,
+    extensionToUploadMime,
+    isAllowedAttachmentMetadata,
+    mimeToUploadExtension,
+    validateUploadFile,
+} = require('../utils/uploadContentValidation');
+const { getClientIp } = require('../utils/requestIp');
+const { recordUploadedMedia } = require('../services/uploadedMediaProvenanceService');
 
-const UPLOADS_DIR = path.join(__dirname, '../uploads');
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10MB (keep consistent with multer/raw endpoints)
+const UPLOADS_DIR = (process.env.MAIL_TEST_ROOT && process.env.MAIL_TEST_UPLOADS) || path.join(__dirname, '../uploads');
+const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_ATTACHMENT_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_CONCURRENT_WS_TOTAL = 50;
+const MAX_CONCURRENT_WS_PER_USER = 5;
+const WS_IDLE_TIMEOUT_MS = 60 * 1000;
+const WS_MAX_LIFETIME_MS = 10 * 60 * 1000;
 
-const ALLOWED_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
-const ALLOWED_ATTACHMENT_MIMES = [
-    ...ALLOWED_IMAGE_MIMES,
-    'application/pdf',
-    'application/msword',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'application/vnd.ms-excel',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    'text/plain',
-];
+function isAllowedWsOrigin(req) {
+    const origin = req.headers?.origin;
+    if (!origin || process.env.NODE_ENV !== 'production') return true;
+    const normalizedOrigin = String(origin).trim().replace(/\/+$/, '');
+    const allowedOrigins = process.env.ALLOWED_ORIGINS
+        ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim().replace(/\/+$/, '')).filter(Boolean)
+        : [];
+    if (allowedOrigins.includes(normalizedOrigin)) return true;
+    const host = req.headers?.host;
+    if (host) {
+        try {
+            const parsed = new URL(origin);
+            if (parsed.host === host) return true;
+        } catch {
+            return false;
+        }
+    }
+    return false;
+}
 
-const ALLOWED_ATTACHMENT_EXTS = [
-    '.jpg', '.jpeg', '.png', '.gif', '.webp',
-    '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.txt',
-];
+function maxUploadBytes(kind) {
+    return kind === 'image' ? MAX_IMAGE_UPLOAD_BYTES : MAX_ATTACHMENT_UPLOAD_BYTES;
+}
+
+function uploadLimitError(maxBytes) {
+    return `文件大小超过限制 (最大${maxBytes / (1024 * 1024)}MB)`;
+}
 
 function ensureUploadsDir() {
     if (!fs.existsSync(UPLOADS_DIR)) {
@@ -38,41 +69,11 @@ function safeBasename(filename) {
     return path.basename(raw).replace(/\0/g, '') || 'file';
 }
 
-function extToMime(ext) {
-    const e = String(ext || '').toLowerCase();
-    if (e === '.jpg' || e === '.jpeg') return 'image/jpeg';
-    if (e === '.png') return 'image/png';
-    if (e === '.gif') return 'image/gif';
-    if (e === '.webp') return 'image/webp';
-    if (e === '.pdf') return 'application/pdf';
-    if (e === '.txt') return 'text/plain';
-    if (e === '.doc') return 'application/msword';
-    if (e === '.docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-    if (e === '.xls') return 'application/vnd.ms-excel';
-    if (e === '.xlsx') return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-    return '';
-}
-
-function mimeToExt(mime) {
-    const m = String(mime || '').toLowerCase();
-    if (m === 'image/jpeg') return '.jpg';
-    if (m === 'image/png') return '.png';
-    if (m === 'image/gif') return '.gif';
-    if (m === 'image/webp') return '.webp';
-    if (m === 'application/pdf') return '.pdf';
-    if (m === 'text/plain') return '.txt';
-    if (m === 'application/msword') return '.doc';
-    if (m === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') return '.docx';
-    if (m === 'application/vnd.ms-excel') return '.xls';
-    if (m === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') return '.xlsx';
-    return '';
-}
-
 function normalizeOriginalName(originalName, mime, kind) {
     const base = safeBasename(originalName || (kind === 'image' ? 'image' : 'file'));
     const ext = path.extname(base);
     if (ext) return base;
-    const inferred = mimeToExt(mime);
+    const inferred = mimeToUploadExtension(mime);
     return inferred ? `${base}${inferred}` : base;
 }
 
@@ -89,19 +90,11 @@ function makeStoredFilename(originalName) {
 }
 
 function isAllowedImageMime(mime) {
-    return ALLOWED_IMAGE_MIMES.includes(String(mime || '').toLowerCase());
-}
-
-function isAllowedAttachmentByMimeOrExt(mime, filename) {
-    const m = String(mime || '').toLowerCase();
-    if (ALLOWED_ATTACHMENT_MIMES.includes(m)) return true;
-    const ext = path.extname(String(filename || '')).toLowerCase();
-    return ALLOWED_ATTACHMENT_EXTS.includes(ext);
+    return IMAGE_MIMES.includes(String(mime || '').toLowerCase());
 }
 
 function getRemoteIp(req) {
-    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    return xff || String(req.headers['x-real-ip'] || '') || req.socket?.remoteAddress || '';
+    return getClientIp(req);
 }
 
 function toUtf8String(data) {
@@ -148,52 +141,110 @@ function attachUploadWebsocket(server) {
 
     const wss = new WebSocketServer({
         noServer: true,
-        maxPayload: MAX_UPLOAD_BYTES + 1024 * 1024,
+        maxPayload: Math.max(MAX_IMAGE_UPLOAD_BYTES, MAX_ATTACHMENT_UPLOAD_BYTES) + 1024 * 1024,
         perMessageDeflate: false,
     });
+    const activeByUser = new Map();
+    let activeTotal = 0;
 
-    server.on('upgrade', (req, socket, head) => {
-        const url = new URL(req.url || '', 'http://localhost');
-        if (url.pathname !== '/api/ws/upload') {
-            socket.destroy();
-            return;
-        }
-
-        const token = url.searchParams.get('token');
-        if (!token) {
-            rejectUpgrade(socket, 401, 'Unauthorized');
-            return;
-        }
-
-        let user;
+    server.on('upgrade', async (req, socket, head) => {
         try {
-            user = jwt.verify(token, JWT_SECRET);
-        } catch {
-            rejectUpgrade(socket, 401, 'Unauthorized');
-            return;
-        }
+            const url = new URL(req.url || '', 'http://localhost');
+            if (url.pathname !== '/api/ws/upload') {
+                socket.destroy();
+                return;
+            }
 
-        req.user = user;
-        wss.handleUpgrade(req, socket, head, (ws) => {
-            ws.user = user;
-            wss.emit('connection', ws, req);
-        });
+            if (!isAllowedWsOrigin(req)) {
+                rejectUpgrade(socket, 403, 'Forbidden');
+                return;
+            }
+
+            if (activeTotal >= MAX_CONCURRENT_WS_TOTAL) {
+                rejectUpgrade(socket, 503, 'Too Many Connections');
+                return;
+            }
+
+            const token = url.searchParams.get('access_token');
+            if (!token) {
+                rejectUpgrade(socket, 401, 'Unauthorized');
+                return;
+            }
+
+            let user;
+            try {
+                user = await authenticateScopedAccessToken(token, { purpose: SCOPED_ACCESS_PURPOSES.UPLOAD_WS });
+            } catch {
+                rejectUpgrade(socket, 401, 'Unauthorized');
+                return;
+            }
+
+            if (!hasPermission(user, PERMISSIONS.EMAIL_WRITE)) {
+                rejectUpgrade(socket, 403, 'Forbidden');
+                return;
+            }
+
+            const uidKey = String(user.id);
+            if ((activeByUser.get(uidKey) || 0) >= MAX_CONCURRENT_WS_PER_USER) {
+                rejectUpgrade(socket, 429, 'Too Many Concurrent Uploads');
+                return;
+            }
+
+            const shared=require('../services/sharedState');
+            if (shared.split()) {
+                const key='ws:'+shared.hash(uidKey);
+                const token=require('node:crypto').randomUUID();
+                const update=add=>shared.locked(key,async tx=>{
+                    const slots=await shared.get(key,tx)||{};
+                    for(const k of Object.keys(slots)) if (slots[k]<Date.now() || k===token) delete slots[k];
+                    if (add && Object.keys(slots).length>=MAX_CONCURRENT_WS_PER_USER) return false;
+                    if (add) slots[token]=Date.now()+WS_MAX_LIFETIME_MS;
+                    await shared.put(key,slots,WS_MAX_LIFETIME_MS,tx);
+                    return true;
+                });
+                if (!await update(true)) return rejectUpgrade(socket,429,'Too Many Concurrent Uploads');
+                socket.once('close',()=>update(false).catch(()=>{}));
+            }
+            req.user = user;
+            wss.handleUpgrade(req, socket, head, (ws) => {
+                ws.user = user;
+                wss.emit('connection', ws, req);
+            });
+        } catch (err) {
+            console.error('[UploadWS] upgrade error:', err?.message || err);
+            try { socket.destroy(); } catch { /* ignore */ }
+        }
     });
 
     wss.on('connection', (ws, req) => {
         const remoteIp = getRemoteIp(req);
         const userId = ws.user?.id ?? 'unknown';
-        const userAgent = String(req.headers['user-agent'] || '');
-
+        const uidKey = String(userId);
+        activeTotal += 1;
+        activeByUser.set(uidKey, (activeByUser.get(uidKey) || 0) + 1);
+        let slotReleased = false;
         let ctx = null;
         let isFinalizing = false;
         let keepAliveId = null;
+        let lifetimeTimerId = null;
+        let lastActivityAt = Date.now();
         let lastProgressSentAt = 0;
 
         const cleanup = async () => {
+            if (!slotReleased) {
+                slotReleased = true;
+                activeTotal = Math.max(0, activeTotal - 1);
+                const nextCount = (activeByUser.get(uidKey) || 1) - 1;
+                if (nextCount <= 0) activeByUser.delete(uidKey);
+                else activeByUser.set(uidKey, nextCount);
+            }
             if (keepAliveId) {
                 clearInterval(keepAliveId);
                 keepAliveId = null;
+            }
+            if (lifetimeTimerId) {
+                clearTimeout(lifetimeTimerId);
+                lifetimeTimerId = null;
             }
 
             if (ctx?.stream) {
@@ -209,20 +260,36 @@ function attachUploadWebsocket(server) {
             }
         };
 
-        console.log(`[UploadWS] connect user=${userId} ip=${remoteIp} ua="${userAgent}"`);
+        console.log(`[UploadWS] connect user=${userId} ip=${remoteIp}`);
+
+        ws.on('pong', () => {
+            lastActivityAt = Date.now();
+        });
 
         keepAliveId = setInterval(() => {
             if (ws.readyState !== ws.OPEN) return;
+            if (Date.now() - lastActivityAt > WS_IDLE_TIMEOUT_MS) {
+                try { ws.terminate(); } catch { /* ignore */ }
+                return;
+            }
             try {
                 ws.ping();
             } catch {
                 // ignore
             }
         }, 15000);
+        keepAliveId.unref?.();
+
+        lifetimeTimerId = setTimeout(() => {
+            if (ws.readyState === ws.OPEN) {
+                try { ws.close(1008, 'Upload timeout'); } catch { /* ignore */ }
+            }
+        }, WS_MAX_LIFETIME_MS);
+        lifetimeTimerId.unref?.();
 
         ws.on('close', () => {
             if (ctx) {
-                console.log(`[UploadWS] close user=${userId} ip=${remoteIp} kind=${ctx.kind} id=${ctx.uploadId} received=${ctx.received}/${ctx.expected} completed=${ctx.completed}`);
+                console.log(`[UploadWS] close user=${userId} ip=${remoteIp} kind=${ctx.kind} received=${ctx.received}/${ctx.expected} completed=${ctx.completed}`);
             } else {
                 console.log(`[UploadWS] close user=${userId} ip=${remoteIp} (no ctx)`);
             }
@@ -241,6 +308,8 @@ function attachUploadWebsocket(server) {
         };
 
         ws.on('message', async (data, isBinary) => {
+            lastActivityAt = Date.now();
+            try {
             if (!ctx) {
                 if (isBinary) {
                     await fail(null, '协议错误：缺少 start 消息');
@@ -271,14 +340,15 @@ function attachUploadWebsocket(server) {
                     await fail(uploadId, '文件大小无效');
                     return;
                 }
-                if (size > MAX_UPLOAD_BYTES) {
-                    await fail(uploadId, '文件大小超过限制 (最大10MB)');
+                const maxBytes = maxUploadBytes(kind);
+                if (size > maxBytes) {
+                    await fail(uploadId, uploadLimitError(maxBytes));
                     return;
                 }
 
                 let mime = String(rawMime || '').toLowerCase();
                 const ext = path.extname(normalizedName).toLowerCase();
-                const inferredMime = extToMime(ext);
+                const inferredMime = extensionToUploadMime(ext);
 
                 if (kind === 'image') {
                     if (!isAllowedImageMime(mime)) {
@@ -290,11 +360,11 @@ function attachUploadWebsocket(server) {
                         }
                     }
                 } else {
-                    if (!isAllowedAttachmentByMimeOrExt(mime, normalizedName)) {
-                        await fail(uploadId, '不支持的文件类型。仅支持：图片、PDF、Word、Excel、文本文件');
+                    if (!isAllowedAttachmentMetadata(mime, normalizedName)) {
+                        await fail(uploadId, '不支持的文件类型。仅支持：图片、音频、MP4 视频、PDF、Word、Excel、文本文件');
                         return;
                     }
-                    if (!mime && inferredMime) {
+                    if ((!mime || mime === 'application/octet-stream') && inferredMime) {
                         mime = inferredMime;
                     }
                 }
@@ -330,7 +400,7 @@ function attachUploadWebsocket(server) {
                     return;
                 }
 
-                console.log(`[UploadWS] start user=${userId} ip=${remoteIp} kind=${kind} id=${uploadId} name="${normalizedName}" size=${size}`);
+                console.log(`[UploadWS] start user=${userId} ip=${remoteIp} kind=${kind} size=${size}`);
                 sendJson(ws, { type: 'ready', uploadId });
                 return;
             }
@@ -360,9 +430,17 @@ function attachUploadWebsocket(server) {
 
             try {
                 if (ctx.received === 0) {
-                    console.log(`[UploadWS] first-chunk user=${userId} ip=${remoteIp} kind=${ctx.kind} id=${ctx.uploadId} bytes=${buf.length}`);
+                    console.log(`[UploadWS] first-chunk user=${userId} ip=${remoteIp} kind=${ctx.kind} bytes=${buf.length}`);
                 }
-                ctx.stream.write(buf);
+                const okToContinue = ctx.stream.write(buf);
+                if (!okToContinue && ws._socket && !ws._socket.destroyed) {
+                    ws._socket.pause();
+                    ctx.stream.once('drain', () => {
+                        if (ws._socket && !ws._socket.destroyed) {
+                            ws._socket.resume();
+                        }
+                    });
+                }
             } catch (err) {
                 console.error('[UploadWS] write error:', err?.message || err);
                 await fail(ctx.uploadId, '上传失败：写入文件失败');
@@ -380,13 +458,31 @@ function attachUploadWebsocket(server) {
             if (ctx.received < ctx.expected) return;
 
             isFinalizing = true;
-            ctx.completed = true;
-
             try {
                 await new Promise((resolve, reject) => {
                     ctx.stream.end((err) => (err ? reject(err) : resolve()));
                 });
+                const validation = validateUploadFile(ctx.tmpPath, {
+                    filename: ctx.originalName,
+                    mimetype: ctx.mime,
+                    kind: ctx.kind,
+                });
+                if (!validation.ok) {
+                    try { fs.unlinkSync(ctx.tmpPath); } catch { /* ignore */ }
+                    await fail(ctx.uploadId, validation.error || '不支持的文件类型');
+                    return;
+                }
+                ctx.mime = canonicalUploadMime(validation.detected.mime, ctx.originalName);
                 fs.renameSync(ctx.tmpPath, ctx.finalPath);
+                await recordUploadedMedia({
+                    storedName: ctx.storedName,
+                    userId: ws.user?.id ?? null,
+                    kind: ctx.kind,
+                    filePath: ctx.finalPath,
+                    mimeType: ctx.mime,
+                    sizeBytes: ctx.expected,
+                });
+                ctx.completed = true;
             } catch (err) {
                 console.error('[UploadWS] finalize error:', err?.message || err);
                 await fail(ctx.uploadId, '上传失败：保存文件失败');
@@ -394,15 +490,20 @@ function attachUploadWebsocket(server) {
             }
 
             const url = `/api/uploads/${ctx.storedName}`;
+            const accessToken = issueScopedAccessToken(ws.user, {
+                purpose: SCOPED_ACCESS_PURPOSES.UPLOAD_FILE,
+                resource: ctx.storedName,
+            });
             const file = {
                 url,
+                accessToken,
                 filename: ctx.originalName,
                 size: ctx.expected,
                 mimetype: ctx.mime,
             };
 
             const ms = Date.now() - ctx.startedAt;
-            console.log(`[UploadWS] complete user=${userId} ip=${remoteIp} kind=${ctx.kind} id=${ctx.uploadId} bytes=${ctx.expected} ms=${ms}`);
+            console.log(`[UploadWS] complete user=${userId} ip=${remoteIp} kind=${ctx.kind} bytes=${ctx.expected} ms=${ms}`);
 
             sendJson(ws, {
                 type: 'complete',
@@ -415,6 +516,10 @@ function attachUploadWebsocket(server) {
 
             await sleep(10);
             try { ws.close(1000); } catch { /* ignore */ }
+            } catch (err) {
+                console.error('[UploadWS] message error:', err?.message || err);
+                await fail(ctx?.uploadId || null, '上传失败');
+            }
         });
     });
 }

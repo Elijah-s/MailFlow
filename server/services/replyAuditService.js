@@ -3,7 +3,7 @@ const { sequelize } = require('../models');
 const { SENT_FOLDERS } = require('../utils/sentFolders');
 
 const SOURCES = new Set(['system', 'external_client', 'unknown']);
-const MESSAGE_TYPES = new Set(['reply', 'forward', 'auto_reply_v3', 'direct_send', 'unknown']);
+const MESSAGE_TYPES = new Set(['reply', 'forward', 'direct_send', 'unknown']);
 const DEFAULT_PAGE = 1;
 const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 100;
@@ -104,12 +104,10 @@ WITH dedup_events AS MATERIALIZED (
             "actorUserId",
             "eventType",
             "eventAt",
-            "metadata"->>'source' AS "sourceHint",
             ROW_NUMBER() OVER (
                 PARTITION BY "metadata"->>'outgoingEmailId'
                 ORDER BY
                     CASE
-                        WHEN "metadata"->>'source' LIKE 'auto_reply_v3%' THEN 0
                         WHEN "eventType" = 'reply_sent' THEN 1
                         WHEN "eventType" = 'forward_sent' THEN 2
                         ELSE 3
@@ -122,26 +120,6 @@ WITH dedup_events AS MATERIALIZED (
           AND "metadata" ? 'outgoingEmailId'
           AND ("metadata"->>'outgoingEmailId') ~ '^[0-9]+$'
     ) ranked_events
-    WHERE rn = 1
-),
-dedup_auto_reply_runs AS MATERIALIZED (
-    SELECT *
-    FROM (
-        SELECT
-            "sentEmailId",
-            "emailId" AS "originalEmailId",
-            CASE
-                WHEN "metadata"->>'lastHumanActorId' ~ '^[0-9]+$' THEN ("metadata"->>'lastHumanActorId')::integer
-                ELSE NULL
-            END AS "actorUserId",
-            "createdAt",
-            ROW_NUMBER() OVER (
-                PARTITION BY "sentEmailId"
-                ORDER BY "updatedAt" DESC, "id" DESC
-            ) AS rn
-        FROM "AutoReplyRuns"
-        WHERE "sentEmailId" IS NOT NULL
-    ) ranked_runs
     WHERE rn = 1
 ),
 attributed AS (
@@ -157,18 +135,17 @@ attributed AS (
         e."accountId",
         e."sentBy",
         e."replyTo",
-        COALESCE(reply_email."id", event_original."id", ar_original."id") AS "originalEmailId",
-        COALESCE(reply_email."subject", event_original."subject", ar_original."subject") AS "replyToSubject",
-        COALESCE(reply_email."accountId", event_original."accountId", ar_original."accountId", e."accountId") AS "detailTargetAccountId",
-        COALESCE(reply_email."id", event_original."id", ar_original."id", e."id") AS "detailTargetEmailId",
-        COALESCE(outgoing_account."externalCode", reply_account."externalCode", event_account."externalCode", ar_account."externalCode", '未知业务线') AS "accountCode",
+        COALESCE(reply_email."id", event_original."id") AS "originalEmailId",
+        COALESCE(reply_email."subject", event_original."subject") AS "replyToSubject",
+        COALESCE(reply_email."accountId", event_original."accountId", e."accountId") AS "detailTargetAccountId",
+        COALESCE(reply_email."id", event_original."id", e."id") AS "detailTargetEmailId",
+        COALESCE(outgoing_account."externalCode", reply_account."externalCode", event_account."externalCode", '未知业务线') AS "accountCode",
         CASE
-            WHEN e."sentBy" IS NOT NULL OR dedup_events."outgoingEmailId" IS NOT NULL OR dedup_auto_reply_runs."sentEmailId" IS NOT NULL THEN 'system'
+            WHEN e."sentBy" IS NOT NULL OR dedup_events."outgoingEmailId" IS NOT NULL THEN 'system'
             WHEN lower(trim(e."from")) = 'system' THEN 'system'
             WHEN e."folder" IN (:sentFolders)
                  AND e."sentBy" IS NULL
                  AND dedup_events."outgoingEmailId" IS NULL
-                 AND dedup_auto_reply_runs."sentEmailId" IS NULL
                  AND outgoing_account."email" IS NOT NULL
                  AND (
                     lower(trim(e."from")) = lower(trim(outgoing_account."email"))
@@ -178,16 +155,15 @@ attributed AS (
             ELSE 'unknown'
         END AS "source",
         CASE
-            WHEN dedup_auto_reply_runs."sentEmailId" IS NOT NULL OR dedup_events."sourceHint" LIKE 'auto_reply_v3%' THEN 'auto_reply_v3'
             WHEN dedup_events."eventType" = 'reply_sent' OR e."replyTo" IS NOT NULL THEN 'reply'
             WHEN dedup_events."eventType" = 'forward_sent' THEN 'forward'
+            WHEN e."sentBy" IS NOT NULL AND e."replyTo" IS NULL AND e."rfcInReplyTo" IS NULL AND dedup_events."outgoingEmailId" IS NULL THEN 'direct_send'
             WHEN lower(COALESCE(e."subject", '')) LIKE 'fwd:%' OR lower(COALESCE(e."subject", '')) LIKE 'fw:%' THEN 'forward'
             WHEN lower(COALESCE(e."subject", '')) LIKE 're:%' THEN 'reply'
             WHEN e."sentBy" IS NOT NULL OR dedup_events."outgoingEmailId" IS NOT NULL THEN 'direct_send'
             WHEN e."folder" IN (:sentFolders)
                  AND e."sentBy" IS NULL
                  AND dedup_events."outgoingEmailId" IS NULL
-                 AND dedup_auto_reply_runs."sentEmailId" IS NULL
                  AND outgoing_account."email" IS NOT NULL
                  AND (
                     lower(trim(e."from")) = lower(trim(outgoing_account."email"))
@@ -197,13 +173,13 @@ attributed AS (
             WHEN lower(trim(e."from")) = 'system' THEN 'direct_send'
             ELSE 'unknown'
         END AS "messageType",
-        COALESCE(sent_user."id", event_user."id", ar_user."id") AS "senderUserId",
+        COALESCE(sent_user."id", event_user."id") AS "senderUserId",
         CASE
-            WHEN COALESCE(sent_user."id", event_user."id", ar_user."id") IS NULL THEN NULL
+            WHEN COALESCE(sent_user."id", event_user."id") IS NULL THEN NULL
             ELSE json_build_object(
-                'id', COALESCE(sent_user."id", event_user."id", ar_user."id"),
-                'displayName', COALESCE(sent_user."displayName", event_user."displayName", ar_user."displayName"),
-                'username', COALESCE(sent_user."username", event_user."username", ar_user."username")
+                'id', COALESCE(sent_user."id", event_user."id"),
+                'displayName', COALESCE(sent_user."displayName", event_user."displayName"),
+                'username', COALESCE(sent_user."username", event_user."username")
             )
         END AS "senderUser"
     FROM "Emails" e
@@ -213,12 +189,8 @@ attributed AS (
     LEFT JOIN dedup_events ON dedup_events."outgoingEmailId" = e."id"
     LEFT JOIN "Emails" event_original ON event_original."id" = dedup_events."originalEmailId"
     LEFT JOIN "MailAccounts" event_account ON event_account."id" = event_original."accountId"
-    LEFT JOIN dedup_auto_reply_runs ON dedup_auto_reply_runs."sentEmailId" = e."id"
-    LEFT JOIN "Emails" ar_original ON ar_original."id" = dedup_auto_reply_runs."originalEmailId"
-    LEFT JOIN "MailAccounts" ar_account ON ar_account."id" = ar_original."accountId"
     LEFT JOIN "Users" sent_user ON sent_user."id" = e."sentBy"
     LEFT JOIN "Users" event_user ON event_user."id" = dedup_events."actorUserId"
-    LEFT JOIN "Users" ar_user ON ar_user."id" = dedup_auto_reply_runs."actorUserId"
     WHERE (e."direction" = 'outgoing' OR e."folder" IN (:sentFolders))
       AND COALESCE(e."sentAt", e."receivedAt") IS NOT NULL
 ),
@@ -288,9 +260,29 @@ function mapMessageRow(row) {
     };
 }
 
-async function getReplyAuditMessages(query = {}) {
+function normalizeAuthorizedAccountIds(options = {}) {
+    if (!Array.isArray(options?.authorizedAccountIds)) return null;
+    return options.authorizedAccountIds
+        .map(Number)
+        .filter(id => Number.isSafeInteger(id) && id > 0);
+}
+
+async function getReplyAuditMessages(query = {}, options = {}) {
     const filters = normalizeFilters(query);
-    const sql = `${buildFilteredAuditSql()}
+    const authorizedAccountIds = normalizeAuthorizedAccountIds(options);
+    if (authorizedAccountIds !== null && authorizedAccountIds.length === 0) {
+        return {
+            page: filters.page,
+            pageSize: filters.pageSize,
+            total: 0,
+            totalPages: 0,
+            items: [],
+        };
+    }
+    const extraWhere = authorizedAccountIds !== null
+        ? 'AND "detailTargetAccountId" IN (:authorizedAccountIds)'
+        : '';
+    const sql = `${buildFilteredAuditSql(extraWhere)}
 SELECT
     *,
     COUNT(*) OVER()::integer AS "total"
@@ -299,9 +291,14 @@ ORDER BY "effectiveSentAt" DESC, "id" DESC
 LIMIT :limit
 OFFSET :offset`;
 
+    const replacements = buildReplacements(filters);
+    if (authorizedAccountIds !== null) {
+        replacements.authorizedAccountIds = authorizedAccountIds;
+    }
+
     const rows = await sequelize.query(sql, {
         type: QueryTypes.SELECT,
-        replacements: buildReplacements(filters),
+        replacements,
     });
 
     const total = rows.length > 0 ? Number(rows[0].total) : 0;
@@ -314,9 +311,26 @@ OFFSET :offset`;
     };
 }
 
-async function getReplyAuditSummary(query = {}) {
+async function getReplyAuditSummary(query = {}, options = {}) {
     const filters = normalizeFilters(query);
-    const sql = `${buildFilteredAuditSql()}
+    const authorizedAccountIds = normalizeAuthorizedAccountIds(options);
+    if (authorizedAccountIds !== null && authorizedAccountIds.length === 0) {
+        return {
+            total: 0,
+            systemCount: 0,
+            externalClientCount: 0,
+            unknownCount: 0,
+            userRanking: [],
+            accountRanking: [],
+            messageTypeDistribution: [],
+            sourceDistribution: [],
+            dateTrend: [],
+        };
+    }
+    const extraWhere = authorizedAccountIds !== null
+        ? 'AND "detailTargetAccountId" IN (:authorizedAccountIds)'
+        : '';
+    const sql = `${buildFilteredAuditSql(extraWhere)}
 SELECT
     (SELECT COUNT(*)::integer FROM filtered) AS "total",
     (SELECT COUNT(*)::integer FROM filtered WHERE "source" = 'system') AS "systemCount",
@@ -372,9 +386,14 @@ SELECT
         ) t
     ), '[]'::json) AS "dateTrend"`;
 
+    const replacements = buildReplacements(filters);
+    if (authorizedAccountIds !== null) {
+        replacements.authorizedAccountIds = authorizedAccountIds;
+    }
+
     const rows = await sequelize.query(sql, {
         type: QueryTypes.SELECT,
-        replacements: buildReplacements(filters),
+        replacements,
     });
 
     const row = rows[0] || {};
